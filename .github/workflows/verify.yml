@@ -12,6 +12,9 @@ on:
         default: false
 permissions:
   contents: read
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 env:
   RUST_VERSION: '1.101.0'
   CARGO_TERM_COLOR: always
@@ -140,6 +143,71 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Lyris $GITHUB_REF_NAME test" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+  publish-main-apk:
+    # Every push to main publishes a CI-signed APK to the rolling
+    # android-latest prerelease. This is a test signature, not the
+    # formal release certificate (see signing-sha256.txt); formal
+    # releases still go through publish-apk on v* tags.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: checksums
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with: {distribution: temurin, java-version: '21'}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: android, path: staged}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: android-unsigned, path: client/android/app/build/outputs/apk/release}
+      - run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0'
+          install -Dm755 staged/lyris-android-arm64 target/aarch64-linux-android/release/lyris
+      - name: Sign APK with the CI test key and verify it
+        env:
+          STORE: ${{ secrets.LYRIS_CI_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.LYRIS_CI_KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          signing_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$signing_dir"' EXIT
+          printf %s "$STORE" | base64 -d > "$signing_dir/lyris-ci.p12"
+          printf %s "$PASSWORD" > "$signing_dir/password"
+          unset STORE PASSWORD
+          mkdir -p dist/android-latest
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" sign \
+            --ks "$signing_dir/lyris-ci.p12" --ks-key-alias lyris-ci \
+            --ks-pass "file:$signing_dir/password" \
+            --out dist/android-latest/Lyris-latest-arm64-v8a.apk \
+            client/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          client/android/scripts/verify-apk.sh \
+            target/aarch64-linux-android/release/lyris \
+            ../../dist/android-latest/Lyris-latest-arm64-v8a.apk
+          (cd dist/android-latest && sha256sum Lyris-latest-arm64-v8a.apk > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Publish to the rolling android-latest prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          short="${GITHUB_SHA::7}"
+          cat > notes.md <<EOF
+          Lyris main 自动构建 · commit $short
+
+          - 每次推送 main 自动构建并发布到这里，资产始终是最新 main。
+          - 这是 CI 测试签名包，不是正式证书包：可以覆盖安装之前的 android-latest 包，但不能覆盖正式版（v0.1.0 / v0.2.0）。从正式版切换请先备份配置、停止代理，再卸载正式版后安装。
+          - 下载 Lyris-latest-arm64-v8a.apk 和 SHA256SUMS，执行 sha256sum -c SHA256SUMS 核对。
+          EOF
+          if gh release view android-latest --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload android-latest dist/android-latest/Lyris-latest-arm64-v8a.apk dist/android-latest/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit android-latest --repo "$GITHUB_REPOSITORY" --title "Lyris latest (main $short)" --notes-file notes.md --prerelease
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/android-latest" -f sha="$GITHUB_SHA" -F force=true > /dev/null
+          else
+            gh release create android-latest dist/android-latest/Lyris-latest-arm64-v8a.apk dist/android-latest/SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Lyris latest (main $short)" --notes-file notes.md
+          fi
+          gh release download android-latest --repo "$GITHUB_REPOSITORY" -D downloaded
+          cmp dist/android-latest/SHA256SUMS downloaded/SHA256SUMS
+          (cd downloaded && sha256sum -c SHA256SUMS)
   publish-apk:
     needs: checksums
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.LYRIS_AUTO_RELEASE == 'true'
