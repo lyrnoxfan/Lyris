@@ -7,10 +7,11 @@
 5. [x] 规则、FakeIP、配置、热重载和管理 / Routing, FakeIP, configuration, reload and administration.
 6. [x] IPv4 隔离命名空间接管与清理 / IPv4 namespace interception and cleanup.
 7. [x] Linux 部署和守护脚本的隔离验证 / Staged Linux deployment and service script verification.
-8. [ ] 真机双栈、UID、私有 DNS、权限与崩溃恢复 / Device dual-stack, ownership, Private DNS, permission loss and crash recovery.
-9. [ ] Android 17 设备端 UI、无障碍、120 Hz 与电池 / Android 17 UI, accessibility, frame pacing and battery measurement.
-10. [ ] 低配 VPS 持续压力、真实网络切换与拥塞公平性 / Sustained VPS load, carrier handoff and congestion fairness.
-11. [ ] 第三方审计、正式签名与所有者发布决策 / Independent audit, owner-controlled signing and distribution decision.
+8. [x] Linux 双架构、APK、两轮宿主界面与 CI 文件静态检查 / Linux artifacts, APK, two host UI rounds and workflow lint.
+9. [ ] 真机双栈、UID、私有 DNS、权限与崩溃恢复 / Device dual-stack, ownership, Private DNS, permission loss and crash recovery.
+10. [ ] Android 17 设备端 UI、无障碍、120 Hz 与电池 / Android 17 UI, accessibility, frame pacing and battery measurement.
+11. [ ] 低配 VPS 持续压力、真实网络切换与拥塞公平性 / Sustained VPS load, carrier handoff and congestion fairness.
+12. [ ] 第三方审计、正式签名与所有者发布决策 / Independent audit, owner-controlled signing and distribution decision.
 
 ## 后续工程 · Follow-up work
 

@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 test -z "$(git status --porcelain)" || { echo 'Commit or set aside pending changes first.' >&2; exit 1; }
+test "$(git symbolic-ref --short HEAD)" = main || { echo 'Package the tested main revision.' >&2; exit 1; }
 out=${1:-dist/lyris-$(git rev-parse --short HEAD)}
 mkdir -p "$(dirname "$out")"
 mkdir "$out"
@@ -18,10 +19,16 @@ git bundle create "$out/lyris.bundle" refs/heads/main HEAD
 git bundle verify "$out/lyris.bundle"
 python3 scripts/sbom.py > "$out/dependencies.cdx.json"
 python3 scripts/notices.py > "$out/CARGO-NOTICES.txt"
-cp README.md README_EN.md LICENSE TEST_REPORT.md SECURITY.md "$out/"
+# Keep documentation links, command paths and the offline deployment kit usable
+# directly in the distribution. Include only versioned files.
+git archive HEAD | tar -xf - -C "$out"
+if [[ -n "${2:-}" ]]; then
+    # Only pass an explicitly reviewed, credential-free test evidence archive.
+    install -m644 "$2" "$out/evidence.tar.gz"
+fi
 (
   cd "$out"
-  LC_ALL=C sha256sum -- * > ../.lyris-checksums-$$
-  mv ../.lyris-checksums-$$ SHA256SUMS
-  sha256sum -c SHA256SUMS
+  find . -type f ! -path ./SHA256SUMS -print0 |
+    LC_ALL=C sort -z | xargs -0 sha256sum -- > SHA256SUMS
+  sha256sum --quiet -c SHA256SUMS
 )
