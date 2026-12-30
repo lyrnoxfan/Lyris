@@ -50,3 +50,5 @@ for file in server.json users.json; do
     test "$(stat -c %a "$config/$file")" = 600
 done
 printf '%s\n' "Staged installation and removal checks passed"
+
+python3 "$here/../../tests/quick_install.py" "$binary"

@@ -186,6 +186,14 @@ jobs:
             ../../target/aarch64-linux-android/release/lyris \
             ../../dist/android-latest/Lyris-latest-arm64-v8a.apk
           (cd dist/android-latest && sha256sum Lyris-latest-arm64-v8a.apk > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: lyris-distribution, path: verified}
+      - name: Package the two verified Linux binaries with the offline installer
+        run: |
+          (cd verified && sha256sum -c SHA256SUMS)
+          for arch in amd64 arm64; do
+            scripts/linux/package-kit.sh "$arch" "verified/lyris-linux-$arch" dist/android-latest
+          done
       - name: Publish to the rolling android-latest prerelease
         env:
           GH_TOKEN: ${{ github.token }}
@@ -195,19 +203,23 @@ jobs:
           Lyris main 自动构建 · commit $short
 
           - 每次推送 main 自动构建并发布到这里，资产始终是最新 main。
-          - 这是 CI 测试签名包，不是正式证书包：可以覆盖安装之前的 android-latest 包，但不能覆盖正式版（v0.1.0 / v0.2.0）。从正式版切换请先备份配置、停止代理，再卸载正式版后安装。
+          - Linux 服务器下载对应的 Lyris-linux-amd64.tar.gz 或 Lyris-linux-arm64.tar.gz 和同名 .sha256 文件。校验、解压后执行 sudo bash lyris/lyris.sh。
+          - Android 是 CI 测试签名包，不是正式证书包：可以覆盖安装之前的 android-latest 包，但不能覆盖正式版（v0.1.0 / v0.2.0）。从正式版切换请先备份配置、停止代理，再卸载正式版后安装。
           - 下载 Lyris-latest-arm64-v8a.apk 和 SHA256SUMS，执行 sha256sum -c SHA256SUMS 核对。
           EOF
           if gh release view android-latest --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload android-latest dist/android-latest/Lyris-latest-arm64-v8a.apk dist/android-latest/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload android-latest dist/android-latest/* --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit android-latest --repo "$GITHUB_REPOSITORY" --title "Lyris latest (main $short)" --notes-file notes.md --prerelease
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/android-latest" -f sha="$GITHUB_SHA" -F force=true > /dev/null
           else
-            gh release create android-latest dist/android-latest/Lyris-latest-arm64-v8a.apk dist/android-latest/SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Lyris latest (main $short)" --notes-file notes.md
+            gh release create android-latest dist/android-latest/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Lyris latest (main $short)" --notes-file notes.md
           fi
           gh release download android-latest --repo "$GITHUB_REPOSITORY" -D downloaded
           cmp dist/android-latest/SHA256SUMS downloaded/SHA256SUMS
-          (cd downloaded && sha256sum -c SHA256SUMS)
+          (cd downloaded && sha256sum -c SHA256SUMS && sha256sum -c Lyris-linux-*.sha256)
+          for file in dist/android-latest/Lyris-linux-*; do
+            cmp "$file" "downloaded/$(basename "$file")"
+          done
   publish-apk:
     needs: checksums
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.LYRIS_AUTO_RELEASE == 'true'

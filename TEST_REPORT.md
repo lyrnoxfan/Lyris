@@ -15,6 +15,11 @@
 - 复跑 `:app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 和 `scripts/verify-apk.sh`，28/28 项 Android 测试通过，含 API 29、37 两项监听请求检查。14 张宿主截图与第二轮逐字节一致。Lint 0 错误，剩余 4 条警告涉及预测性返回的最低版本、ChromeOS x86_64、备份规则和单色图标。
 - All 28 Android host tests passed after fixing the API 29 VPN request. Lint now runs in the Android build with zero errors and four warnings covering the predictive back attribute, the ARM64-only target, backup declarations and monochrome launcher icon. No physical VPN was started.
 
+### Linux 一键安装 · Offline Linux kit
+
+- `scripts/linux/test-install.sh target/release/lyris` 在临时目录内验证打包、SHA-256、错误地址和端口、权限、重复安装、程序篡改拒绝、更新与卸载重装。使用新签发的临时凭据在回环启动真实服务，兑换邀请并完成认证，验证重复兑换失败、HUP 撤销后旧设备被拒绝且新设备可用。
+- The offline installer was tested with a temporary filesystem root and real loopback enrollment. The staged test skips live systemd commands. Unit verification does not establish boot behavior, public reachability or automatic rollback on a target VPS.
+
 ## 结论 · Decision
 
 本版可在授权环境内测试。RMX8899、Android 17、KernelSU 设备兼容性、长期耗电和极端弱网交付尚未达到 1.0 验收要求。没有使用客户凭据或修改宿主机网络。真实 Linux 转发测试与 Android 设备验证分开记录。

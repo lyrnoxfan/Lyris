@@ -1,65 +1,67 @@
 # Lyris
 
-[中文](README.md) · [Test report](TEST_REPORT.md) · [Android](client/android/README.md) · [Deployment](docs/deploy.en.md) · [Configuration](docs/config.en.md) · [Security](SECURITY.md)
+[中文](README.md) · [Downloads](https://github.com/lyrnoxfan/Lyris/releases/tag/android-latest) · [Android guide](client/android/README.md)
 
-Lyris is an independent proxy implementation. One Rust executable provides the client, Linux relay or exit, credential administration and privileged interception helper. The Kotlin and Jetpack Compose client bundles an ARM64 executable. Lyris Protocol 1 runs over mutually authenticated TLS 1.3, native QUIC streams and DATAGRAM. No third-party proxy executable is required.
-
-[0.2 usage](docs/0.2.md) · [Mainland data](rules/mainland/README.md) · [Detached Root sessions](docs/daemon.en.md)
-
-Search or import profiles on the Nodes page, then choose existing nodes in entry-to-exit order. Mainland mode proxies unknown destinations. Per-app routing has been removed from Android.
+Run a private proxy on your own Linux server and connect an Android phone with a one-time invitation. The app includes the Lyris core and supports Android VPN and Root interception.
 
 <p>
-  <img src="docs/screens/main/nodes.png" width="23%" alt="Node list">
-  <img src="docs/screens/main/chain-picker.png" width="23%" alt="Select relay">
-  <img src="docs/screens/main/chain-editor.png" width="23%" alt="Chain editor">
-  <img src="docs/screens/main/nodes-amoled.png" width="23%" alt="AMOLED node list">
+  <img src="docs/screens/main/home.png" width="30%" alt="Import your first node">
+  <img src="docs/screens/main/routing.png" width="30%" alt="Choose how traffic is routed">
+  <img src="docs/screens/main/settings.png" width="30%" alt="Choose a network mode">
 </p>
 
-Android 17 host renders of main with temporary test profiles.
-Long-press and select two to four nodes to build a chain in order. Expand Custom rules in Routing to edit exceptions while keeping the active mode. Find traffic, logs and core diagnostics in Status.
+## Connect your phone
 
-[Node list](docs/screens/main/nodes.png) · [Chain editor](docs/screens/main/chain-editor.png) · [Routing](docs/screens/main/routing.png) · [Custom rules](docs/screens/main/routing-zh.png) · [Status](docs/screens/main/overview.png)
+1. Install the [ARM64 test APK](https://github.com/lyrnoxfan/Lyris/releases/download/android-latest/Lyris-latest-arm64-v8a.apk) on Android 10 or later. If you already have a stable release, read [Upgrades](#upgrades) first.
+2. Copy the `lyris://enroll/` invitation and tap **Import from clipboard** in Nodes. Check the server address before accepting. If you need an invitation, set up a server below.
+3. In Settings, select **VPN** under Network mode. Go back to Nodes, tap the power button and approve Android's request. Local mode only serves apps configured to use its proxy ports.
+4. For direct access to mainland China with other traffic proxied, select **Mainland China** in Routing.
 
-**0.2.0 needs device validation.** Android 17, KernelSU, dual-stack TPROXY, suspend recovery and sustained energy consumption still require device testing. The extreme-loss experiments show poor datagram delivery. Do not rely on the debug APK as your sole network path.
+## Set up a Linux server
 
-## Run a local test
+Use Debian or Ubuntu with systemd. **From a fresh checkout with GitHub CLI signed in**, run `bash lyris.sh` to fetch the kit for this server. If a local release binary is already built, use `sudo bash lyris.sh`.
 
-Use Linux with stable Rust, a C compiler, Python 3.10+ and OpenSSL. This build used Rust 1.101.0. From the source directory run the following.
+**Offline installation**  Run `uname -m` on the server. Download both files for its architecture and transfer them to the same directory. The archive includes the binary and [installer](lyris.sh). You can keep your GitHub credentials off the server.
 
-```sh
-cargo build --locked
-python3 tests/e2e.py
-python3 tests/client_chain.py
+| Architecture | Archive | Checksum |
+| --- | --- | --- |
+| `x86_64` | [AMD64](https://github.com/lyrnoxfan/Lyris/releases/download/android-latest/Lyris-linux-amd64.tar.gz) | [SHA-256](https://github.com/lyrnoxfan/Lyris/releases/download/android-latest/Lyris-linux-amd64.tar.gz.sha256) |
+| `aarch64` | [ARM64](https://github.com/lyrnoxfan/Lyris/releases/download/android-latest/Lyris-linux-arm64.tar.gz) | [SHA-256](https://github.com/lyrnoxfan/Lyris/releases/download/android-latest/Lyris-linux-arm64.tar.gz.sha256) |
+
+Run the following in that directory. On ARM64, set `arch=arm64` on the first line.
+
+```bash
+arch=amd64
+sha256sum -c "Lyris-linux-$arch.tar.gz.sha256" &&
+tar -xzf "Lyris-linux-$arch.tar.gz" &&
+sudo bash lyris/lyris.sh
 ```
 
-The process suite creates temporary CAs, a client, relay, exit, restricted exit, TLS echo service and DNS authority on loopback. It checks payloads, invalid identities, policy changes, failures and reconnects. Private destinations are enabled only in scoped test fixtures. Set `LYRIS_BIN` to a prebuilt executable to skip compilation. A [credential-free loopback example](configs/README.md) is available for local policy checks.
+Enter a domain or public IP reachable from your phone. The installer creates certificates, starts the service, enables it at boot and displays an invitation for the first device, `phone`. **Each invitation works once and expires in ten minutes.** Share it only with the intended device.
 
-## Provision a node
+Allow the clients you need through the cloud security group and server firewall on **TCP and UDP 4433**. The installer leaves firewall rules unchanged. To use a different port, replace the last line on first install with `sudo bash lyris/lyris.sh install your-domain.example 8443` and substitute your own domain.
 
-Select the matching Linux binary and check SHA256SUMS against a trusted copy. On a trusted administration machine replace the documentation hostname with your reachable node and certificate identity. Use a fresh directory.
+### Manage the server
 
-```sh
-umask 077
-bin="$PWD/lyris-linux-amd64"
-chmod 755 "$bin"
-admin="$HOME/lyris-authority"
-"$bin" init --dir "$admin" --addr proxy.example.org:4433 --server-name proxy.example.org
-"$bin" users add phone --dir "$admin"
-"$bin" node "$admin/phone.json" --qr "$admin/phone.svg"
+```bash
+sudo bash lyris/lyris.sh invite tablet   # Use a fresh name for each invitation
+sudo bash lyris/lyris.sh list            # List device names
+sudo bash lyris/lyris.sh revoke tablet   # Remove access
+sudo bash lyris/lyris.sh status          # Show service status
+sudo bash lyris/lyris.sh update          # Run from a newly downloaded and extracted kit
+sudo bash lyris/lyris.sh uninstall       # Stop and remove, keeping credentials and settings
 ```
 
-1. Follow [deployment](docs/deploy.en.md) for systemd, containers and runtime files. Allow authorized clients to reach TCP and UDP 4433. Review egress restrictions. Keep the issuing directory offline. Never share issuer.json or server.json with clients.
-2. Install `Lyris-v0.2.0-arm64-v8a.apk`. Import the private phone.json or redeem a [single-use invitation](docs/config.en.md) from a trusted source. The optional SVG contains a device key. Render it privately if needed. Verify local mode and prepare emergency recovery before enabling Root. Root requires no Termux or external module. For non-root devices, select VPN and grant system consent.
-3. For a Linux client, copy phone.json into a private directory, set permissions to 0600 and run `lyris client phone.json` from there. Local mixed proxy and DNS default to 127.0.0.1 ports 1080 and 1053. Use `lyris status control.sock` and `lyris stop control.sock`. Transparent mode disables both separate local ports.
+Reinstalling keeps authorized devices. Back up `/var/lib/lyris/authority` and `/etc/lyris` securely. Never send either to a phone. For an offline signing authority, follow the [manual deployment guide](docs/deploy.en.md).
 
-## Reference
+## Everyday use
 
-- [Architecture](ARCHITECTURE.md), [research and pinned source revisions](docs/research.md), [decisions](DECISIONS.md)
-- [Protocol](docs/protocol.en.md), [FEC, congestion control and presets](docs/fec.en.md)
-- [CLI, credentials and management API](docs/config.en.md), [schema](configs/README.md)
-- [Routing](docs/routing.en.md), [DNS](docs/dns.en.md), [chaining and troubleshooting](docs/operations.md)
-- [Android build and recovery](client/android/README.md), [development and dependencies](docs/development.md)
-- [Datagram experiments](benchmarks/README.md), [full-path measurements](benchmarks/FULLCHAIN.md)
-- [Status](PROGRESS.md), [roadmap](PLAN.md), [changes](CHANGELOG.md), [license](LICENSE)
+- **Chain nodes** by long-pressing the entry and selecting the remaining nodes in order. Tap the link icon to review or reorder two to four hops.
+- **Add exceptions** under Routing → Custom rules. They take priority over mainland classification. Both global modes pause them.
+- **Use Root** after saving the [emergency recovery script](client/android/scripts/recover-android.sh) and stopping VPN. The TPROXY daemon can keep running after you close the app. If networking fails after stopping, open Settings → Emergency recovery.
 
-No analytics, advertising or automatic subscription refresh is enabled. Third-party components retain their own licenses.
+## Upgrades
+
+The links above follow `main`. Test APKs and [stable builds](https://github.com/lyrnoxfan/Lyris/releases/latest) have different signing certificates. Before switching channels, stop the proxy, confirm connectivity and export an encrypted backup. The screenshots are Android 17 host renders. KernelSU background operation and wake recovery still need hardware testing.
+
+[Deployment and Docker](docs/deploy.en.md) · [Routing](docs/routing.en.md) · [DNS](docs/dns.en.md) · [Operations](docs/operations.md) · [Development](docs/development.md) · [Protocol](docs/protocol.en.md) · [Test report](TEST_REPORT.md) · [Security](SECURITY.md) · [License](LICENSE)

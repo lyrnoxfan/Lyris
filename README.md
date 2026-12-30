@@ -1,70 +1,67 @@
 # Lyris
 
-[English](README_EN.md) · [验证结果](TEST_REPORT.md) · [Android](client/android/README.md) · [部署](docs/deploy.md) · [配置与管理](docs/config.md) · [安全说明](SECURITY.md)
+[English](README_EN.md) · [下载](https://github.com/lyrnoxfan/Lyris/releases/tag/android-latest) · [使用手册](client/android/README.md)
 
-Lyris 是一套独立实现的网络代理。一个 Rust 可执行文件可运行客户端、Linux 出口或中继，也负责身份管理。Android 客户端用 Kotlin 和 Jetpack Compose 编写，APK 内置 ARM64 内核。转发协议使用相互认证的 TLS 1.3、原生 QUIC 双向流和 DATAGRAM。没有对其他代理程序的运行依赖。
-
-[0.2 使用指南](docs/0.2.md) · [中国大陆规则来源](rules/mainland/README.md) · [独立 Root 会话](docs/daemon.md)
-
-从「节点」搜索或导入设备配置。选取已有节点即可按入口到出口保存一条链路。路由可选择中国大陆直连，未识别的目标默认走代理。Android 已移除应用分流。
+Lyris 是一套自建代理。把服务端装在自己的 Linux 服务器上，手机用一次性邀请连接。Android 客户端内置内核，可以用 VPN，也可以用 Root 透明代理。
 
 <p>
-  <img src="docs/screens/main/nodes.png" width="23%" alt="节点列表">
-  <img src="docs/screens/main/chain-picker.png" width="23%" alt="选择中继">
-  <img src="docs/screens/main/chain-editor.png" width="23%" alt="链路顺序">
-  <img src="docs/screens/main/nodes-amoled.png" width="23%" alt="AMOLED 节点列表">
+  <img src="docs/screens/main/nodes.png" width="30%" alt="选择节点">
+  <img src="docs/screens/main/chain-editor.png" width="30%" alt="用已有节点串联">
+  <img src="docs/screens/main/routing-zh.png" width="30%" alt="大陆直连与自定义规则">
 </p>
 
-当前 main 的 Android 17 宿主渲染。示例节点仅用于界面测试。
-节点页长按选 2 至 4 个节点即可按顺序建立链路。在路由页展开自定义规则，保存例外会保留当前模式。流量、日志与内核诊断集中在状态页。
+## 手机怎么连
 
-[节点列表](docs/screens/main/nodes.png) · [链路编辑](docs/screens/main/chain-editor.png) · [路由选择](docs/screens/main/routing.png) · [规则示例](docs/screens/main/routing-zh.png) · [状态](docs/screens/main/overview.png)
+1. 下载 [Android ARM64 测试版](https://github.com/lyrnoxfan/Lyris/releases/download/android-latest/Lyris-latest-arm64-v8a.apk)，支持 Android 10 及以上。已有正式版的用户请看[升级说明](#升级前先看这里)。
+2. 复制服务器生成的 `lyris://enroll/` 邀请，在「节点」点「从剪贴板导入」。核对服务器地址后确认。还没有邀请？先按下方步骤搭建服务器。
+3. 在「设置 → 接管方式」选择 **VPN**，回到「节点」点右下角电源键，允许系统连接。默认的「本地代理」只给手动设置代理的应用使用。
+4. 想让中国大陆流量直连、其他流量走代理，在「路由」选 **大陆直连** 即可。
 
-**0.2.0 仍需真机验收。** 请先在授权的本地环境验证。Android 17、KernelSU、双栈 TPROXY、休眠恢复和长期耗电尚未在目标设备上验收。弱网实验中，极端丢包时数据报交付率很低。请勿把调试签名的 APK 当作日常唯一网络入口。
+## 一键搭建服务器
 
-## 从本机开始
+准备一台运行 systemd 的 Debian 或 Ubuntu 服务器。**已经克隆仓库并登录 GitHub CLI** 的用户，在仓库根目录运行 `bash lyris.sh` 即可自动下载对应架构的安装包。已有本地编译产物时使用 `sudo bash lyris.sh`。
 
-Linux 需要稳定版 Rust、C 编译器、Python 3.10+ 和 OpenSSL。锁文件与测试使用 Rust 1.101.0。解压源码并进入项目根目录，执行以下命令即可跑一条完整、无需公网节点的链路。
+**离线安装**　运行 `uname -m`，按结果下载对应的两个文件，再上传到服务器的同一个目录。安装包内已有程序和[安装脚本](lyris.sh)，服务器无需编译，也无需登录 GitHub。
 
-```sh
-cargo build --locked
-python3 tests/e2e.py
-python3 tests/client_chain.py
+| 架构 | 安装包 | 校验文件 |
+| --- | --- | --- |
+| `x86_64` | [AMD64](https://github.com/lyrnoxfan/Lyris/releases/download/android-latest/Lyris-linux-amd64.tar.gz) | [SHA-256](https://github.com/lyrnoxfan/Lyris/releases/download/android-latest/Lyris-linux-amd64.tar.gz.sha256) |
+| `aarch64` | [ARM64](https://github.com/lyrnoxfan/Lyris/releases/download/android-latest/Lyris-linux-arm64.tar.gz) | [SHA-256](https://github.com/lyrnoxfan/Lyris/releases/download/android-latest/Lyris-linux-arm64.tar.gz.sha256) |
+
+在文件所在目录执行以下命令。ARM64 服务器把第一行改成 `arch=arm64`。
+
+```bash
+arch=amd64
+sha256sum -c "Lyris-linux-$arch.tar.gz.sha256" &&
+tar -xzf "Lyris-linux-$arch.tar.gz" &&
+sudo bash lyris/lyris.sh
 ```
 
-测试使用临时目录和独立 CA，启动本地客户端、中继、出口、受限出口、HTTPS、DNS 与回显服务。它验证数据内容、错误凭据、策略重载、故障和重连。测试中的内网放行参数仅用于回环环境。若已有本机可执行文件，设置 `LYRIS_BIN` 指向它可跳过编译。只需检查本机规则时，也可使用[无凭据的回环示例](configs/README.md)。
+按提示输入手机能访问的域名或公网 IP。脚本会创建证书、启动服务、设置开机自启，并在终端显示第一台设备 `phone` 的邀请。**邀请只能用一次，10 分钟内有效。** 请只发给要接入的设备。
 
-## 连接自己的节点
+默认端口为 **4433**。请在云安全组和防火墙中允许必要来源访问该端口的 TCP 和 UDP。脚本不会改动防火墙。想换端口，首次安装时将最后一行改成 `sudo bash lyris/lyris.sh install 你的域名 8443`。
 
-1. 按 CPU 选择 `lyris-linux-amd64` 或 `lyris-linux-arm64`。核对 `SHA256SUMS` 后赋予执行权限。将路径放入 `bin`，把下方示例域名换成实际可达的节点地址和证书名。管理目录必须是新目录。
-2. 只在受信任的管理机上签发。运行目录只放服务端配置、用户表和需要的邀请。安全保存签发目录，勿向客户端发送 `issuer.json` 或 `server.json`。
+### 常用命令
 
-```sh
-umask 077
-bin="$PWD/lyris-linux-amd64"
-chmod 755 "$bin"
-admin="$HOME/lyris-authority"
-"$bin" init --dir "$admin" --addr proxy.example.org:4433 --server-name proxy.example.org
-"$bin" users add phone --dir "$admin"
-"$bin" node "$admin/phone.json" --qr "$admin/phone.svg"
+```bash
+sudo bash lyris/lyris.sh invite tablet   # 给另一台设备发邀请，过期后也可换个新名字再签发
+sudo bash lyris/lyris.sh list            # 查看设备名
+sudo bash lyris/lyris.sh revoke tablet   # 撤销该设备
+sudo bash lyris/lyris.sh status          # 查看运行状态
+sudo bash lyris/lyris.sh update          # 下载并解压新包后，从新目录运行
+sudo bash lyris/lyris.sh uninstall       # 停止并卸载，保留证书和配置
 ```
 
-3. 按 [Linux 教程](docs/deploy.md) 启动前台进程、systemd 或 Docker Compose 服务。按需允许获授权客户端访问 UDP 和 TCP 4433。默认拒绝本机、私网和常见云元数据目标。请先核对出口防火墙。
-4. 安装 `Lyris-v0.2.0-arm64-v8a.apk`。从可信渠道导入设备专属的 `phone.json`，或使用[一次性邀请](docs/config.md)。上面的 SVG 是含设备私钥的敏感导出，宜在可信离线设备上展示或转为位图。先验证本地代理，再按 [Android 指南](client/android/README.md) 准备恢复脚本和开启 Root。Root 接管无需 Termux 或额外模块。免 Root 设备可选择 VPN 并允许系统授权。
-5. Linux 客户端将个人配置放入独立 0700 目录并设置为 0600。进入该目录运行 `lyris client phone.json`。默认混合代理为 `127.0.0.1:1080`，DNS 为 `127.0.0.1:1053`。用 `lyris status control.sock` 查看真实连接、`lyris stop control.sock` 停止。透明模式会关闭上述两个独立端口。
+重复安装会保留设备授权。请妥善备份服务器上的 `/var/lib/lyris/authority` 和 `/etc/lyris`，不要发到手机。需要把签发私钥留在离线管理机上，请用[手动部署](docs/deploy.md)。
 
-## 设计和使用
+## 日常使用
 
-| 文档 | 内容 |
-| --- | --- |
-| [架构](ARCHITECTURE.md) · [技术调研](docs/research.md) · [决策](DECISIONS.md) | 进程边界、开源项目具体版本和许可证、设计依据 |
-| [Lyris Protocol 1](docs/protocol.md) · [纠删码](docs/fec.md) | 握手、帧格式、兼容性、FEC、拥塞控制和预设 |
-| [配置](docs/config.md) · [JSON Schema](configs/README.md) | 完整的本地启动示例、凭据轮换、CLI 与 Unix 控制接口 |
-| [路由](docs/routing.md) · [DNS](docs/dns.md) | 规则组合、GeoIP、域名集合、FakeIP、解析路径和故障切换 |
-| [部署](docs/deploy.md) · [操作手册](docs/operations.md) | 服务部署、链式代理、故障排查和回归验证 |
-| [Android](client/android/README.md) · [应急恢复](client/android/scripts/recover-android.sh) | 原生客户端构建、使用、权限、透明代理和恢复 |
-| [开发](docs/development.md) · [安全](SECURITY.md) · [测试报告](TEST_REPORT.md) | 编译、复现、已知边界和审查结果 |
-| [网络实验](benchmarks/README.md) · [全链路实测](benchmarks/FULLCHAIN.md) | 回环传输、丢包模拟、原始数据及测量限制 |
-| [进度](PROGRESS.md) · [路线](PLAN.md) · [变更](CHANGELOG.md) | 当前状态和后续验收 |
+- **串联节点**　长按入口节点，按顺序选到出口，再点链路图标。支持 2 到 4 跳，保存前可以调整顺序。
+- **添加分流例外**　在「路由 → 自定义规则」里添加。大陆直连会先匹配这些规则，两种全局模式会暂停它们。
+- **使用 Root**　先保存[紧急恢复脚本](client/android/scripts/recover-android.sh)，停掉 VPN 后再切到 Root。TPROXY 守护进程可在退出应用后继续运行。停止后若网络异常，打开「设置 → 紧急恢复」。
 
-原始代码权利保留见 [LICENSE](LICENSE)。第三方组件遵循各自许可，详见[依赖说明](docs/development.md)。默认无分析遥测、广告或自动订阅刷新。
+## 升级前先看这里
+
+上面的下载链接跟随 `main` 更新。测试 APK 与[正式版](https://github.com/lyrnoxfan/Lyris/releases/latest)的签名不同，不能互相覆盖安装。切换前请先停止代理、确认网络恢复并导出加密备份。当前界面图来自 Android 17 宿主渲染，KernelSU 后台运行和休眠恢复仍需真机验证。
+
+[服务端与 Docker](docs/deploy.md) · [路由](docs/routing.md) · [DNS](docs/dns.md) · [常见问题与运维](docs/operations.md) · [开发与编译](docs/development.md) · [协议](docs/protocol.md) · [测试报告](TEST_REPORT.md) · [安全](SECURITY.md) · [许可](LICENSE)
