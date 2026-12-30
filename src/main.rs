@@ -97,6 +97,9 @@ enum Command {
     },
     Probe {
         file: String,
+        /// Time an HTTPS 204 request through this node after TLS setup.
+        #[arg(long)]
+        cloudflare: bool,
     },
     Route {
         file: String,
@@ -227,15 +230,20 @@ async fn main() -> Result<()> {
         Command::Stop { socket } => client::control(&socket, "stop").await?,
         Command::Reload { socket } => client::control(&socket, "reload").await?,
         Command::Network { socket } => client::control(&socket, "network").await?,
-        Command::Probe { file } => {
+        Command::Probe { file, cloudflare } => {
             let p = tunnel::Peer::new(
                 config::read(&file)?,
                 fec::Settings::new("auto", None)?,
                 stats::Stats::new(),
             )?;
             let start = std::time::Instant::now();
-            timeout(tunnel::SETUP, p.probe()).await??;
-            println!("{}", json!({"rtt_ms":start.elapsed().as_millis()}));
+            let elapsed = if cloudflare {
+                timeout(tunnel::SETUP, p.cloudflare_probe()).await??
+            } else {
+                timeout(tunnel::SETUP, p.probe()).await??;
+                start.elapsed()
+            };
+            println!("{}", json!({"rtt_ms":elapsed.as_millis()}));
         }
         Command::Route {
             file,

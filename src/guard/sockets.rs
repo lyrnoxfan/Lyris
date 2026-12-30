@@ -491,7 +491,9 @@ pub(super) async fn udp_loop(
             } else {
                 owner(src, dest, true)
             };
-            if (verify_uid && expected.is_none()) || !opt.accepts(expected.map(|o| o.uid)) {
+            if (verify_uid && expected.is_none())
+                || !opt.accepts(expected.map(|o| o.uid), dest.port())
+            {
                 continue;
             }
             let (tx, rx) = mpsc::channel::<Queued>(16);

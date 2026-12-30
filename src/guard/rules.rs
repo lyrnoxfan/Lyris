@@ -13,6 +13,7 @@ use std::{
 };
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(Clone))]
 struct Plan {
     uid: u32,
     tag: u32,
@@ -29,6 +30,9 @@ struct Plan {
     downstream: Vec<String>,
     #[serde(default)]
     bpf: bool,
+    // Old journals must regenerate the original unconditional UID 0 exemption.
+    #[serde(default)]
+    capture_root_dns: bool,
 }
 pub(super) struct Lease {
     _lock: File,
@@ -464,6 +468,7 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
         lan: opt.lan,
         downstream,
         bpf: opt.bpf2socks,
+        capture_root_dns: !opt.bpf2socks && opt.include.is_empty() && opt.exclude.is_empty(),
     };
     let temp = root().join(format!("{}.tmp", p.tag));
     let mut f = OpenOptions::new()
@@ -616,10 +621,18 @@ impl Plan {
             format!("-N {pre}"),
             format!("-A {out} -o lo -j RETURN"),
         ];
-        for uid in [0, self.uid]
-            .into_iter()
-            .chain(self.exclude.iter().copied())
-        {
+        // Android netd can send DNS as root. Only global capture may
+        // intercept these shared queries. Keep other root traffic exempt.
+        if self.capture_root_dns && self.include.is_empty() && self.exclude.is_empty() {
+            for proto in ["tcp", "udp"] {
+                rules.push(format!(
+                    "-A {out} -m owner --uid-owner 0 -p {proto} ! --dport 53 -j RETURN"
+                ));
+            }
+        } else {
+            rules.push(format!("-A {out} -m owner --uid-owner 0 -j RETURN"));
+        }
+        for uid in [self.uid].into_iter().chain(self.exclude.iter().copied()) {
             rules.push(format!("-A {out} -m owner --uid-owner {uid} -j RETURN"));
         }
         let skip: &[&str] = if six {
@@ -1170,6 +1183,7 @@ mod tests {
             lan: true,
             downstream: vec![],
             bpf: false,
+            capture_root_dns: false,
         };
         assert!(plan.valid());
         assert!(plan.policy_present("9060: from all fwmark 0x2000000/0x2000000 lookup 28400"));
@@ -1184,6 +1198,21 @@ mod tests {
             assert!(rules.contains("-o lo -j RETURN"));
             assert!(rules.contains("--uid-owner 10101 -j RETURN"));
             assert!(rules.contains("--uid-owner 10441 -j MARK"));
+            assert!(rules.contains("--uid-owner 0 -j RETURN"));
+            let mut global = plan.clone();
+            global.include.clear();
+            assert!(
+                global
+                    .entries(v6, 5011)
+                    .join("\n")
+                    .contains("--uid-owner 0 -j RETURN")
+            );
+            global.capture_root_dns = true;
+            let all = global.entries(v6, 5011).join("\n");
+            assert!(!all.contains("--uid-owner 0 -j RETURN"));
+            for proto in ["tcp", "udp"] {
+                assert!(all.contains(&format!("--uid-owner 0 -p {proto} ! --dport 53 -j RETURN")));
+            }
             assert_eq!(rules.matches("-j TPROXY").count(), 2);
             assert!(!rules.contains(" -F "));
             assert_eq!(

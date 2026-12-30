@@ -1,3 +1,9 @@
+# 0.3.5
+
+- Root 全局 TPROXY 接管 UID 0 的 TCP/UDP 53 请求，保留旧版规则清理兼容性。
+- VPN 独立调度 TCP 协议栈，扩大 UDP 突发队列。
+- Android 单节点测速改为通过节点请求 Cloudflare，计时从 TLS 建连后开始，到收到 HTTP 204 状态行为止。
+
 # 0.3.4
 
 - 彻底修复 Android Root TPROXY 误报“路由标记被占用”：忽略 Android `netd` 与厂商规则中的宽掩码（`>=8` 位，如 `0xffe00000`、`0xfff00000`、`0x3fffffff`、`0xffffffff`）并跳过 `--comment` 注释，将标记候选池扩展到 `21..30` 位并参考 `AsteriskNG` 优先使用高安全位 29/30（`0x20000000` / `0x40000000`）。

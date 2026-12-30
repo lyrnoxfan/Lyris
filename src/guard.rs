@@ -55,7 +55,10 @@ struct Origin {
     udp: bool,
 }
 impl Options {
-    fn accepts(&self, uid: Option<u32>) -> bool {
+    fn accepts(&self, uid: Option<u32>, port: u16) -> bool {
+        if uid == Some(0) && port == 53 && self.include.is_empty() && self.exclude.is_empty() {
+            return true;
+        }
         match uid {
             Some(id) => {
                 ((cfg!(test) && self.uid == 0) || (id != self.uid && id != 0))
@@ -214,7 +217,10 @@ async fn forward_tcp(
     sock.set_nodelay(true)?;
     let mut local = opt.connect().await?;
     let uid = sockets::owner(src, dest, false).map(|owner| owner.uid);
-    ensure!(opt.accepts(uid), "unexpected TCP application identity");
+    ensure!(
+        opt.accepts(uid, dest.port()),
+        "unexpected TCP application identity"
+    );
     local.write_u8(2).await?;
     wire::send(
         &mut local,

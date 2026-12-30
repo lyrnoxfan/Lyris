@@ -1,3 +1,7 @@
+# 0.3.5 验证记录
+
+Linux 本地通过 Rust 测试、Clippy、端到端测试、独立命名空间 TUN 和 TPROXY 测试。IPv6 mangle 不可用，IPv6 透明接管仅检查策略、套接字和原目的地址。Cloudflare 公网请求受环境限制，仅验证本地 HTTP 状态处理。未做 Android 真机测速。
+
 # 0.3.4 验证记录 · Verification record
 
 - `scripts/verify.sh` 全量通过：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、59 项常规 Rust 测试（3 项 opt-in 测试维持忽略）以及全部 Python 集成套件（`e2e`、`web`、`client_chain`、`dns`、`schema`、`quick_install` 与 `scripts/linux/test-install.sh`）均通过。

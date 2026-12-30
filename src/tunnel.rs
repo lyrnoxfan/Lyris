@@ -674,6 +674,20 @@ impl Peer {
         }
         Ok(s)
     }
+    pub async fn cloudflare_probe(&self) -> Result<Duration> {
+        const HOST: &str = "cp.cloudflare.com";
+        let stream = self.tcp(Target::new(HOST.into(), 443)?, 0).await?;
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder_with_provider(lyris::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from(HOST)?, stream)
+            .await?;
+        measure_204(tls, HOST).await
+    }
     pub async fn probe(&self) -> Result<()> {
         if crate::web::selected(&self.node) {
             return self
@@ -703,6 +717,47 @@ impl Peer {
         wire::read(&mut s, 65535).await
     }
 }
+async fn measure_204(
+    mut stream: impl tokio::io::AsyncWrite + tokio::io::AsyncRead + Unpin,
+    host: &str,
+) -> Result<Duration> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let request =
+        format!("GET /generate_204 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let start = std::time::Instant::now();
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
+    let mut line = String::new();
+    BufReader::new(stream.take(1024))
+        .read_line(&mut line)
+        .await?;
+    ensure!(
+        line.starts_with("HTTP/1.1 204 ") && line.ends_with("\r\n"),
+        "expected Cloudflare HTTP 204"
+    );
+    Ok(start.elapsed())
+}
+
+#[tokio::test]
+async fn probe_requires_204() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    for status in [204, 200, 302] {
+        let (client, server) = tokio::io::duplex(256);
+        let response = async move {
+            let mut server = BufReader::new(server);
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "GET /generate_204 HTTP/1.1\r\n");
+            server
+                .write_all(format!("HTTP/1.1 {status} Response\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(measure_204(client, "test"), response);
+        assert_eq!(result.is_ok(), status == 204);
+    }
+}
+
 /// Each following server is authenticated by the client through the preceding
 /// stream. Only the entry address is ever dialed or resolved by the client.
 pub struct Chain {

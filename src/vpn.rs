@@ -84,7 +84,10 @@ pub async fn serve(state: State) -> Result<()> {
         .tcp_buffer_size(512)
         .udp_buffer_size(256)
         .build()?;
-    let runner = runner.context("TCP runner")?;
+    // Poll smoltcp independently of TUN I/O so both workers can make
+    // progress during bulk transfers. Dropping JoinSet cancels the stack.
+    let mut runners = JoinSet::new();
+    runners.spawn(runner.context("TCP runner")?);
     let (mut stack_in, mut stack_out) = stack.split();
     let mut tcp = tcp.context("missing TCP stack")?;
     let (mut udp_in, mut udp_out) = udp.context("missing UDP stack")?.split();
@@ -175,7 +178,7 @@ pub async fn serve(state: State) -> Result<()> {
                     }
                     if let std::collections::hash_map::Entry::Vacant(entry)=sessions.entry(pair){
                         let Ok(slot)=app.limit.clone().try_acquire_owned() else {continue};
-                        let (sender,receiver)=mpsc::channel(16);
+                        let (sender,receiver)=mpsc::channel(64);
                         entry.insert(sender);
                         let (app,tx)=(app.clone(),tx.clone());
                         tasks.spawn(async move{
@@ -192,7 +195,7 @@ pub async fn serve(state: State) -> Result<()> {
         }
     };
     tokio::select! {
-        r=runner=>r.context("VPN stack"),
+        r=runners.join_next()=>r.context("missing VPN runner")??.context("VPN stack"),
         r=input=>r, r=output=>r, r=outgoing=>r, r=dispatch=>r,
     }
 }

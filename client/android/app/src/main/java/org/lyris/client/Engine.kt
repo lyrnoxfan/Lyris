@@ -204,7 +204,7 @@ class Native(private val ctx: Context, private val dir: File = ctx.noBackupFiles
 
     suspend fun checkConfig(profile: Profile) = invoke(listOf("check", "-"), runtime(profile))
     suspend fun probe(node: Node): Long =
-        JSONObject(invoke(listOf("probe", "-"), node.fields().toString(), seconds = 20)).getLong("rtt_ms")
+        JSONObject(invoke(listOf("probe", "-", "--cloudflare"), node.fields().toString(), seconds = 20)).getLong("rtt_ms")
 
     suspend fun route(profile: Profile, host: String, port: Int, network: String): JSONObject =
         withContext(Dispatchers.IO) {
