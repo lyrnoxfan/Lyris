@@ -7,7 +7,7 @@ test -x "$bin"
 stage=$(mktemp -d "$PWD/target/staging.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 install -m755 "$bin" "$stage/lyris"
-for img in debian:12-slim debian:13-slim; do
+for img in debian:12-slim debian:13-slim ubuntu:22.04; do
   echo "Checking $img"
   docker run --rm -i --pull never --network none --read-only --user 65532:65532 \
     --pids-limit=128 --cap-drop ALL --security-opt=no-new-privileges \

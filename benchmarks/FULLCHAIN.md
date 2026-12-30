@@ -28,3 +28,11 @@ Defaults are three 8 MiB transfers per direction and 128 persistent echo probes.
 调试构建首轮共验证 240 MiB 的有效负载和 640 次持久连接回显。直连冷连接单次测得 135.759 ms，后续五次连接的中位数为 0.211 ms。此冷样本同时包含 Python 首次调用连接 API 的开销和共享主机的调度等待。请勿用这一差值估算代理协议成本，也不要将本轮吞吐率作为 100 Mb/s VPS 的验收结论。
 
 The debug run verified 240 MiB of bulk payload and 640 persistent-connection echoes. The first direct connection measured 135.759 ms, compared with a 0.211 ms median for five subsequent connections. That single cold sample includes first use of Python's connection API and shared-host scheduling time. It cannot isolate protocol overhead or establish capacity on a 100 Mb/s VPS.
+
+## 交付二进制 · Distribution binary
+
+[完整结果](fullchain-release/report.md) · [English results](fullchain-release/report.en.md) · [JSON](fullchain-release/results.json)
+
+使用 Linux AMD64 交付文件，release 配置的优化等级为 1，实际 SHA-256 记录于报告。工作环境同时执行其他构建与 QEMU 测试。服务进程固定单个逻辑 CPU，未给进程独占硬件，未限制到 100 Mbps 或 512 MiB。此实验不比较第三方代理，也不支持根据单次回环结果调整公网默认协议。
+
+This run used the exact AMD64 distribution binary, release profile with opt-level 1. Other build and emulation jobs were active. CPU affinity does not reserve hardware. No 100 Mbps network or 512 MiB limit was applied. The loopback experiment alone cannot establish which transport is best on a user's network.
