@@ -4,6 +4,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import android.content.ClipData
 import android.content.ClipDescription
@@ -79,7 +80,7 @@ private const val CHAINS = "\u0000"
     }
     if (tabs.size < 2) return
     BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 10.dp)) {
-        val cell = if (tabs.size <= 3 && maxWidth / tabs.size >= 106.dp) maxWidth / tabs.size else 126.dp
+        val cell = if (tabs.size <= 3 && maxWidth / tabs.size >= 96.dp) maxWidth / tabs.size else 126.dp
         LazyRow(Modifier.selectableGroup()) {
             items(tabs) { (key, name, n) ->
                 val active = current == key
@@ -221,7 +222,10 @@ private const val CHAINS = "\u0000"
     val empty = p.nodes.isEmpty() && p.mode != "direct" && !state.running && state.problem.isBlank()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 520.dp
-        Column(Modifier.fillMaxSize()) {
+        val controlsVisible = !empty && check.isEmpty()
+        // Keep the scroll viewport above the controls, including at intermediate
+        // scroll offsets. End padding alone only protects the final row.
+        Column(Modifier.fillMaxSize().padding(bottom = if (controlsVisible) 76.dp else 0.dp)) {
             Row(Modifier.fillMaxWidth().padding(top = if (compact) 0.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 if (compact) Text(t("代理节点", "Proxy nodes"), fontSize = 21.sp, modifier = Modifier.weight(1f),
@@ -286,7 +290,8 @@ private const val CHAINS = "\u0000"
                 }
                 IconButton(onClick = { remove = check }) { Icon(Icons.Rounded.Delete, t("删除所选", "Delete selected")) }
             }
-            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(top = 8.dp, bottom = if (empty) 16.dp else 86.dp)) {
+            LazyColumn(Modifier.weight(1f).testTag("node-list"),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 10.dp)) {
                 if (p.nodes.isEmpty()) {
                     item {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (compact) 16.dp else 58.dp),
@@ -329,7 +334,8 @@ private const val CHAINS = "\u0000"
                 }
             }
         }
-        if (!empty && check.isEmpty()) Box(Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = 7.dp)) {
+        if (controlsVisible) Box(Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = 7.dp)
+            .testTag("node-controls")) {
             QuickControls(state, busy, checking, shown.isNotEmpty(), ::probe, toggle)
         }
     }

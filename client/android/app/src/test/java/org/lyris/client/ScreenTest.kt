@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import androidx.compose.ui.test.*
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.Role
 import androidx.lifecycle.ViewModelProvider
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -131,6 +132,44 @@ class ScreenTest {
         ui.onNodeWithText("仅本地模式").assertExists()
         ui.onNodeWithText("启动").assertDoesNotExist()
         assertEquals(Phase.OFF, Engine.state.value.phase)
+    }
+
+    @Test
+    @Config(qualifiers = "en-rUS-w340dp-h740dp-normal-long-notround-port-notnight-xhdpi")
+    fun narrowNodeListAndBatchSelection() {
+        ui.waitUntil(30_000) { ui.onAllNodesWithText("Proxy nodes").fetchSemanticsNodes().isNotEmpty() }
+        val initial = fixture()
+        val first = initial.nodes.first()
+        val name = "华南中转线路 · 备用入口 03 · IPv6 优先"
+        val profile = initial.edited(first.name, first.edited(name,
+            "an-unusually-long-subdomain-for-layout-checks.example:8443", first.transport, first.group))
+        ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java].config.value = profile }
+        ui.onNodeWithContentDescription("设置").assertIsDisplayed()
+        ui.onNodeWithContentDescription("编辑 $name").assertIsDisplayed()
+        ui.onNodeWithContentDescription("启动").assertIsDisplayed()
+        val list = ui.onNodeWithTag("node-list")
+        val controls = ui.onNodeWithTag("node-controls")
+        fun checkClearance() {
+            assertTrue("Controls must not cover any part of the list",
+                list.fetchSemanticsNode().boundsInRoot.bottom <= controls.fetchSemanticsNode().boundsInRoot.top)
+        }
+        checkClearance()
+        capture("nodes-narrow")
+        list.performScrollToIndex(3)
+        ui.onNodeWithContentDescription("删除 出口示例").assertIsDisplayed()
+        checkClearance()
+        list.performScrollToIndex(0)
+        ui.onNodeWithText(name).performSemanticsAction(SemanticsActions.OnLongClick)
+        ui.onNodeWithContentDescription("测试所选节点").assertIsDisplayed()
+        ui.onNodeWithContentDescription("删除所选").assertIsDisplayed()
+        ui.onNodeWithContentDescription("启动").assertDoesNotExist()
+        ui.onNodeWithContentDescription("取消选择").performClick()
+        ui.onNodeWithContentDescription("启动").assertIsDisplayed()
+        ui.runOnIdle {
+            val model = ViewModelProvider(ui.activity)[AppModel::class.java]
+            assertEquals(profile, model.config.value)
+            assertEquals(Phase.OFF, Engine.state.value.phase)
+        }
     }
 
     private fun fixture(): Profile {
