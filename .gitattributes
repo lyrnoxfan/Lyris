@@ -1,5 +1,2 @@
-# The native verifier checks the exact bytes of these independently licensed files.
-rules/mainland/*.idx -text
-rules/mainland/pins.json text eol=lf
 *.sh text eol=lf
 gradlew text eol=lf

@@ -48,11 +48,17 @@ def verify(name, raw):
 
 with ZipFile(sys.argv[1]) as apk:
     root = Path("../../rules/mainland")
-    for item in root.iterdir():
-        if item.is_file():
-            name = "assets/rules/mainland/" + item.name
-            if apk.namelist().count(name) != 1 or apk.read(name) != item.read_bytes():
-                raise SystemExit(f"Missing or mismatched mainland file {item.name}")
+    # Android omits Git checkout metadata. Require an exact, duplicate-free
+    # set of assets including both data files, sources and all legal notices.
+    expected = {"assets/rules/mainland/" + p.name: p for p in root.iterdir()
+                if p.is_file() and p.name != ".gitattributes"}
+    packaged = [n for n in apk.namelist() if n.startswith("assets/rules/mainland/")]
+    required = {"domains.idx","networks.idx","pins.json","update.py","README.md"}
+    if not required <= {p.name for p in expected.values()} or sorted(packaged) != sorted(expected):
+        raise SystemExit("Missing, extra or duplicate mainland assets")
+    for name,item in expected.items():
+        if apk.read(name) != item.read_bytes():
+            raise SystemExit(f"Mismatched mainland file {item.name}")
     print("Verified offline mainland indexes, source converter and license notices")
     libs = [n for n in apk.namelist() if n.startswith("lib/") and n.endswith(".so")]
     if len(libs) != len(set(libs)) or "lib/arm64-v8a/liblyris.so" not in libs:

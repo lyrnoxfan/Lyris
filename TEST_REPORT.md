@@ -38,3 +38,9 @@ This is a pre-1.0 build for evaluation. Target-device compatibility, sustained p
 - 截图仅包含测试专用保留示例域名，无真实私钥、节点或模拟流量。ADB 未发现连接设备，主机无 KVM。没有在目标手机验证 KernelSU、SELinux、Android VPN 授权、休眠、双卡、120 Hz、辅助功能、设备重启及真实耗电。设备检查器的脚本分支使用固定测试输入校验。
 - Two rounds of host UI work found and fixed a duplicate text selector. All 18 tests passed in the standalone K2 and Robolectric rerun. The ten API 37 images above are host renders with ephemeral example profiles. No physical phone or emulator was available. App-level VPN consent, device suspend and Root persistence on the requested phone remain open.
 - AMD64 发布文件通过 MTU 1280、1400、1500 三轮隔离端到端测试。The three isolated MTU runs do not simulate path MTU black holes.
+
+## Android 构建复查 · Android build checks
+
+- Gradle `:app:testDebugUnitTest` 在选择器修复后也通过 18/18 项，无跳过。独立 K2 和 Gradle 两次渲染的 10 张 PNG 内容逐字节一致。Gradle 和直接 K2 均为宿主测试。The independent host pipelines produced byte-identical PNGs and passed all 18 checks.
+- ARM64 通过 NDK 29 交叉编译，目标 API 29，本地 release 内核使用 opt-level=1。SHA-256 为 `123557b415d9142a4e82ebfe8dea17b704295092b8c1107c182753b2cda3a0f2`。调试 APK 已核对 ABI、提取标志、清单、签名、16 KiB 对齐、非 WX 段、内置内核一致性和全部规则资源。The debug package was verified against the standalone binary and the rule sources.
+- GitHub 首次打包校验误要求 Android 包含 Git 的 .gitattributes 文件。修正后仅排除这个 Git 元数据文件，逐字节核对全部 12 项资源，同时拒绝重复或意外文件。在 Gradle 实际资源目录上生成完整、缺失许可、索引篡改、额外文件和重复文件五组测试归档，结果均符合预期。All 12 Android assets are compared byte-for-byte. The packaging check rejects missing, modified, extra and duplicate assets.
