@@ -3,6 +3,8 @@ package org.lyris.client
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import androidx.compose.ui.test.*
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.Role
 import androidx.lifecycle.ViewModelProvider
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import org.junit.Assert.*
@@ -22,6 +24,10 @@ import java.security.SecureRandom
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ScreenTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+
+    private fun tab(title: String) {
+        ui.onNode(hasText(title) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).performClick()
+    }
 
     private fun capture(page: String) {
         ui.waitForIdle()
@@ -48,7 +54,7 @@ class ScreenTest {
         val pages = listOf("Overview" to "Get started", "Routing" to "Traffic mode",
             "Activity" to "This session", "Settings" to "Connection")
         for ((page, target) in pages) {
-            ui.onNodeWithText(page).performClick()
+            tab(page)
             ui.onNodeWithText(target).assertExists()
             capture(page.lowercase())
         }
@@ -64,7 +70,7 @@ class ScreenTest {
         ui.onNodeWithText("Cancel").performClick()
         ui.activityRule.scenario.recreate()
         ui.waitUntil(30_000) { ui.onAllNodesWithText("Connection").fetchSemanticsNodes().isNotEmpty() }
-        ui.onNodeWithText("Nodes").performClick()
+        tab("Nodes")
         ui.onNodeWithText("Proxy nodes").assertExists()
         ui.runOnIdle {
             val model = ViewModelProvider(ui.activity)[AppModel::class.java]
@@ -72,10 +78,10 @@ class ScreenTest {
         }
         ui.onNodeWithText("代理节点").assertExists()
         capture("home-zh-black")
-        ui.onNodeWithText("设置").performClick()
+        tab("设置")
         ui.onNodeWithText("性能预设").assertExists()
         capture("settings-zh-black")
-        ui.onNodeWithText("节点").performClick()
+        tab("节点")
         // Ephemeral UI fixtures use reserved example names and random invalid DER.
         // No networking, provisioning, simulated latency or stored key material.
         val fixture = fixture()
@@ -94,7 +100,7 @@ class ScreenTest {
         ui.onNodeWithText("停用链路").assertExists()
         capture("chains")
         ui.onNodeWithContentDescription("返回").performClick()
-        ui.onNodeWithText("路由").performClick()
+        tab("路由")
         ui.onNodeWithText("大陆直连").assertExists()
         ui.onNodeWithText("DNS").performClick()
         ui.onNodeWithText("DoH").performClick()
