@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 : "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK}"
 tools="$ANDROID_HOME/build-tools/37.0.0"
 binary="${1:-../../target/aarch64-linux-android/release/lyris}"
-apk=app/build/outputs/apk/debug/app-debug.apk
+apk="${2:-app/build/outputs/apk/debug/app-debug.apk}"
 "$tools/apksigner" verify --verbose "$apk"
 "$tools/zipalign" -c -P 16 4 "$apk"
 "$tools/aapt2" dump badging "$apk" | grep -E "^(package|minSdkVersion|sdkVersion|targetSdkVersion|native-code|launchable-activity):"

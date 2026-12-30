@@ -49,7 +49,7 @@ Local packages use opt-level 1 with the locked release profile. Linux linking us
 - `tests/e2e.py` 真实启动多进程。临时密钥只在测试目录内，禁止持久化或公开。The TLS interoperability client in `tests/interop.py` uses Python's standard library and OpenSSL without sharing Rust framing code.
 - `tests/encrypted_dns.py` starts local TLS resolvers. `tests/lifecycle.py` exercises protected socket handling without Root. `tests/config_schema.py` compares schemas and real CLI behavior. 模糊测试使用固定种子，每次生成畸形输入。未运行覆盖率引导的长期模糊测试。
 - `scripts/package.sh` 读取已验证的三个标准二进制路径和调试包，在干净的 main 上归档。脚本检查 APK 内核一致性，输出源码、Git 历史、清单和 SHA256SUMS。It requires all three locally staged binaries and a debug APK. It creates an unpublished folder and refuses an existing output path. The second optional argument is a separately reviewed evidence archive. Hashes detect corruption only when checked against a trusted copy.
-- [CI](../.github/workflows/verify.yml) builds branches, pull requests and version tags. Only an explicit manual dispatch on a tag with the draft input enabled creates a draft. No public release or signing credential is configured. GitHub 托管运行器、权限及远端工作流仍需实际运行验证。
+- [CI](../.github/workflows/verify.yml) builds branches, pull requests and version tags. Only an explicit manual dispatch on a tag with the draft input enabled creates a draft. Signed APK publication on version tags requires owner configuration as described in the Android guide. GitHub 托管运行器、权限及远端工作流仍需实际运行验证。
 
 ## 依赖和许可 / Third parties
 

@@ -68,3 +68,9 @@ ls app/build/reports/lyris-ui/
 ## Host rendering scope
 
 The test runs the actual Compose activity under Robolectric's Android 17 framework and native renderer. It captures the application drawing output in memory at 411 × 890 dp and xhdpi while keeping secure-window protection enabled. The test covers onboarding, cancellation, the five main tabs, the root confirmation dialog, performance options, activity recreation, Chinese localization and the AMOLED theme. It supplies no fabricated traffic, nodes or metrics. After reviewing the first set of captures, the title baselines and device-setting summary were aligned, the chart gained matching directional colors and dashed grid lines, and a divider separates scrolling content from navigation. A second pass rendered and reviewed all seven views, including the two Chinese AMOLED screens. The phone's system bars, OEM dialogs, installed core, Android Keystore, KernelSU, standby and actual traffic still require a separate device check.
+
+## 正式签名与发布 / Release signing
+
+从仓库根目录构建 ARM64 内核并在 client/android 执行 `./gradlew :app:assembleRelease`。签名目录位于仓库外，包含别名 lyris 的 PKCS12 文件 lyris.p12 及权限 0600 的 password。设置 LYRIS_SIGNING_DIR 为绝对路径后，运行 `client/android/scripts/sign-release.sh v0.1.0`。它验证版本、签名指纹、非调试标志、原生库和哈希。调试版签名不同，切换前先备份配置，停止代理并确认恢复系统网络。
+
+For tag automation, protect version tags and restrict repository write access. Configure Actions secrets LYRIS_KEYSTORE_BASE64 (base64 of the existing PKCS12 file) and LYRIS_KEYSTORE_PASSWORD. Set repository variable LYRIS_AUTO_RELEASE to true. Increment versionCode and versionName before pushing a matching vMAJOR.MINOR.PATCH tag. After verification, the workflow signs and publishes only the release APK and SHA256SUMS. Keep a separate offline key backup. Never commit the key or password.
