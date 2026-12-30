@@ -8,6 +8,15 @@ Lyris is an independent proxy implementation. One Rust executable provides the c
 
 Search or import profiles on the Nodes page, then choose existing nodes in entry-to-exit order. Mainland mode proxies unknown destinations. Per-app routing has been removed from Android.
 
+<p>
+  <img src="docs/screens/0.2/nodes.png" width="23%" alt="Node list">
+  <img src="docs/screens/0.2/chain-picker.png" width="23%" alt="Select relay">
+  <img src="docs/screens/0.2/chain-editor.png" width="23%" alt="Chain editor">
+  <img src="docs/screens/0.2/nodes-amoled.png" width="23%" alt="AMOLED node list">
+</p>
+
+Android 17 host renders with temporary test profiles.
+
 [Node list](docs/screens/0.2/nodes.png) · [Chain editor](docs/screens/0.2/chain-editor.png) · [Routing](docs/screens/0.2/routing.png)
 
 **0.2.0 needs device validation.** Android 17, KernelSU, dual-stack TPROXY, suspend recovery and sustained energy consumption still require device testing. The extreme-loss experiments show poor datagram delivery. Do not rely on the debug APK as your sole network path.

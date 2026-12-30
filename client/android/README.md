@@ -6,8 +6,8 @@
 
 1. 在可信电脑核对 APK 的 SHA256 和签名。调试版与正式版使用不同证书。升级前先停止代理，确认网络恢复，导出加密备份。
 2. 首页右上角点加号，粘贴服务端生成的 `lyris://enroll/` 一次性邀请、单个或多行 `lyris://v1/` 私密节点链接，或打开客户端 JSON、节点文本或二维码图片。也可从“更多 → 从剪贴板导入”进入。核对预览后确认。邀请会发起一次联网注册。客户端 JSON 只导入节点，忽略监听、路由及提权设置。
-3. 节点可搜索、分组、手动改地址和端口、设置 TLS 验证名称、长按多选删除。以证书中的服务名作为 TLS 验证名称，变更连接地址无需更改验证名称。点击测速检测当前所列单节点的认证耗时。概览 RTT 是实际内核统计。手动更新 HTTPS 订阅可读取每行一个节点或含 nodes 的客户端 JSON，不跟随跳转。同名节点会被替换，缺失的旧节点保留。分享单节点链接或二维码会包含客户端私钥，优先分配新邀请。
-4. “更多 → 管理代理链”可保存多条命名链路。选 2 至 4 个互异节点，按入口、中继、出口排序，保存并激活。首跳采用节点自身传输，后续每跳 TLS/TCP。中间服务器必须可达下一跳且没有配置服务端 `next`。激活后 `proxy` 出站和默认代理 DNS 经链路转发，指定名称的出站仍按规则单独选择。链断开时不降级到单节点或直连。需停用后再删除活动链，先移除引用再删除成员。复制链路只复制名称与顺序。
+3. 有节点后可按名称、分组或地址搜索。分组标签仅筛选列表。点击节点名称选择节点，右侧三个按钮依次为分享或复制、编辑、删除。长按进入多选，可批量测速或删除。节点编辑可修改地址、端口和 TLS 验证名称。以证书中的服务名作为 TLS 验证名称，变更连接地址无需更改验证名称。右下角秒表测量列表中各个单节点的认证耗时，电源键启动或停止。多选模式下只测试选中的节点。概览 RTT 是实际内核统计。手动更新 HTTPS 订阅可读取每行一个节点或含 nodes 的客户端 JSON，不跟随跳转。同名节点会被替换，缺失的旧节点保留。分享单节点链接或二维码会包含客户端私钥，优先分配新邀请。
+4. “更多 → 管理代理链”可保存多条命名链路。点击路径上的名称选择已有节点。用“添加中继”和上下箭头将 2 至 4 个不同节点按入口、中继、出口排序，保存并激活。首跳采用节点自身传输，后续每跳 TLS/TCP。中间服务器必须可达下一跳且没有配置服务端 `next`。激活后 `proxy` 出站和默认代理 DNS 经链路转发，指定名称的出站仍按规则单独选择。链断开时不降级到单节点或直连。需停用后再删除活动链，先移除引用再删除成员。复制链路只复制名称与顺序。
 5. 在“路由”选择全局代理、规则、大陆直连或全局直连。大陆直连使用 APK 随附的独立离线规则，默认 DNS 经代理。高级 JSON 可配置 SOCKS5、HTTP CONNECT 出站及自定义 DNS 分流。选择系统、代理、DoH 或 DoT 时注意检查解析路径，使用加密 DNS 时按界面填写引导 IP。自定义 DNS 覆盖默认选择。路由诊断可离线匹配或显式发起解析。
 6. 默认本地代理模式在 `127.0.0.1:1080` 提供 HTTP、SOCKS5 混合入口，DNS 在 `127.0.0.1:1053`。设备上的其他应用也可能访问这些端口。本地模式不会修改系统代理。Android 17 连接局域网节点可能需要在设置中授权。先在本地模式确认节点正常。
 7. 停止会话后可以在“设置 → 接管方式”切换。VPN 首次启动时通过系统授权，使用双栈 TUN，系统撤销授权会停止会话。VPN 和本地模式使用 Android 前台服务，支持从通知停止。VPN 与 Root 互斥，均关闭额外的本地代理和 DNS 端口。私人 DNS 或应用自带 DoH 可能绕过普通端口 53 解析。
@@ -64,7 +64,7 @@ Use an isolated test profile and a separate management connection. Save the reco
 
 ## 界面与生命周期回归
 
-`ScreenTest` 在宿主机以 Robolectric 的 Android 17 框架和原生图形渲染器启动实际 `MainActivity`。窗口为 411 × 890 dp、xhdpi，保留 `FLAG_SECURE`。覆盖导入与取消、五页导航、Root 确认与取消、性能预设、Activity 重建、中文、AMOLED、链路选择和排序、DNS 编辑。链路截图使用仅存在于测试进程内的保留示例域名。不会生成虚假流量、建立代理或启动系统接管。
+`ScreenTest` 在宿主机以 Robolectric 的 Android 17 框架和原生图形渲染器启动实际 `MainActivity`。窗口为 411 × 890 dp 和 340 × 740 dp，均为 xhdpi，保留 `FLAG_SECURE`。覆盖导入与取消、五页导航、Root 确认与取消、性能预设、Activity 重建、中文、AMOLED、链路选择和排序、DNS 编辑、分组与搜索、多选、列表滚动后操作按钮可达性。链路截图使用仅存在于测试进程内的保留示例域名。不会生成虚假流量、建立代理或启动系统接管。
 
 ```sh
 ./gradlew :app:testDebugUnitTest --tests 'org.lyris.client.ScreenTest'
@@ -73,9 +73,13 @@ ls app/build/reports/lyris-ui/
 
 统计仅在需要的可见界面轮询。概览和诊断使用摘要，连接页读取列表，省电预设将采样间隔从一秒调整为两秒。其他界面重新获得焦点时可确认守护进程状态，此后通过文件事件观察控制套接字移除。宿主渲染无法验证真机系统栏、OEM 权限弹窗、120 Hz、Keystore、KernelSU、网络切换或耗电。
 
+## Node controls
+
+Tap a row to select a node. Group filters and text search leave the active route unchanged. The three inline actions open sharing, editing and removal. Use the stopwatch for individual authentication timings and the power control to start or stop. Long-press to test or remove multiple selected nodes. From More, choose Manage chains, tap a name to replace a hop and use the arrows to change its position. Add relay inserts a hop before the exit. The chain list shows the saved order.
+
 ## Host rendering scope
 
-The Robolectric Android 17 native renderer captures the actual Compose activity at 411 × 890 dp and xhdpi, with secure-window protection enabled. The screen test covers navigation, import cancellation, root confirmation, performance options, activity recreation, Chinese, AMOLED, chain selection and ordering, and DNS editing. Reserved example domains are in-memory UI fixtures only. The test does not generate traffic statistics or operate the network. Only visible statistics screens poll the core, every second or every two seconds with the power profile. Overview and diagnostics request summaries. Activity requests connection details. Other visible screens revalidate a daemon on resume and watch socket removal events. Device behavior and battery consumption require separate measurements.
+The Robolectric Android 17 native renderer captures the actual Compose activity at 411 × 890 and 340 × 740 dp (xhdpi), with secure-window protection enabled. The screen test covers navigation, import cancellation, root confirmation, performance options, activity recreation, Chinese, AMOLED, chain selection and ordering, DNS editing, group filtering, search and batch selection. Narrow layout checks compare the list and control bounds before and after scrolling. Reserved example domains are in-memory UI fixtures only. The test does not generate traffic statistics or operate the network. Only visible statistics screens poll the core, every second or every two seconds with the power profile. Overview and diagnostics request summaries. Activity requests connection details. Other visible screens revalidate a daemon on resume and watch socket removal events. Device behavior and battery consumption require separate measurements.
 
 ## 正式签名与发布 / Release signing
 

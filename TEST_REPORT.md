@@ -31,16 +31,24 @@ This is a pre-1.0 build for evaluation. Target-device compatibility, sustained p
 - 测试机为共享 Linux x86-64，配额相当于 4 核，Rust 1.101.0、OpenSSL 3、JDK 21、SDK 37、NDK 29。两轮各 60 组，补测 20 组，结果见[网络记录](benchmarks/v020/README.md)。测试包含拥塞期间主动丢弃的数据报。该轮极端弱网下默认 CUBIC 自适应 FEC 只交付 38/1000 条。High loss remains a release risk. The 140 transport measurements include application drops.
 - RustSec 离线复查 261 个依赖，0 项已知漏洞，0 项警告。GitHub 的 Rust 检查作业也已通过。No independent security audit. See [security review](SECURITY.md).
 
+## Android 界面复查 · Android UI review
+
+- [新版界面](https://github.com/lyrnoxfan/Lyris/commit/b8399c2)整合了原生线条图标、节点分组、链路路径和独立的测速与开关区域。宿主机初次重绘时，旧资源编号与并行构建的新资源包不匹配。重新生成一致的资源后，K2 测试和 Gradle 测试各通过 18 项。两轮界面不同，未将结果当成同一次构建。
+- 340 × 740 dp 下，长地址换行使悬浮操作栏覆盖部分行按钮。[修复](https://github.com/lyrnoxfan/Lyris/commit/2a3815b)缩小滚动区域，并在列表顶部和底部检查两者边界，同时检查最后一个节点的删除入口。长按多选、取消、分组切换和地址过滤均不改变当前链路。另测了 411 × 890 dp，保留了中英文、亮色和 AMOLED 界面截图。
+- 最终本地 Gradle 测试通过 19/19 项。配置 10 项、会话 7 项、界面 2 项，0 失败，0 跳过。调试 APK 的 SHA-256 为 `2305b8edf028134a238e74f9b07328f786fc41d6f521e112e3551619bb83daf4`。该文件使用工作区构建的 ARM64 内核，签发包及归档以各自的 SHA256SUMS 为准。
+- [窄屏](docs/screens/0.2/nodes-narrow.png) · [AMOLED 节点](docs/screens/0.2/nodes-amoled.png) · [选择中继](docs/screens/0.2/chain-picker.png) · [全部 13 张](docs/screens/0.2/)
+- The first redraw mixed a stale resource ID table with a rebuilt resource archive. Rebuilding both resolved the failure. A long address exposed overlapping controls on the 340 dp layout. The final test checks viewport clearance at both ends of the list and verifies that filtering and cancelling selection preserve the active chain. All 19 Gradle tests passed with no skips. These are host renders, without phone or emulator validation.
+
 ## Android 与设备边界 · Android and device boundaries
 
 - 已编译 Android API 29 起的 ARM64 PIE。Robolectric API 37、原生图形、411 × 890 dp、xhdpi。首轮 17/18 通过，概览页与底栏的 Routing 同名导致定位不唯一。改为按文字及 Tab 角色定位。独立 Kotlin K2 编译后，JUnit 4.13.2 与 Robolectric 重测 18/18 通过，覆盖首次启动、页面导航、活动重建、链路选择与重排、DNS 配置入口和旧配置阻断。Release lint 初次发现规则文件准备顺序未声明，已给 lint 任务添加显式依赖。
 - [空列表](docs/screens/0.2/home.png) · [中文节点](docs/screens/0.2/nodes.png) · [链路编辑](docs/screens/0.2/chain-editor.png) · [链路管理](docs/screens/0.2/chains.png) · [概览](docs/screens/0.2/overview.png) · [路由](docs/screens/0.2/routing.png) · [连接](docs/screens/0.2/activity.png) · [设置](docs/screens/0.2/settings.png) · [黑色首页](docs/screens/0.2/home-zh-black.png) · [黑色设置](docs/screens/0.2/settings-zh-black.png)。
 - 截图仅包含测试专用保留示例域名，无真实私钥、节点或模拟流量。ADB 未发现连接设备，主机无 KVM。没有在目标手机验证 KernelSU、SELinux、Android VPN 授权、休眠、双卡、120 Hz、辅助功能、设备重启及真实耗电。设备检查器的脚本分支使用固定测试输入校验。
-- Two rounds of host UI work found and fixed a duplicate text selector. All 18 tests passed in the standalone K2 and Robolectric rerun. The ten API 37 images above are host renders with ephemeral example profiles. No physical phone or emulator was available. App-level VPN consent, device suspend and Root persistence on the requested phone remain open.
+- Two rounds of host UI work found and fixed a duplicate text selector. All 18 tests passed in the standalone K2 and Robolectric rerun. The API 37 images above are host renders with ephemeral example profiles. No physical phone or emulator was available. App-level VPN consent, device suspend and Root persistence on the requested phone remain open.
 - AMD64 发布文件通过 MTU 1280、1400、1500 三轮隔离端到端测试。The three isolated MTU runs do not simulate path MTU black holes.
 
 ## Android 构建复查 · Android build checks
 
-- Gradle `:app:testDebugUnitTest` 在选择器修复后也通过 18/18 项，无跳过。独立 K2 和 Gradle 两次渲染的 10 张 PNG 内容逐字节一致。Gradle 和直接 K2 均为宿主测试。The independent host pipelines produced byte-identical PNGs and passed all 18 checks.
+- 改版前，Gradle `:app:testDebugUnitTest` 在选择器修复后也通过 18/18 项，无跳过。独立 K2 和 Gradle 两次渲染的 10 张 PNG 内容逐字节一致。Gradle 和直接 K2 均为宿主测试。The independent host pipelines produced byte-identical PNGs and passed all 18 checks.
 - ARM64 通过 NDK 29 交叉编译，目标 API 29，本地 release 内核使用 opt-level=1。SHA-256 为 `123557b415d9142a4e82ebfe8dea17b704295092b8c1107c182753b2cda3a0f2`。调试 APK 已核对 ABI、提取标志、清单、签名、16 KiB 对齐、非 WX 段、内置内核一致性和全部规则资源。The debug package was verified against the standalone binary and the rule sources.
 - GitHub 首次打包校验误要求 Android 包含 Git 的 .gitattributes 文件。修正后仅排除这个 Git 元数据文件，逐字节核对全部 12 项资源，同时拒绝重复或意外文件。在 Gradle 实际资源目录上生成完整、缺失许可、索引篡改、额外文件和重复文件五组测试归档，结果均符合预期。All 12 Android assets are compared byte-for-byte. The packaging check rejects missing, modified, extra and duplicate assets.
