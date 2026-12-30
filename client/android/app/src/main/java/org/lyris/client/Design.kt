@@ -26,9 +26,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.core.graphics.toColorInt
 
-val Chinese = staticCompositionLocalOf { false }
-@Composable fun t(zh: String, en: String): String = if (Chinese.current) zh else en
+private val LocalChinese = staticCompositionLocalOf { false }
+@Composable fun t(zh: String, en: String): String = if (LocalChinese.current) zh else en
 @Composable fun label(value: String) = when (value) {
     "dns_system" -> t("系统", "System")
     "dns_proxy" -> t("代理", "Proxy")
@@ -95,7 +96,7 @@ internal fun accentPreviewColor(key: String): Color? = when (key) {
     "blue" -> Color(0xff2563eb)
     "rose" -> Color(0xffbe2b57)
     "jade" -> Color(0xff0d7a64)
-    else -> if (key.matches(Regex("#[0-9a-fA-F]{6}"))) Color(android.graphics.Color.parseColor(key)) else null
+    else -> if (key.matches(Regex("#[0-9a-fA-F]{6}"))) Color(key.toColorInt()) else null
 }
 
 @Composable fun LyrisTheme(profile: Profile, content: @Composable (Boolean) -> Unit) {
@@ -113,7 +114,7 @@ internal fun accentPreviewColor(key: String): Color? = when (key) {
                 "blue" -> Color(0xff2563eb)
                 "rose" -> Color(0xffbe2b57)
                 "jade", "dynamic" -> Color(0xff0d7a64)
-                else -> Color(android.graphics.Color.parseColor(profile.accent))
+                else -> Color(profile.accent.toColorInt())
             }
             var primary = base
             repeat(12) {
@@ -150,7 +151,7 @@ internal fun accentPreviewColor(key: String): Color? = when (key) {
             outlineVariant = Color(0xff232a36),
         ) else palette
     }
-    CompositionLocalProvider(Chinese provides profile.isChinese()) {
+    CompositionLocalProvider(LocalChinese provides profile.isChinese()) {
         MaterialTheme(colorScheme = colors) { content(dark) }
     }
 }
@@ -211,10 +212,9 @@ val warnColor: Color @Composable get() = if (isDarkSurface) Color(0xfffbbf24) el
     color: Color = colors.primary,
     container: Color = colors.primaryContainer,
     icon: ImageVector? = null,
-    modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = modifier.background(container, RoundedCornerShape(8.dp))
+        modifier = Modifier.background(container, RoundedCornerShape(8.dp))
             .padding(horizontal = 8.dp, vertical = 3.5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),

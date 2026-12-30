@@ -9,6 +9,12 @@
 - `scripts/verify.sh` 通过，常规 Rust 测试 54 项通过，3 项独立任务维持忽略。新增 6 次离线 CLI 判定，分别检查四个模式下的端口拦截、全局绕过与大陆规则回退。回环 TCP、UDP、DNS、客户端多跳、切网恢复和安装卸载通过。构建 `:app:assembleDebug` 并执行 `client/android/scripts/verify-apk.sh`，测试签名、内核比对、离线资源、64 位 ARM 与 16 KiB 对齐均通过。
 - The second host run passed 26 of 26 Android tests. Two rounds covered 340 and 411 dp layouts, direct-mode confirmation, ordered chain drafts, editing an exception in place and preserving local groups. The lifecycle signal in one test is injected. Screenshots use no generated traffic. The local verification suite passed 54 Rust tests, six additional offline route decisions and the loopback and deployment checks. APK checks used a debug signature. No attached Android device was available for KernelSU, VPN or live-session continuity testing.
 
+### 兼容性复测 · Compatibility follow-up
+
+- 首次显式执行 `:app:lintDebug` 发现 1 项错误和 10 条警告。Android 10 未公开 `NetworkRequest.Builder.clearCapabilities()`。API 29 改用逐项移除 NOT_VPN、TRUSTED、NOT_RESTRICTED 的方式构建 VPN 冲突监听请求，API 30 及以上保持原有路径。构建脚本已纳入 Lint。
+- 复跑 `:app:testDebugUnitTest :app:assembleDebug :app:lintDebug` 和 `scripts/verify-apk.sh`，28/28 项 Android 测试通过，含 API 29、37 两项监听请求检查。14 张宿主截图与第二轮逐字节一致。Lint 0 错误，剩余 4 条警告涉及预测性返回的最低版本、ChromeOS x86_64、备份规则和单色图标。
+- All 28 Android host tests passed after fixing the API 29 VPN request. Lint now runs in the Android build with zero errors and four warnings covering the predictive back attribute, the ARM64-only target, backup declarations and monochrome launcher icon. No physical VPN was started.
+
 ## 结论 · Decision
 
 本版可在授权环境内测试。RMX8899、Android 17、KernelSU 设备兼容性、长期耗电和极端弱网交付尚未达到 1.0 验收要求。没有使用客户凭据或修改宿主机网络。真实 Linux 转发测试与 Android 设备验证分开记录。

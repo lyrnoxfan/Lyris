@@ -5,11 +5,26 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+internal fun vpnConflictRequest(): NetworkRequest {
+    val request = NetworkRequest.Builder()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        request.clearCapabilities()
+    } else {
+        // Android 10 has no public clearCapabilities(). Remove all three
+        // defaults so restricted and untrusted VPNs also trigger the guard.
+        request.removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+    }
+    return request.addTransportType(NetworkCapabilities.TRANSPORT_VPN).build()
+}
 
 private fun LinkProperties.signature() = LinkSignature(
     interfaceName, mtu, linkAddresses.map { it.toString() }.toSet(),
@@ -87,9 +102,7 @@ internal class SessionNetworks(
 
     fun register() {
         if (transparent) {
-            val request = NetworkRequest.Builder().clearCapabilities()
-                .addTransportType(NetworkCapabilities.TRANSPORT_VPN).build()
-            cm.registerNetworkCallback(request, vpn)
+            cm.registerNetworkCallback(vpnConflictRequest(), vpn)
             vpnRegistered = true
         }
         cm.registerDefaultNetworkCallback(primary)

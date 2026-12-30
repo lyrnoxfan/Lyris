@@ -1,5 +1,7 @@
 # main · Android
 
+- 修复 Android 10 的 VPN 冲突监听兼容性，构建流程加入 Lint。VPN conflict monitoring now uses public Android 10 APIs. Android builds also run Lint.
+
 - 将概览和连接集中到状态页，按需读取连接明细。设置保留接管方式和紧急恢复，端口仅在本地模式展示。
 - 加号统一导入和订阅。长按后按顺序选 2 至 4 个节点可直接创建链路草稿。更新订阅时留空分组保留本地分组，替换认证材料会清除相应测速结果。
 - 新增例外保留大陆直连等当前模式。自定义规则按需展开，常用单条件支持原位编辑，组合规则和端口范围保留 JSON。删除前确认。自动 DNS 跟随路由模式。

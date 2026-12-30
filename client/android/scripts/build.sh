@@ -11,5 +11,5 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 test -x "$CC_aarch64_linux_android"
 cargo build --manifest-path ../../Cargo.toml --locked --release --target aarch64-linux-android
-./gradlew :app:testDebugUnitTest :app:assembleDebug
+./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
 ./scripts/verify-apk.sh

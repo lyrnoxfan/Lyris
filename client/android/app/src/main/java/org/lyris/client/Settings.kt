@@ -2,7 +2,7 @@ package org.lyris.client
 
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
+import androidx.core.net.toUri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings as SystemSettings
@@ -143,7 +143,7 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                     selected = granted, inCard = true) {
                     if (!granted) request.launch(lan)
                     else ctx.startActivity(Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:${ctx.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        "package:${ctx.packageName}".toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
             }
         }

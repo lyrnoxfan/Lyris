@@ -12,7 +12,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
@@ -72,7 +72,8 @@ internal fun Modifier.lift(height: Int = 6) = shadow(height.dp, CircleShape, cli
 }
 
 @Composable internal fun Dock(pages: List<Pair<String, ImageVector>>, current: Int, select: (Int) -> Unit) {
-    val compact = LocalConfiguration.current.screenWidthDp / LocalDensity.current.fontScale < (48f + 64f * pages.size)
+    val width = LocalWindowInfo.current.containerSize.width
+    val compact = with(LocalDensity.current) { width.toDp().value / fontScale < 48f + 64f * pages.size }
     Surface(
         modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp)
             .fillMaxWidth().lift(12),
