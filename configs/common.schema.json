@@ -1,0 +1,240 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lyris.invalid/configs/common.schema.json",
+  "title": "Lyris common configuration",
+  "description": "Shared definitions. Load this resource locally alongside the client and server schemas.",
+  "$defs": {
+    "text": {"type": "string", "minLength": 1, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+    "outboundName": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+      "maxLength": 256,
+      "not": {"enum": ["proxy", "direct", "block"]}
+    },
+    "ip": {
+      "type": "string",
+      "oneOf": [
+        {"format": "ipv4", "pattern": "^[0-9.]+$"},
+        {"format": "ipv6", "pattern": "^[0-9A-Fa-f:]*:[0-9A-Fa-f:.]+$"}
+      ]
+    },
+    "listener": {
+      "type": "string",
+      "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}|\\[(?=[0-9a-fA-F]*:)[0-9a-fA-F:.]{2,45}\\]):(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$",
+      "description": "Numeric IP and nonzero port. Bracket IPv6 literals."
+    },
+    "loopback": {
+      "type": "string",
+      "pattern": "^(?:127(?:\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}|\\[(?:(?:0{1,4}:){7}0{0,3}1|(?:0{1,4}:){1,6}:0{0,3}1|::(?:0{1,4}:){0,6}0{0,3}1)\\]):(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$",
+      "description": "IPv4 or IPv6 loopback with a nonzero port."
+    },
+    "der": {
+      "type": "string",
+      "pattern": "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2,3})?$",
+      "minLength": 4,
+      "description": "DER in unpadded URL-safe Base64. The core verifies the decoded credential."
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "addr", "server_name", "ca", "cert", "key"],
+      "properties": {
+        "name": {"$ref": "#/$defs/outboundName"},
+        "addr": {
+          "type": "string",
+          "pattern": "^(?:(?:[A-Za-z0-9_-]{1,63}\\.)*[A-Za-z0-9_-]{1,63}\\.?|\\[(?=[0-9a-fA-F]*:)[0-9a-fA-F:.]{2,45}\\]):(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
+        },
+        "server_name": {"$ref": "#/$defs/text"},
+        "ca": {"$ref": "#/$defs/der"},
+        "cert": {"$ref": "#/$defs/der"},
+        "key": {"$ref": "#/$defs/der", "writeOnly": true},
+        "transport": {"enum": ["quic", "tcp", "auto"], "default": "quic"}
+      }
+    },
+    "maxConnections": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 256},
+    "preset": {
+      "enum": [
+        "auto",
+        "balanced",
+        "performance",
+        "low_latency",
+        "weak_network",
+        "power_saving",
+        "custom",
+        "latency",
+        "weak",
+        "power",
+        "lowlatency",
+        "weaknetwork",
+        "powersaving"
+      ],
+      "default": "auto"
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {"enum": ["off", "fixed", "adaptive"], "default": "adaptive"},
+        "cc": {"enum": ["cubic", "new_reno", "newreno", "bbr"], "default": "cubic"},
+        "data_shards": {"type": "integer", "minimum": 2, "maximum": 16, "default": 8},
+        "parity_shards": {"type": "integer", "minimum": 1, "maximum": 8, "default": 2},
+        "max_extra_percent": {"type": "integer", "minimum": 1, "maximum": 50, "default": 30},
+        "window_mib": {"type": "integer", "minimum": 1, "maximum": 32, "default": 8},
+        "keepalive_secs": {"type": "integer", "minimum": 0, "maximum": 120, "default": 20},
+        "datagram_buffer_kib": {"type": "integer", "minimum": 16, "maximum": 2048, "default": 256}
+      },
+      "allOf": [
+        {"$ref": "#/$defs/repairRatio"},
+        {
+          "if": {"not": {"required": ["mode"], "properties": {"mode": {"const": "off"}}}},
+          "then": {"$ref": "#/$defs/repairBudget"}
+        }
+      ]
+    },
+    "repairRatio": {
+      "description": "At most floor(k/2) repair shards. Omitted k and parity default to 8 and 2.",
+      "oneOf": [
+        {"required": ["data_shards", "parity_shards"], "properties": {"data_shards": {"enum": [2, 3]}, "parity_shards": {"maximum": 1}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [4, 5]}, "parity_shards": {"maximum": 2}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [6, 7]}, "parity_shards": {"maximum": 3}}},
+        {"properties": {"data_shards": {"enum": [8, 9]}, "parity_shards": {"maximum": 4}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [10, 11]}, "parity_shards": {"maximum": 5}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [12, 13]}, "parity_shards": {"maximum": 6}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [14, 15]}, "parity_shards": {"maximum": 7}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [16]}, "parity_shards": {"maximum": 8}}}
+      ]
+    },
+    "repairBudget": {
+      "description": "Enabled FEC requires a budget of ceil(100/k) percent. Omitted budgets default to 30.",
+      "oneOf": [
+        {"required": ["data_shards", "max_extra_percent"], "properties": {"data_shards": {"enum": [2]}, "max_extra_percent": {"minimum": 50}}},
+        {"required": ["data_shards", "max_extra_percent"], "properties": {"data_shards": {"enum": [3]}, "max_extra_percent": {"minimum": 34}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [4]}, "max_extra_percent": {"minimum": 25}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [5]}, "max_extra_percent": {"minimum": 20}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [6]}, "max_extra_percent": {"minimum": 17}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [7]}, "max_extra_percent": {"minimum": 15}}},
+        {"properties": {"data_shards": {"enum": [8]}, "max_extra_percent": {"minimum": 13}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [9]}, "max_extra_percent": {"minimum": 12}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [10, 11]}, "max_extra_percent": {"minimum": 10}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [12]}, "max_extra_percent": {"minimum": 9}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [13, 14]}, "max_extra_percent": {"minimum": 8}}},
+        {"required": ["data_shards"], "properties": {"data_shards": {"enum": [15, 16]}, "max_extra_percent": {"minimum": 7}}}
+      ]
+    },
+    "presetBinding": {
+      "if": {"required": ["preset"], "properties": {"preset": {"const": "custom"}}},
+      "then": {"required": ["custom"], "properties": {"custom": {"type": "object"}}},
+      "else": {"properties": {"custom": {"type": "null"}}}
+    },
+    "fakePool": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "capacity": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 8192},
+        "ttl": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 60},
+        "grace": {"type": "integer", "minimum": 30, "maximum": 86400, "default": 300}
+      }
+    },
+    "dnsTag": {"type": "string", "minLength": 1, "pattern": "^[^\\u0000-\\u001f\\u007f]+$", "maxLength": 128},
+    "dnsGroup": {"type": "array", "items": {"$ref": "#/$defs/dnsTag"}, "maxItems": 8, "uniqueItems": true},
+    "dnsRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["suffix"],
+      "properties": {
+        "suffix": {"type": "string", "pattern": "^(?=[.]*[^.\\s])[!-~]{1,253}$"},
+        "servers": {"$ref": "#/$defs/dnsGroup"},
+        "fake_ip": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
+      }
+    },
+    "resolver": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tag", "address"],
+      "properties": {
+        "tag": {"$ref": "#/$defs/dnsTag"},
+        "address": {
+          "anyOf": [
+            {"const": "system"},
+            {"type": "string", "pattern": "^lyris://(?!(?:direct|block)$)[^/?#@\\s]{1,128}$"},
+            {
+              "type": "string",
+              "pattern": "^(?:udp|tcp)://(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}|\\[(?=[0-9a-fA-F]*:)[0-9a-fA-F:.]{2,45}\\])(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?/?$"
+            },
+            {
+              "type": "string",
+              "pattern": "^tls://(?:(?:[A-Za-z0-9_-]{1,63}\\.)*[A-Za-z0-9_-]{1,63}\\.?|\\[(?=[0-9a-fA-F]*:)[0-9a-fA-F:.]{2,45}\\])(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?/?$"
+            },
+            {
+              "type": "string",
+              "pattern": "^https://(?:(?:[A-Za-z0-9_-]{1,63}\\.)*[A-Za-z0-9_-]{1,63}\\.?|\\[(?=[0-9a-fA-F]*:)[0-9a-fA-F:.]{2,45}\\])(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:[/?][^#\\s]*)?$"
+            }
+          ]
+        },
+        "bootstrap": {"anyOf": [{"$ref": "#/$defs/ip"}, {"type": "null"}]},
+        "ca_pem": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 16384,
+              "pattern": "^-----BEGIN CERTIFICATE-----[\\s\\S]+-----END CERTIFICATE-----\\s*$"
+            },
+            {"type": "null"}
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {"required": ["address"], "properties": {"address": {"pattern": "^(?:tls|https)://"}}},
+          "then": {
+            "if": {
+              "properties": {
+                "address": {
+                  "not": {
+                    "pattern": "^(?:tls|https)://(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}|\\[(?=[0-9a-fA-F]*:)[0-9a-fA-F:.]{2,45}\\])(?::|/|[?]|$)"
+                  }
+                }
+              }
+            },
+            "then": {"required": ["bootstrap"], "properties": {"bootstrap": {"$ref": "#/$defs/ip"}}}
+          },
+          "else": {"properties": {"bootstrap": {"type": "null"}, "ca_pem": {"type": "null"}}}
+        }
+      ]
+    },
+    "dns": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "servers": {"type": "array", "items": {"$ref": "#/$defs/resolver"}, "maxItems": 32},
+        "default": {"$ref": "#/$defs/dnsGroup"},
+        "rules": {"type": "array", "items": {"$ref": "#/$defs/dnsRule"}, "maxItems": 4096},
+        "strategy": {"enum": ["auto", "ipv4_first", "ipv6_first", "ipv4_only", "ipv6_only"], "default": "auto"},
+        "cache_capacity": {"type": "integer", "minimum": 0, "maximum": 8192, "default": 512},
+        "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000},
+        "fake_ip": {"anyOf": [{"$ref": "#/$defs/fakePool"}, {"type": "null"}]}
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["rules"],
+            "properties": {"rules": {"contains": {"required": ["fake_ip"], "properties": {"fake_ip": {"const": true}}}}}
+          },
+          "then": {"required": ["fake_ip"], "properties": {"fake_ip": {"type": "object"}}}
+        }
+      ]
+    },
+    "realDns": {
+      "allOf": [
+        {"$ref": "#/$defs/dns"},
+        {
+          "properties": {
+            "fake_ip": {"type": "null"},
+            "servers": {"items": {"properties": {"address": {"not": {"pattern": "^lyris://"}}}}}
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lyris.invalid/configs/server.schema.json",
+  "title": "Lyris server configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["listen", "ca", "cert", "key", "users"],
+  "properties": {
+    "listen": {"$ref": "common.schema.json#/$defs/listener"},
+    "ca": {"$ref": "common.schema.json#/$defs/der"},
+    "cert": {"$ref": "common.schema.json#/$defs/der"},
+    "key": {"$ref": "common.schema.json#/$defs/der", "writeOnly": true},
+    "users": {"$ref": "common.schema.json#/$defs/text"},
+    "invites": {"anyOf": [{"$ref": "common.schema.json#/$defs/text"}, {"type": "null"}]},
+    "next": {"anyOf": [{"$ref": "common.schema.json#/$defs/node"}, {"type": "null"}]},
+    "allow_private": {"type": "boolean", "default": false},
+    "dns": {"$ref": "common.schema.json#/$defs/realDns"},
+    "preset": {"$ref": "common.schema.json#/$defs/preset"},
+    "custom": {"anyOf": [{"$ref": "common.schema.json#/$defs/settings"}, {"type": "null"}]},
+    "max_connections": {"$ref": "common.schema.json#/$defs/maxConnections"},
+    "bytes_per_second": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 0}
+  },
+  "allOf": [{"$ref": "common.schema.json#/$defs/presetBinding"}]
+}
