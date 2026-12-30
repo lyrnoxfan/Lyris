@@ -24,6 +24,28 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+
+internal fun isValidHexColor(value: String): Boolean =
+    value.isEmpty() || value.matches(Regex("#[0-9a-fA-F]{6}"))
+
+internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolean {
+    val p = port.toIntOrNull() ?: return false
+    val d = dnsPort.toIntOrNull() ?: return false
+    val l = limit.toIntOrNull() ?: return false
+    return p in 1024..65535 && d in 1024..65535 && p != d && l in 1..65536
+}
+
 @Composable fun Settings(p: Profile, model: AppModel, state: EngineState, show: (String) -> Unit) {
     val ctx = model.ctx
     val lan = "android.permission.ACCESS_LOCAL_NETWORK"
@@ -37,67 +59,109 @@ import org.json.JSONObject
         }.onFailure { model.message("无法打开系统设置", "System settings unavailable") }
     }
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 26.dp)) {
         Heading(t("设置", "Settings")) {
             RoundAction(Icons.Rounded.Palette, t("切换外观", "Change theme")) { show("appearance") }
         }
         Subhead(t("连接", "Connection"))
-        Option(Ink.speed, t("性能预设", "Performance profile"), label(p.preset)) { show("preset") }
-        Subhead(t("接管方式", "Network mode"))
-        val mode = if (p.root) "root_mode" else if (p.vpn) "vpn_mode" else "local_mode"
-        Choices(listOf("local_mode", "root_mode", "vpn_mode"), mode) { next ->
-            when {
-                mode == next -> Unit
-                state.running || state.busy -> model.message("切换前请先停止代理", "Stop the current session before switching")
-                next == "root_mode" -> show("root")
-                else -> model.save { it.copy(root = false, vpn = next == "vpn_mode") }
+        SectionCard {
+            Option(Ink.speed, t("性能预设", "Performance profile"), label(p.preset), inCard = true) { show("preset") }
+            InsetDivider(start = 15.dp)
+            Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(t("接管方式", "Network mode"), fontWeight = FontWeight.Medium, fontSize = 15.5.sp)
+                val mode = if (p.root) "root_mode" else if (p.vpn) "vpn_mode" else "local_mode"
+                val activeBg = if (isDarkSurface) colors.primaryContainer else colors.surfaceContainerLow
+                Row(
+                    Modifier.fillMaxWidth().selectableGroup()
+                        .background(colors.surfaceContainerHigh, CircleShape)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    for (option in listOf("local_mode", "root_mode", "vpn_mode")) {
+                        val active = mode == option
+                        Box(
+                            Modifier.weight(1f).heightIn(min = 38.dp).clip(CircleShape)
+                                .background(if (active) activeBg else androidx.compose.ui.graphics.Color.Transparent)
+                                .then(if (active) Modifier.border(1.dp, colors.primary.copy(alpha = 0.4f), CircleShape) else Modifier)
+                                .selectable(active, role = Role.RadioButton) {
+                                    when {
+                                        mode == option -> Unit
+                                        state.running || state.busy -> model.message("切换前请先停止代理", "Stop the current session before switching")
+                                        option == "root_mode" -> show("root")
+                                        else -> model.save { it.copy(root = false, vpn = option == "vpn_mode") }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                label(option), fontSize = 13.5.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (active) colors.primary else colors.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                Hint(when {
+                    p.root -> t("Root · TPROXY，退出应用后独立运行", "Root · TPROXY continues after closing the app")
+                    p.vpn -> t("启动时请求 VPN 权限，关闭其他 VPN 后使用", "Requests VPN permission on start. Disconnect other VPNs first.")
+                    else -> t("本地代理不会修改系统网络", "Local mode leaves system networking unchanged")
+                })
             }
+            InsetDivider(start = 15.dp)
+            Option(Icons.Rounded.Tune, t("端口与连接上限", "Ports and connection limits"),
+                if (p.root || p.vpn) t("已关闭本地入口", "Local listeners are off")
+                else "127.0.0.1:${p.localPort}  ·  DNS ${p.dnsPort}", inCard = true) { show("limits") }
+            InsetDivider()
+            Option(Ink.activity, t("内核与诊断", "Core and diagnostics"), label(state.phase.name),
+                selected = state.running, inCard = true) { show("diagnostics") }
+            InsetDivider()
+            Option(Ink.log, t("事件日志", "Session log"), inCard = true) { show("logs") }
+            InsetDivider()
+            Option(Icons.Rounded.HealthAndSafety, t("紧急恢复", "Emergency recovery"),
+                t("停止后清理 Lyris 规则", "Clean up Lyris rules after stopping"), inCard = true) { show("recover") }
         }
-        Hint(when {
-            p.root -> t("Root · TPROXY，退出应用后独立运行", "Root · TPROXY continues after closing the app")
-            p.vpn -> t("启动时请求 VPN 权限，关闭其他 VPN 后使用", "Requests VPN permission on start. Disconnect other VPNs first.")
-            else -> t("本地代理不会修改系统网络", "Local mode leaves system networking unchanged")
-        })
-        Option(Icons.Rounded.Tune, t("端口与连接上限", "Ports and connection limits"),
-            if (p.root || p.vpn) t("已关闭本地入口", "Local listeners are off")
-            else "127.0.0.1:${p.localPort}  ·  DNS ${p.dnsPort}") { show("limits") }
-        Option(Ink.activity, t("内核与诊断", "Core and diagnostics"), label(state.phase.name)) {
-            show("diagnostics")
-        }
-        Option(Ink.log, t("事件日志", "Session log")) { show("logs") }
-        Option(Icons.Rounded.HealthAndSafety, t("紧急恢复", "Emergency recovery"),
-            t("停止后清理 Lyris 规则", "Clean up Lyris rules after stopping")) { show("recover") }
-        HorizontalDivider()
         Subhead(t("应用", "Application"))
-        Option(Icons.Rounded.Palette, t("外观与语言", "Appearance and language"),
-            if (p.theme == "system" && p.language == "system") t("跟随系统", "Use device settings")
-            else "${label(p.theme)} · ${label(p.language)}") { show("appearance") }
-        Toggle(Icons.Rounded.RestartAlt, t("开机启动", "Start on boot"),
-            t("解锁后尝试启动，受系统策略限制", "After unlock, subject to OS policy"), p.startOnBoot) { enabled ->
-            model.save(false) { it.copy(startOnBoot = enabled) }
-        }
-        Option(Icons.Rounded.Notifications, t("前台服务通知", "Foreground notification")) {
-            openSettings(SystemSettings.ACTION_APP_NOTIFICATION_SETTINGS, true)
-        }
-        val unrestricted = ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
-        Option(Icons.Rounded.BatterySaver, t("电池优化", "Battery optimization"),
-            if (unrestricted) t("无限制", "Unrestricted") else label("system")) {
-            openSettings(SystemSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-        }
-        if (Build.VERSION.SDK_INT >= 37) {
-            Option(Icons.Rounded.Lan, t("允许访问局域网", "Local network access"),
-                if (granted) t("已授权", "Granted") else t("仅连接局域网节点时需要", "Needed for LAN nodes")) {
-                if (!granted) request.launch(lan)
-                else ctx.startActivity(Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.parse("package:${ctx.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        SectionCard {
+            Option(Icons.Rounded.Palette, t("外观与语言", "Appearance and language"),
+                if (p.theme == "system" && p.language == "system") t("跟随系统", "Use device settings")
+                else "${label(p.theme)} · ${label(p.language)}", inCard = true) { show("appearance") }
+            InsetDivider()
+            Toggle(Icons.Rounded.RestartAlt, t("开机启动", "Start on boot"),
+                t("解锁后尝试启动，受系统策略限制", "After unlock, subject to OS policy"), p.startOnBoot, inCard = true) { enabled ->
+                model.save(false) { it.copy(startOnBoot = enabled) }
+            }
+            InsetDivider()
+            Option(Icons.Rounded.Notifications, t("前台服务通知", "Foreground notification"), inCard = true) {
+                openSettings(SystemSettings.ACTION_APP_NOTIFICATION_SETTINGS, true)
+            }
+            InsetDivider()
+            val unrestricted = ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
+            Option(Icons.Rounded.BatterySaver, t("电池优化", "Battery optimization"),
+                if (unrestricted) t("无限制", "Unrestricted") else label("system"),
+                selected = unrestricted, inCard = true) {
+                openSettings(SystemSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            }
+            if (Build.VERSION.SDK_INT >= 37) {
+                InsetDivider()
+                Option(Icons.Rounded.Lan, t("允许访问局域网", "Local network access"),
+                    if (granted) t("已授权", "Granted") else t("仅连接局域网节点时需要", "Needed for LAN nodes"),
+                    selected = granted, inCard = true) {
+                    if (!granted) request.launch(lan)
+                    else ctx.startActivity(Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:${ctx.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
             }
         }
-        HorizontalDivider()
         Subhead(t("安全与备份", "Security and backup"))
-        Option(Icons.Rounded.Lock, t("导出加密备份", "Encrypted backup")) { show("backup") }
-        Option(Icons.Rounded.Restore, t("从备份恢复", "Restore backup")) { show("restore") }
-        Option(Icons.Rounded.Info, "Lyris · ${BuildConfig.VERSION_NAME}", t("原生 ARM64 · 凭据由 Android Keystore 保护 · 无遥测",
-            "Native ARM64 · Credentials protected by Android Keystore · No telemetry"))
+        SectionCard {
+            Option(Icons.Rounded.Lock, t("导出加密备份", "Encrypted backup"), inCard = true) { show("backup") }
+            InsetDivider()
+            Option(Icons.Rounded.Restore, t("从备份恢复", "Restore backup"), inCard = true) { show("restore") }
+            InsetDivider()
+            Option(Icons.Rounded.Info, "Lyris · ${BuildConfig.VERSION_NAME}", t("原生 ARM64 · 凭据由 Android Keystore 保护 · 无遥测",
+                "Native ARM64 · Credentials protected by Android Keystore · No telemetry"), inCard = true)
+        }
     }
 }
 
@@ -127,8 +191,21 @@ import org.json.JSONObject
         "upstreams" -> t("其他出站", "Other outbounds")
         else -> t("资源限制", "Resource limits")
     }
+    val valid = remember(sheet, preset, customColor, port, dnsPort, limit, text) {
+        when (sheet) {
+            "appearance" -> isValidHexColor(customColor)
+            "limits" -> isValidLimits(port, dnsPort, limit)
+            "preset" -> preset != "custom" || runCatching { JSONObject(boundedJson(text)) }.isSuccess
+            "rules" -> runCatching {
+                val arr = JSONArray(boundedJson(text))
+                arr.length() <= 1024 && (0 until arr.length()).all { arr.getJSONObject(it).getString("outbound").isNotBlank() }
+            }.getOrDefault(false)
+            "upstreams" -> runCatching { JSONObject(boundedJson(text)) }.isSuccess
+            else -> true
+        }
+    }
     Panel(title, dismiss, onApply = {
-        model.save(sheet != "appearance") {
+        model.save(sheet != "appearance", completed = dismiss) {
             when (sheet) {
                 "appearance" -> it.copy(theme = theme, language = language, accent = customColor.ifBlank { accent })
                 "preset" -> it.copy(preset = preset, custom = if (preset == "custom") text else p.custom)
@@ -137,16 +214,30 @@ import org.json.JSONObject
                 else -> it.copy(localPort = port.toInt(), dnsPort = dnsPort.toInt(), limits = limit.toInt())
             }
         }
-        dismiss()
-    }) {
+    }, enabled = valid) {
         when (sheet) {
             "appearance" -> {
+                Subhead(t("主题", "Theme"))
                 Choices(listOf("system", "light", "dark", "black"), theme) { theme = it }
                 Subhead(t("主题色", "Accent"))
                 val palette = if (Build.VERSION.SDK_INT >= 31) listOf("dynamic") else emptyList()
-                Choices(listOf("jade", "blue", "rose") + palette, accent) { accent = it; customColor = "" }
-                OutlinedTextField(customColor, { customColor = it.trim() }, Modifier.fillMaxWidth(),
-                    singleLine = true, label = { Text(t("自定义色值 #RRGGBB", "Custom color #RRGGBB")) })
+                Choices(listOf("jade", "blue", "rose") + palette, if (customColor.isBlank()) accent else "", swatches = true) {
+                    accent = it; customColor = ""
+                }
+                val preview = accentPreviewColor(customColor)
+                OutlinedTextField(
+                    customColor, { customColor = it.trim().take(7) }, Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("#2563EB") },
+                    label = { Text(t("自定义色值 #RRGGBB", "Custom color #RRGGBB")) },
+                    trailingIcon = preview?.let { color ->
+                        {
+                            Box(Modifier.size(18.dp).background(color, CircleShape)
+                                .border(1.dp, colors.outlineVariant, CircleShape))
+                        }
+                    },
+                )
+                if (!valid) Hint(t("请输入完整的 6 位十六进制颜色，例如 #2563EB。", "Enter a full 6-digit hex color such as #2563EB."), true)
                 Subhead(t("语言", "Language"))
                 Choices(listOf("system", "zh", "en"), language) { language = it }
             }
@@ -162,23 +253,40 @@ import org.json.JSONObject
                     else -> t("mode 支持 off、fixed、adaptive。cc 支持 cubic、bbr、new_reno。BBR 为实验功能。",
                         "Use off, fixed or adaptive for mode. Choose cubic, bbr or new_reno for cc. BBR is experimental.")
                 })
-                if (preset == "custom") JsonField(text, { text = it }, "JSON")
+                if (preset == "custom") {
+                    JsonField(text, { text = it }, "JSON")
+                    if (!valid) Hint(t("自定义参数不是有效的 JSON 对象。", "Custom settings must be a valid JSON object."), true)
+                }
                 Hint(t("FEC 仅适用于 QUIC 数据报。", "FEC applies only to QUIC datagrams."))
             }
             "limits" -> {
-                OutlinedTextField(port, { port = it.filter(Char::isDigit) }, label = { Text("SOCKS5 · HTTP") }, singleLine = true)
-                OutlinedTextField(dnsPort, { dnsPort = it.filter(Char::isDigit) }, label = { Text("DNS") }, singleLine = true)
-                OutlinedTextField(limit, { limit = it.filter(Char::isDigit) }, label = { Text(t("连接上限", "Connection limit")) }, singleLine = true)
-                Hint(t("端口仅在本地模式监听。请选择两个不同的端口，范围 1024–65535。", "Ports apply only in local mode. Choose two different ports within 1024–65535."))
+                OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5) }, Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    label = { Text("SOCKS5 · HTTP") }, singleLine = true)
+                OutlinedTextField(dnsPort, { dnsPort = it.filter(Char::isDigit).take(5) }, Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    label = { Text("DNS") }, singleLine = true)
+                OutlinedTextField(limit, { limit = it.filter(Char::isDigit).take(5) }, Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    label = { Text(t("连接上限", "Connection limit")) }, singleLine = true)
+                if (!valid) {
+                    Hint(t("端口须为 1024–65535 之间两个不同整数，连接上限为 1–65536。",
+                        "Ports must be two distinct numbers in 1024–65535; connection limit 1–65536."), true)
+                } else {
+                    Hint(t("端口仅在本地模式监听。请选择两个不同的端口，范围 1024–65535。", "Ports apply only in local mode. Choose two different ports within 1024–65535."))
+                }
             }
             "upstreams" -> {
                 Hint(t("键是规则引用的出站名，值为 http://IP:端口 或 socks5://IP:端口。客户端多跳请在节点页选择已有节点。",
                     "Map outbound names to http://IP:port or socks5://IP:port. Build a Lyris chain from existing nodes in Nodes."))
                 JsonField(text, { text = it }, "JSON")
+                if (!valid) Hint(t("请输入有效的 JSON 对象。", "Enter a valid JSON object."), true)
             }
             else -> {
                 Hint(t("按数组顺序匹配。支持 all、any、not 及指定节点名的 outbound。", "Ordered array. Use all, any, not and named outbounds."))
                 JsonField(text, { text = it }, "JSON")
+                if (!valid) Hint(t("请输入有效的规则 JSON 数组，且每项须含非空 outbound。",
+                    "Enter a valid JSON array where every rule has a non-empty outbound."), true)
             }
         }
     }
@@ -200,7 +308,9 @@ import org.json.JSONObject
     }, enabled = password.length >= 12) {
         Hint(if (restoring) t("将替换现有配置，并关闭 Root 与开机启动。", "Replaces settings. Root and start on boot will be switched off.")
         else t("包含证书和私钥。至少 12 个字符，请单独保存密码。", "Includes credentials. Keep your password separately. Use at least 12 characters."))
-        OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text(t("密码", "Password")) },
+        OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(),
+            label = { Text(t("密码", "Password")) },
+            supportingText = { Text("${password.length} / 12+") },
             singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
             visualTransformation = PasswordVisualTransformation())
     }

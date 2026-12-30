@@ -91,6 +91,13 @@ val Chinese = staticCompositionLocalOf { false }
     else -> value
 }
 
+internal fun accentPreviewColor(key: String): Color? = when (key) {
+    "blue" -> Color(0xff2563eb)
+    "rose" -> Color(0xffbe2b57)
+    "jade" -> Color(0xff0d7a64)
+    else -> if (key.matches(Regex("#[0-9a-fA-F]{6}"))) Color(android.graphics.Color.parseColor(key)) else null
+}
+
 @Composable fun LyrisTheme(profile: Profile, content: @Composable (Boolean) -> Unit) {
     val dark = when (profile.theme) {
         "system" -> isSystemInDarkTheme()
@@ -103,35 +110,45 @@ val Chinese = staticCompositionLocalOf { false }
             if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
         } else {
             val base = when (profile.accent) {
-                "blue" -> Color(0xff2368df)
-                "rose" -> Color(0xff9b415a)
-                "jade", "dynamic" -> Color(0xff126454)
+                "blue" -> Color(0xff2563eb)
+                "rose" -> Color(0xffbe2b57)
+                "jade", "dynamic" -> Color(0xff0d7a64)
                 else -> Color(android.graphics.Color.parseColor(profile.accent))
             }
             var primary = base
             repeat(12) {
-                if (dark && primary.luminance() < .45f) primary = lerp(primary, Color.White, .18f)
-                if (!dark && primary.luminance() > .18f) primary = lerp(primary, Color.Black, .2f)
+                if (dark && primary.luminance() < .42f) primary = lerp(primary, Color.White, .16f)
+                if (!dark && primary.luminance() > .22f) primary = lerp(primary, Color.Black, .18f)
             }
-            val bg = if (dark) Color(0xff121418) else Color(0xfff7f8fa)
-            val fg = if (dark) Color(0xfff2f4fd) else Color(0xff14171c)
-            val faint = if (dark) Color(0xffbac1d0) else Color(0xff656c77)
-            val tint = lerp(bg, primary, if (dark) .22f else .105f)
+            val bg = if (dark) Color(0xff0e1116) else Color(0xfff3f5f9)
+            val fg = if (dark) Color(0xfff1f4fb) else Color(0xff11161f)
+            val faint = if (dark) Color(0xff9aa5b8) else Color(0xff5e6778)
+            val tint = lerp(bg, primary, if (dark) .24f else .115f)
             (if (dark) darkColorScheme() else lightColorScheme()).copy(
-                primary = primary, onPrimary = if (dark) Color(0xff121418) else Color.White,
-                primaryContainer = tint, onPrimaryContainer = fg,
-                secondary = primary, secondaryContainer = tint, onSecondaryContainer = fg,
+                primary = primary, onPrimary = if (dark) Color(0xff0b1019) else Color.White,
+                primaryContainer = tint, onPrimaryContainer = if (dark) Color(0xffdce7ff) else primary,
+                secondary = primary, secondaryContainer = tint, onSecondaryContainer = if (dark) Color(0xffdce7ff) else primary,
                 background = bg, onBackground = fg, surface = bg, onSurface = fg,
-                surfaceContainerLowest = if (dark) Color(0xff16171b) else Color.White,
-                surfaceContainerLow = if (dark) Color(0xff202329) else Color.White,
-                surfaceContainer = bg, surfaceContainerHigh = lerp(bg, fg, .04f),
-                surfaceContainerHighest = lerp(bg, fg, .085f), surfaceVariant = lerp(bg, fg, .07f),
-                onSurfaceVariant = faint, outlineVariant = lerp(bg, fg, .09f), outline = faint,
+                surfaceContainerLowest = if (dark) Color(0xff13171f) else Color.White,
+                surfaceContainerLow = if (dark) Color(0xff171c25) else Color.White,
+                surfaceContainer = bg,
+                surfaceContainerHigh = if (dark) Color(0xff212836) else Color(0xffebeef5),
+                surfaceContainerHighest = if (dark) Color(0xff2a3345) else Color(0xffe2e7f0),
+                surfaceVariant = if (dark) Color(0xff1f2633) else Color(0xffe9edf5),
+                onSurfaceVariant = faint,
+                outlineVariant = if (dark) Color(0xff273041) else Color(0xffe1e6ef),
+                outline = faint,
                 surfaceTint = primary,
             )
         }
-        if (profile.theme == "black") palette.copy(background = Color.Black, surface = Color.Black,
-            surfaceContainer = Color.Black, surfaceContainerLow = Color(0xff111313)) else palette
+        if (profile.theme == "black") palette.copy(
+            background = Color.Black, surface = Color.Black, surfaceContainer = Color.Black,
+            surfaceContainerLowest = Color(0xff0a0c10),
+            surfaceContainerLow = Color(0xff11141b),
+            surfaceContainerHigh = Color(0xff1b202b),
+            surfaceContainerHighest = Color(0xff242b38),
+            outlineVariant = Color(0xff232a36),
+        ) else palette
     }
     CompositionLocalProvider(Chinese provides profile.isChinese()) {
         MaterialTheme(colorScheme = colors) { content(dark) }
@@ -148,58 +165,149 @@ val Chinese = staticCompositionLocalOf { false }
 }
 
 val colors: ColorScheme @Composable get() = MaterialTheme.colorScheme
+val isDarkSurface: Boolean @Composable get() = colors.background.luminance() < 0.5f
+val goodColor: Color @Composable get() = if (isDarkSurface) Color(0xff4ade80) else Color(0xff15803d)
+val warnColor: Color @Composable get() = if (isDarkSurface) Color(0xfffbbf24) else Color(0xffb45309)
+
+@Composable internal fun cardBorder(highlighted: Boolean = false): BorderStroke {
+    val color = if (highlighted) colors.primary.copy(alpha = if (isDarkSurface) 0.55f else 0.42f)
+    else colors.outlineVariant.copy(alpha = if (isDarkSurface) 0.9f else 0.8f)
+    return BorderStroke(if (highlighted) 1.5.dp else 1.dp, color)
+}
+
+@Composable internal fun SectionCard(
+    modifier: Modifier = Modifier,
+    shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(22.dp),
+    highlighted: Boolean = false,
+    color: Color = colors.surfaceContainerLow,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = shape,
+        color = color,
+        border = cardBorder(highlighted),
+    ) {
+        Column(content = content)
+    }
+}
+
+@Composable internal fun InsetDivider(start: androidx.compose.ui.unit.Dp = 64.dp) {
+    HorizontalDivider(
+        modifier = Modifier.padding(start = start, end = 16.dp),
+        color = colors.outlineVariant.copy(alpha = if (isDarkSurface) 0.75f else 0.65f),
+    )
+}
+
+@Composable internal fun StatusDot(color: Color, active: Boolean = false, size: androidx.compose.ui.unit.Dp = 8.dp) {
+    Box(Modifier.size(size + 6.dp), contentAlignment = Alignment.Center) {
+        if (active) Box(Modifier.size(size + 6.dp).background(color.copy(alpha = 0.22f), CircleShape))
+        Box(Modifier.size(size).background(color, CircleShape))
+    }
+}
+
+@Composable internal fun BadgePill(
+    text: String,
+    color: Color = colors.primary,
+    container: Color = colors.primaryContainer,
+    icon: ImageVector? = null,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier.background(container, RoundedCornerShape(8.dp))
+            .padding(horizontal = 8.dp, vertical = 3.5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (icon != null) Icon(icon, null, Modifier.size(12.dp), tint = color)
+        Text(text, color = color, fontSize = 11.5.sp, lineHeight = 14.sp,
+            fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
 
 @Composable fun Heading(title: String, action: @Composable RowScope.() -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 10.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), fontSize = 31.sp, lineHeight = 40.sp, fontWeight = FontWeight.Normal, letterSpacing = 0.sp)
+    Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 10.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), fontSize = 29.sp, lineHeight = 36.sp,
+            fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp)
         action()
     }
 }
 
 @Composable fun Subhead(title: String) {
-    Text(title, Modifier.padding(top = 20.dp, bottom = 6.dp), color = colors.onSurfaceVariant,
-        fontSize = 13.sp, fontWeight = FontWeight.Medium)
+    Text(title, Modifier.padding(start = 6.dp, top = 18.dp, bottom = 8.dp), color = colors.onSurfaceVariant,
+        fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.3.sp)
 }
 
 @Composable fun Hint(value: String, error: Boolean = false) {
-    Text(value, color = if (error) colors.error else colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, fontSize = 13.sp, lineHeight = 19.sp)
+    Text(value, color = if (error) colors.error else colors.onSurfaceVariant,
+        style = MaterialTheme.typography.bodyMedium, fontSize = 13.sp, lineHeight = 19.sp)
 }
 
 @Composable fun Option(
     icon: ImageVector, title: String, summary: String = "", selected: Boolean = false,
-    trailing: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null, inCard: Boolean = false, onClick: (() -> Unit)? = null,
 ) {
     val modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
-    Row(Modifier.fillMaxWidth().then(modifier).padding(vertical = 12.dp).heightIn(min = 34.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(15.dp)) {
-        Icon(icon, contentDescription = null, tint = if (selected) colors.primary else colors.onSurfaceVariant,
-            modifier = Modifier.size(21.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, fontWeight = FontWeight.Normal, fontSize = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    val hPad = if (inCard) 15.dp else 4.dp
+    Row(Modifier.fillMaxWidth().then(modifier).padding(horizontal = hPad, vertical = 13.dp).heightIn(min = 36.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
+        Box(
+            Modifier.size(36.dp).background(
+                if (selected) colors.primaryContainer else colors.surfaceContainerHigh,
+                RoundedCornerShape(11.dp),
+            ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = if (selected) colors.primary else colors.onSurfaceVariant,
+                modifier = Modifier.size(19.dp))
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, fontWeight = FontWeight.Medium, fontSize = 15.5.sp, lineHeight = 21.sp,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (summary.isNotEmpty()) Hint(summary)
         }
         if (trailing != null) trailing()
-        else if (selected) Icon(Icons.Rounded.CheckCircle, t("已选中", "Selected"), tint = colors.primary)
-        else if (onClick != null) Icon(Icons.Rounded.ChevronRight, null, tint = colors.outline)
+        else if (selected) Icon(Icons.Rounded.CheckCircle, t("已选中", "Selected"), Modifier.size(20.dp), tint = colors.primary)
+        else if (onClick != null) Icon(Icons.Rounded.ChevronRight, null, Modifier.size(20.dp), tint = colors.outline.copy(alpha = 0.7f))
     }
 }
 
-@Composable fun Toggle(icon: ImageVector, title: String, summary: String, checked: Boolean, change: (Boolean) -> Unit) {
-    Option(icon, title, summary, trailing = { Switch(checked, null) }) { change(!checked) }
+@Composable fun Toggle(
+    icon: ImageVector, title: String, summary: String, checked: Boolean, inCard: Boolean = false, change: (Boolean) -> Unit,
+) {
+    Option(icon, title, summary, selected = checked, inCard = inCard, trailing = { Switch(checked, null) }) { change(!checked) }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable fun Choices(values: List<String>, current: String, choose: (String) -> Unit) {
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+@Composable fun Choices(
+    values: List<String>, current: String, swatches: Boolean = false, choose: (String) -> Unit,
+) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         values.forEach { value ->
             val active = value == current
+            val swatch = if (swatches) accentPreviewColor(value) else null
             Box(Modifier.clip(CircleShape).selectable(active, role = Role.RadioButton) { choose(value) }
-                .heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
-                Text(label(value), modifier = Modifier.background(
-                    if (active) colors.primaryContainer else colors.surfaceContainerLow, CircleShape)
-                    .padding(horizontal = 15.dp, vertical = 9.dp), fontSize = 14.sp, lineHeight = 19.sp,
-                    fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
-                    color = if (active) colors.primary else colors.onSurface)
+                .heightIn(min = 44.dp), contentAlignment = Alignment.Center) {
+                Row(
+                    modifier = Modifier
+                        .background(if (active) colors.primaryContainer else colors.surfaceContainerLow, CircleShape)
+                        .border(
+                            width = if (active) 1.25.dp else 1.dp,
+                            color = if (active) colors.primary.copy(alpha = 0.45f) else colors.outlineVariant,
+                            shape = CircleShape,
+                        )
+                        .padding(horizontal = 14.dp, vertical = 8.5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    if (swatch != null) {
+                        Box(Modifier.size(11.dp).background(swatch, CircleShape)
+                            .border(1.dp, colors.onSurface.copy(alpha = 0.15f), CircleShape))
+                    }
+                    Text(label(value), fontSize = 13.5.sp, lineHeight = 18.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (active) colors.primary else colors.onSurface)
+                }
             }
         }
     }
@@ -212,21 +320,26 @@ val colors: ColorScheme @Composable get() = MaterialTheme.colorScheme
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(
         usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn,
     )) {
-        Surface(modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(16.dp).imePadding()
-            .windowInsetsPadding(WindowInsets.safeDrawing),
-            shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerLow) {
+        Surface(
+            modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(16.dp).imePadding()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+            shape = RoundedCornerShape(28.dp),
+            color = colors.surfaceContainerLow,
+            border = BorderStroke(1.dp, colors.outlineVariant),
+            tonalElevation = 2.dp,
+        ) {
             Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(9.dp), content = content)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End,
+                    verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+                Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = dismiss) {
                         Text(if (onApply != null) t("取消", "Cancel") else t("关闭", "Close"))
                     }
                     if (onApply != null) {
                         Spacer(Modifier.width(8.dp))
-                        Button(onClick = onApply, enabled = enabled) { Text(action) }
+                        Button(onClick = onApply, enabled = enabled, shape = CircleShape) { Text(action) }
                     }
                 }
             }

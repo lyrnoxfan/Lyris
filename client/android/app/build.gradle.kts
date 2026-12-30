@@ -73,7 +73,7 @@ val stageCore by tasks.registering(Sync::class) {
     from(core) { rename { "liblyris.so" } }
     into(nativeDir.map { it.dir("arm64-v8a") })
 }
-android.sourceSets.getByName("main").jniLibs.srcDir(nativeDir.get().asFile)
+android.sourceSets.getByName("main").jniLibs.directories.add(nativeDir.get().asFile.path)
 tasks.configureEach {
     if (name.startsWith("merge") && name.endsWith("JniLibFolders")) dependsOn(stageCore)
     if (name in listOf("packageDebug", "packageRelease", "packageReleaseBundle", "packageDebugBundle")) {
@@ -95,7 +95,7 @@ val stageMainland by tasks.registering(Sync::class) {
     from(rootProject.file("../../rules/mainland"))
     into(offlineAssets.map { it.dir("rules/mainland") })
 }
-android.sourceSets.getByName("main").assets.srcDir(offlineAssets.get().asFile)
+android.sourceSets.getByName("main").assets.directories.add(offlineAssets.get().asFile.path)
 tasks.configureEach {
     if (name.startsWith("merge") && name.endsWith("Assets")) dependsOn(stageMainland)
     // Variant lint models read generated assets independently of mergeAssets.

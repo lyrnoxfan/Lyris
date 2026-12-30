@@ -55,32 +55,47 @@ internal object Ink {
 }
 
 internal fun Modifier.lift(height: Int = 6) = shadow(height.dp, CircleShape, clip = true,
-    ambientColor = Color(0x48233859), spotColor = Color(0x38233859))
+    ambientColor = Color(0x361B2A4A), spotColor = Color(0x2A1B2A4A))
 
 @Composable internal fun RoundAction(icon: ImageVector, title: String, onClick: () -> Unit) {
-    IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
-        Box(Modifier.size(42.dp).lift().background(colors.surfaceContainerLow), contentAlignment = Alignment.Center) {
-            Icon(icon, title, Modifier.size(23.dp), tint = colors.onSurface)
+    IconButton(onClick = onClick, modifier = Modifier.size(46.dp)) {
+        Surface(
+            modifier = Modifier.size(40.dp).lift(4),
+            shape = CircleShape,
+            color = colors.surfaceContainerLow,
+            border = cardBorder(),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(icon, title, Modifier.size(20.dp), tint = colors.onSurface)
+            }
         }
     }
 }
 
 @Composable internal fun Dock(pages: List<Pair<String, ImageVector>>, current: Int, select: (Int) -> Unit) {
     val compact = LocalConfiguration.current.screenWidthDp / LocalDensity.current.fontScale < 350f
-    Row(Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp)
-        .fillMaxWidth().lift(13).background(colors.surfaceContainerLow).padding(4.dp)) {
-        pages.forEachIndexed { i, (name, glyph) ->
-            val active = i == current
-            val tint by animateColorAsState(if (active) colors.primary else colors.onSurface, label = "tab ink")
-            val paper by animateColorAsState(if (active) colors.primaryContainer else Color.Transparent, label = "tab tint")
-            Column(Modifier.weight(1f).clip(CircleShape).background(paper)
-                .selectable(active, role = Role.Tab) { select(i) }.heightIn(min = 54.dp).padding(vertical = 5.dp),
-                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                Icon(glyph, if (compact) name else null, Modifier.size(22.dp), tint)
-                if (!compact) {
-                    Spacer(Modifier.height(3.dp))
-                    Text(name, fontSize = 11.sp, lineHeight = 14.sp, color = tint, fontWeight = FontWeight.Medium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Surface(
+        modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp)
+            .fillMaxWidth().lift(12),
+        shape = CircleShape,
+        color = colors.surfaceContainerLow,
+        border = cardBorder(),
+    ) {
+        Row(Modifier.padding(5.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            pages.forEachIndexed { i, (name, glyph) ->
+                val active = i == current
+                val tint by animateColorAsState(if (active) colors.primary else colors.onSurfaceVariant, label = "tab ink")
+                val paper by animateColorAsState(if (active) colors.primaryContainer else Color.Transparent, label = "tab tint")
+                Column(Modifier.weight(1f).clip(CircleShape).background(paper)
+                    .selectable(active, role = Role.Tab) { select(i) }.heightIn(min = 52.dp).padding(vertical = 5.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                    Icon(glyph, if (compact) name else null, Modifier.size(21.dp), tint)
+                    if (!compact) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(name, fontSize = 11.sp, lineHeight = 14.sp, color = tint,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }

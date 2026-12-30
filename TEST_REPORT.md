@@ -35,9 +35,9 @@ This is a pre-1.0 build for evaluation. Target-device compatibility, sustained p
 
 - [新版界面](https://github.com/lyrnoxfan/Lyris/commit/b8399c2)整合了原生线条图标、节点分组、链路路径和独立的测速与开关区域。宿主机初次重绘时，旧资源编号与并行构建的新资源包不匹配。重新生成一致的资源后，K2 测试和 Gradle 测试各通过 18 项。两轮界面不同，未将结果当成同一次构建。
 - 340 × 740 dp 下，长地址换行使悬浮操作栏覆盖部分行按钮。[修复](https://github.com/lyrnoxfan/Lyris/commit/2a3815b)缩小滚动区域，并在列表顶部和底部检查两者边界，同时检查最后一个节点的删除入口。长按多选、取消、分组切换和地址过滤均不改变当前链路。另测了 411 × 890 dp，保留了中英文、亮色和 AMOLED 界面截图。
-- 最终本地 Gradle 测试通过 19/19 项。配置 10 项、会话 7 项、界面 2 项，0 失败，0 跳过。调试 APK 的 SHA-256 为 `2305b8edf028134a238e74f9b07328f786fc41d6f521e112e3551619bb83daf4`。该文件使用工作区构建的 ARM64 内核，签发包及归档以各自的 SHA256SUMS 为准。
+- 进一步美化全部五页、链路与弹窗视觉层级（卡片描边、柔和图标徽章、渐变面积流量图、分段接管切换与 AMOLED 表面对比），并完善路由规则排序、选节点保留测速、表单实时校验与保存完成后关闭弹窗。本地 Gradle 宿主测试通过 20/20 项（配置与校验 11 项、会话 7 项、界面 2 项，0 失败，0 跳过），已同步更新 13 张宿主渲染截图。
 - [窄屏](docs/screens/0.2/nodes-narrow.png) · [AMOLED 节点](docs/screens/0.2/nodes-amoled.png) · [选择中继](docs/screens/0.2/chain-picker.png) · [全部 13 张](docs/screens/0.2/)
-- The first redraw mixed a stale resource ID table with a rebuilt resource archive. Rebuilding both resolved the failure. A long address exposed overlapping controls on the 340 dp layout. The final test checks viewport clearance at both ends of the list and verifies that filtering and cancelling selection preserve the active chain. All 19 Gradle tests passed with no skips. These are host renders, without phone or emulator validation.
+- The first redraw mixed a stale resource ID table with a rebuilt resource archive. Rebuilding both resolved the failure. A long address exposed overlapping controls on the 340 dp layout. A follow-up pass unified card surfaces, hairline borders, tinted icon badges, area-filled throughput graphs, segmented mode switching, rule reordering, probe retention across node selection and inline form validation. All 20 Gradle tests passed with no skips, and all 13 host renders were refreshed. These are host renders, without phone or emulator validation.
 
 ## Android 与设备边界 · Android and device boundaries
 

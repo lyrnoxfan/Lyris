@@ -25,46 +25,98 @@ import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
+
 @Composable fun ActivityPage(state: EngineState, show: (String) -> Unit) {
     var filter by remember { mutableStateOf("") }
     val data = state.stats
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         item {
             Heading(t("连接", "Activity")) {
                 RoundAction(Ink.log, t("事件日志", "Session log")) { show("logs") }
             }
             Subhead(t("本次会话", "This session"))
-            Row(Modifier.padding(top = 10.dp)) {
-                Metric(t("下载", "Download"), if (state.running) bytes(data.rx) else "—", colors.primary)
-                Metric(t("上传", "Upload"), if (state.running) bytes(data.tx) else "—", uploadColor)
-                Metric(t("活动连接", "Active"), if (state.running) data.active.toString() else "—")
+            SectionCard {
+                Column(Modifier.padding(16.dp)) {
+                    Row(Modifier.fillMaxWidth()) {
+                        Metric(t("下载", "Download"), if (state.running) bytes(data.rx) else "—", colors.primary)
+                        Metric(t("上传", "Upload"), if (state.running) bytes(data.tx) else "—", uploadColor)
+                        Metric(t("活动连接", "Active"), if (state.running) data.active.toString() else "—")
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Graph(data.history)
+                }
             }
-            Graph(data.history)
-            Option(Ink.activity, t("内核与诊断", "Core and diagnostics"),
-                if (state.running) "FEC · ${data.recovered}" else label(state.phase.name)) { show("diagnostics") }
-            HorizontalDivider()
+            Spacer(Modifier.height(12.dp))
+            SectionCard {
+                Option(Ink.activity, t("内核与诊断", "Core and diagnostics"),
+                    if (state.running) "FEC · ${data.recovered}" else label(state.phase.name),
+                    selected = state.running, inCard = true) { show("diagnostics") }
+            }
             Subhead(t("实时连接", "Live connections"))
             if (data.active > data.links.size) {
-                Hint(t("仅展示前 ${data.links.size} 个连接", "Showing the first ${data.links.size} connections"))
+                Box(Modifier.padding(start = 6.dp, bottom = 6.dp)) {
+                    Hint(t("仅展示前 ${data.links.size} 个连接", "Showing the first ${data.links.size} connections"))
+                }
             }
-            if (data.links.isNotEmpty() || filter.isNotBlank()) OutlinedTextField(filter, { filter = it },
-                modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text(t("目标或出站", "Target or outbound")) })
+            if (data.links.isNotEmpty() || filter.isNotBlank()) {
+                SearchLine(filter, t("筛选目标或出站", "Filter target or outbound")) { filter = it }
+                Spacer(Modifier.height(6.dp))
+            }
             if (data.links.isEmpty()) {
-                Hint(if (state.running) t("当前没有活动连接。", "No active connections.")
-                else t("启动代理后可在这里查看目标、协议与出站。", "Start the proxy to see live destinations, protocols and outbounds."))
+                SectionCard {
+                    Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Box(
+                            Modifier.size(40.dp).background(colors.surfaceContainerHigh, RoundedCornerShape(12.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Ink.activity, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Hint(if (state.running) t("当前没有活动连接。", "No active connections.")
+                            else t("启动代理后可在这里查看目标、协议与出站。", "Start the proxy to see live destinations, protocols and outbounds."))
+                        }
+                    }
+                }
             }
         }
         items(data.links.filter { link ->
             link.target.contains(filter, true) || link.outbound.contains(filter, true) ||
                 link.peer?.contains(filter, true) == true
         }) { link ->
-            val route = listOfNotNull(link.network.uppercase(), link.inbound,
-                link.peer ?: link.outbound, link.rule?.let { "#${it + 1}" }).joinToString(" · ")
+            val targetOut = link.peer ?: link.outbound
+            val outColor = when (link.outbound) {
+                "direct" -> goodColor
+                "block" -> colors.error
+                else -> colors.primary
+            }
             val totals = listOfNotNull(link.ageMs?.let { "${it / 1000}s" },
                 link.rx?.let { "↓ ${bytes(it)}" }, link.tx?.let { "↑ ${bytes(it)}" }).joinToString(" · ")
             val rates = link.speed?.let { "↓ ${bytes(it.down)}/s · ↑ ${bytes(it.up)}/s" }
-            Option(Icons.Rounded.SwapVert, link.target, listOfNotNull(route, totals.takeIf { it.isNotBlank() }, rates).joinToString("\n"))
-            HorizontalDivider()
+            SectionCard(shape = RoundedCornerShape(18.dp)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(link.target, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        BadgePill(link.network.uppercase(), colors.onSurfaceVariant, colors.surfaceContainerHigh)
+                        BadgePill(targetOut, outColor, outColor.copy(alpha = if (isDarkSurface) 0.18f else 0.11f))
+                        link.inbound?.let { BadgePill(it, colors.onSurfaceVariant, colors.surfaceContainerHigh) }
+                        link.rule?.let { BadgePill("#${it + 1}", colors.onSurfaceVariant, colors.surfaceContainerHigh) }
+                    }
+                    if (totals.isNotBlank() || rates != null) {
+                        Hint(listOfNotNull(totals.takeIf { it.isNotBlank() }, rates).joinToString("  ·  "))
+                    }
+                }
+            }
         }
     }
 }
@@ -115,28 +167,37 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
     val link = active?.let { cm.getLinkProperties(it) }
     val dash = "—"
     Panel(t("内核与诊断", "Core and diagnostics"), dismiss) {
-        Text("Lyris ${stat.version} · " + label(state.phase.name))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StatusDot(if (state.problem.isNotBlank()) colors.error else if (state.running) goodColor else colors.outline,
+                active = state.running || state.problem.isNotBlank())
+            Text("Lyris ${stat.version} · " + label(state.phase.name), fontWeight = FontWeight.Medium)
+        }
         if (state.problem.isNotEmpty()) Hint(label(state.problem), true)
-        Row {
-            Metric("CPU", stat.cpuPct?.let { "$it%" } ?: dash)
-            Metric("RSS", if (stat.rss > 0) bytes(stat.rss * 1024) else dash)
-            Metric(t("连接", "Active"), if (state.running) stat.active.toString() else dash)
+        Column(
+            Modifier.fillMaxWidth().background(colors.surfaceContainerHigh.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row {
+                Metric("CPU", stat.cpuPct?.let { "$it%" } ?: dash)
+                Metric("RSS", if (stat.rss > 0) bytes(stat.rss * 1024) else dash)
+                Metric(t("连接", "Active"), if (state.running) stat.active.toString() else dash)
+            }
+            Row {
+                Metric("RTT", if (stat.rtt > 0) "${stat.rtt} ms" else dash)
+                Metric(t("QUIC 丢包", "QUIC loss"), if (state.running) stat.lost.toString() else dash)
+                Metric(t("FEC 恢复", "Repaired"), if (state.running) stat.recovered.toString() else dash)
+            }
+            if (stat.fecSent != null || stat.fecSkipped != null || stat.quicFallbacks != null) Row {
+                Metric(t("纠错发送", "FEC sent"), stat.fecSent?.toString() ?: dash)
+                Metric(t("纠错跳过", "FEC skipped"), stat.fecSkipped?.toString() ?: dash)
+                Metric(t("QUIC 回落", "Fallbacks"), stat.quicFallbacks?.toString() ?: dash)
+            }
+            if (stat.sendDrops != null || stat.queueDrops != null) Row {
+                Metric(t("发送丢弃", "Send drops"), stat.sendDrops?.toString() ?: dash)
+                Metric(t("队列丢弃", "Queue drops"), stat.queueDrops?.toString() ?: dash)
+            }
         }
-        Row {
-            Metric("RTT", if (stat.rtt > 0) "${stat.rtt} ms" else dash)
-            Metric(t("QUIC 丢包", "QUIC loss"), if (state.running) stat.lost.toString() else dash)
-            Metric(t("FEC 恢复", "Repaired"), if (state.running) stat.recovered.toString() else dash)
-        }
-        if (stat.fecSent != null || stat.fecSkipped != null || stat.quicFallbacks != null) Row {
-            Metric(t("纠错发送", "FEC sent"), stat.fecSent?.toString() ?: dash)
-            Metric(t("纠错跳过", "FEC skipped"), stat.fecSkipped?.toString() ?: dash)
-            Metric(t("QUIC 回落", "Fallbacks"), stat.quicFallbacks?.toString() ?: dash)
-        }
-        if (stat.sendDrops != null || stat.queueDrops != null) Row {
-            Metric(t("发送丢弃", "Send drops"), stat.sendDrops?.toString() ?: dash)
-            Metric(t("队列丢弃", "Queue drops"), stat.queueDrops?.toString() ?: dash)
-        }
-        HorizontalDivider()
         val type = when {
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true -> "VPN"
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
@@ -144,12 +205,18 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> t("以太网", "Ethernet")
             else -> dash
         }
-        Text("Android ${Build.VERSION.RELEASE} · SDK ${Build.VERSION.SDK_INT}")
-        Hint("$type · MTU ${link?.mtu?.takeIf { it > 0 } ?: dash}")
-        Hint(t("系统私人 DNS", "Private DNS") + " · " +
-            if (link?.isPrivateDnsActive == true) t("开启", "Active") else t("未激活", "Inactive"))
-        Hint("Root · TPROXY · " + if (stat.transparent) t("运行中", "Active") else t("未验证", "Unverified"))
-        Hint(t("当前预设", "Profile") + " · " + label(p.preset))
+        Column(
+            Modifier.fillMaxWidth().background(colors.surfaceContainerHigh.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text("Android ${Build.VERSION.RELEASE} · SDK ${Build.VERSION.SDK_INT}", fontWeight = FontWeight.Medium, fontSize = 14.sp)
+            Hint("$type · MTU ${link?.mtu?.takeIf { it > 0 } ?: dash}")
+            Hint(t("系统私人 DNS", "Private DNS") + " · " +
+                if (link?.isPrivateDnsActive == true) t("开启", "Active") else t("未激活", "Inactive"))
+            Hint("Root · TPROXY · " + if (stat.transparent) t("运行中", "Active") else t("未验证", "Unverified"))
+            Hint(t("当前预设", "Profile") + " · " + label(p.preset))
+        }
         Hint(t("导出不包含目标、应用列表、节点名称或凭据。", "Exports omit destinations, apps, node names and credentials."))
         Export(report(p, state, events), t("导出诊断报告", "Export report"))
     }
@@ -174,7 +241,11 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
         if (filtered.isEmpty()) Hint(t("暂无事件", "No events"))
         filtered.forEach {
             val time = DateFormat.getTimeInstance().format(Date(it.time))
-            Hint("$time · ${it.code} · ${label(it.code)}", it.error)
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusDot(if (it.error) colors.error else colors.primary, size = 6.dp)
+                Hint("$time · ${it.code} · ${label(it.code)}", it.error)
+            }
         }
         p?.let { Export(report(it, state, filtered), t("导出筛选结果", "Export filtered events")) }
     }

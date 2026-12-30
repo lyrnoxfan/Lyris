@@ -48,24 +48,37 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.update
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
+import androidx.compose.ui.graphics.lerp
+
 @Composable internal fun SearchLine(text: String, prompt: String, change: (String) -> Unit) {
-    BasicTextField(text, { change(it.take(256)) }, modifier = Modifier.fillMaxWidth()
-        .lift(5).background(colors.surfaceContainerLow).heightIn(min = 50.dp),
-        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
-        singleLine = true, cursorBrush = SolidColor(colors.primary), decorationBox = { field ->
-            Row(Modifier.padding(start = 19.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Ink.search, prompt, Modifier.size(19.dp), tint = colors.onSurfaceVariant)
-                Spacer(Modifier.width(11.dp))
-                Box(Modifier.weight(1f)) {
-                    if (text.isEmpty()) Text(prompt, maxLines = 1, color = colors.onSurfaceVariant,
-                        fontSize = 15.sp, overflow = TextOverflow.Ellipsis)
-                    field()
+    Surface(
+        modifier = Modifier.fillMaxWidth().lift(3),
+        shape = CircleShape,
+        color = colors.surfaceContainerLow,
+        border = cardBorder(),
+    ) {
+        BasicTextField(
+            text, { change(it.take(256)) },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface, fontSize = 15.sp),
+            singleLine = true, cursorBrush = SolidColor(colors.primary), decorationBox = { field ->
+                Row(Modifier.padding(start = 17.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Ink.search, prompt, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                    Spacer(Modifier.width(10.dp))
+                    Box(Modifier.weight(1f)) {
+                        if (text.isEmpty()) Text(prompt, maxLines = 1, color = colors.onSurfaceVariant,
+                            fontSize = 14.5.sp, overflow = TextOverflow.Ellipsis)
+                        field()
+                    }
+                    if (text.isNotEmpty()) IconButton(onClick = { change("") }) {
+                        Icon(Icons.Rounded.Clear, t("清空", "Clear"), Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                    }
                 }
-                if (text.isNotEmpty()) IconButton(onClick = { change("") }) {
-                    Icon(Icons.Rounded.Clear, t("清空", "Clear"), Modifier.size(19.dp))
-                }
-            }
-        })
+            },
+        )
+    }
 }
 
 private const val CHAINS = "\u0000"
@@ -79,22 +92,34 @@ private const val CHAINS = "\u0000"
         }
     }
     if (tabs.size < 2) return
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 10.dp)) {
-        val cell = if (tabs.size <= 3 && maxWidth / tabs.size >= 96.dp) maxWidth / tabs.size else 126.dp
-        LazyRow(Modifier.selectableGroup()) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp)) {
+        val spacing = 8.dp
+        val cell = if (tabs.size <= 3 && (maxWidth - spacing * (tabs.size - 1)) / tabs.size >= 92.dp) {
+            (maxWidth - spacing * (tabs.size - 1)) / tabs.size
+        } else 120.dp
+        LazyRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(spacing)) {
             items(tabs) { (key, name, n) ->
                 val active = current == key
-                val background by animateColorAsState(if (active) colors.primaryContainer else Color.Transparent,
-                    label = "group")
-                Row(Modifier.width(cell).heightIn(min = 48.dp).clip(CircleShape)
-                    .selectable(active, role = Role.Tab) { choose(key) }.padding(vertical = 3.dp)
-                    .background(background, CircleShape).padding(horizontal = 9.dp),
-                    horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                val background by animateColorAsState(
+                    if (active) colors.primaryContainer else colors.surfaceContainerLow, label = "group",
+                )
+                val borderColor by animateColorAsState(
+                    if (active) colors.primary.copy(alpha = 0.4f) else colors.outlineVariant.copy(alpha = 0.85f),
+                    label = "group-border",
+                )
+                Row(
+                    Modifier.width(cell).heightIn(min = 42.dp).clip(CircleShape)
+                        .background(background, CircleShape)
+                        .border(1.dp, borderColor, CircleShape)
+                        .selectable(active, role = Role.Tab) { choose(key) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
+                ) {
                     val tint = if (active) colors.primary else colors.onSurfaceVariant
-                    Text(name, Modifier.weight(1f, fill = false), color = tint, fontSize = 14.sp,
-                        fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                    Text(name, Modifier.weight(1f, fill = false), color = tint, fontSize = 13.5.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(" ($n)", color = tint, fontSize = 13.sp)
+                    Text(" ($n)", color = tint.copy(alpha = if (active) 0.9f else 0.75f), fontSize = 12.5.sp)
                 }
             }
         }
@@ -103,37 +128,68 @@ private const val CHAINS = "\u0000"
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable private fun ProxyRow(
-    title: String, secondary: String, tag: String, selected: Boolean, probe: String? = null,
+    title: String, secondary: String, tag: String, selected: Boolean,
+    isChain: Boolean = false, groupLabel: String = "", probeMs: Long? = null,
     picking: Boolean = false, checked: Boolean = false, longPress: (() -> Unit)? = null,
     click: () -> Unit, copy: () -> Unit, edit: () -> Unit, delete: () -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
-        .combinedClickable(onClick = click, onLongClick = longPress)
-        .padding(start = 13.dp, end = 2.dp, top = 13.dp, bottom = 3.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 11.dp),
-            horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 18.sp, lineHeight = 25.sp,
-                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-            if (selected) {
-                Icon(Icons.Rounded.CheckCircle, t("已选中", "Selected"), Modifier.size(16.dp), tint = colors.primary)
+    val cardColor = when {
+        selected -> lerp(colors.surfaceContainerLow, colors.primary, if (isDarkSurface) 0.14f else 0.055f)
+        checked -> lerp(colors.surfaceContainerLow, colors.primary, if (isDarkSurface) 0.10f else 0.04f)
+        else -> colors.surfaceContainerLow
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+            .combinedClickable(onClick = click, onLongClick = longPress),
+        shape = RoundedCornerShape(20.dp),
+        color = cardColor,
+        border = cardBorder(selected || checked),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(start = 15.dp, end = 6.dp, top = 13.dp, bottom = 5.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 9.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                Text(title, fontWeight = FontWeight.SemiBold, fontSize = 16.5.sp, lineHeight = 22.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                if (selected) {
+                    Icon(Icons.Rounded.CheckCircle, t("已选中", "Selected"), Modifier.size(17.dp), tint = colors.primary)
+                }
+                if (probeMs != null) {
+                    val (probeText, probeColor) = when {
+                        probeMs < 0 -> t("失败", "Failed") to colors.error
+                        probeMs < 120 -> "$probeMs ms" to goodColor
+                        probeMs < 300 -> "$probeMs ms" to warnColor
+                        else -> "$probeMs ms" to colors.error
+                    }
+                    BadgePill(probeText, probeColor, probeColor.copy(alpha = if (isDarkSurface) 0.18f else 0.11f))
+                }
             }
-            if (probe != null) {
-                Spacer(Modifier.width(3.dp))
-                Text(probe, fontSize = 13.sp, color = if (probe.endsWith("ms")) colors.primary else colors.error)
-            }
-        }
-        Text(secondary, color = colors.onSurfaceVariant, fontSize = 14.sp, lineHeight = 20.sp,
-            maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = 10.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(tag, color = colors.primary, fontSize = 12.sp, lineHeight = 15.sp,
-                modifier = Modifier.background(colors.primaryContainer, RoundedCornerShape(7.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp))
-            Spacer(Modifier.weight(1f))
-            if (picking) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { Checkbox(checked, null) }
-            else {
-                IconButton(onClick = copy) { Icon(Ink.copy, t("复制 $title", "Copy $title"), Modifier.size(20.dp)) }
-                IconButton(onClick = edit) { Icon(Ink.edit, t("编辑 $title", "Edit $title"), Modifier.size(20.dp)) }
-                IconButton(onClick = delete) { Icon(Ink.delete, t("删除 $title", "Delete $title"), Modifier.size(20.dp)) }
+            Spacer(Modifier.height(2.dp))
+            Text(secondary, color = colors.onSurfaceVariant, fontSize = 13.5.sp, lineHeight = 19.sp,
+                maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = 9.dp))
+            Spacer(Modifier.height(5.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val tagColor = if (isChain || tag == "QUIC") colors.primary else colors.onSurfaceVariant
+                    val tagBg = if (isChain || tag == "QUIC") colors.primaryContainer else colors.surfaceContainerHigh
+                    BadgePill(tag, tagColor, tagBg, icon = if (isChain) Ink.link else null)
+                    if (groupLabel.isNotEmpty()) {
+                        BadgePill(groupLabel, colors.onSurfaceVariant, colors.surfaceContainerHigh)
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                if (picking) Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) { Checkbox(checked, null) }
+                else {
+                    val iconTint = colors.onSurfaceVariant
+                    IconButton(onClick = copy, modifier = Modifier.size(40.dp)) {
+                        Icon(Ink.copy, t("复制 $title", "Copy $title"), Modifier.size(18.dp), tint = iconTint)
+                    }
+                    IconButton(onClick = edit, modifier = Modifier.size(40.dp)) {
+                        Icon(Ink.edit, t("编辑 $title", "Edit $title"), Modifier.size(18.dp), tint = iconTint)
+                    }
+                    IconButton(onClick = delete, modifier = Modifier.size(40.dp)) {
+                        Icon(Ink.delete, t("删除 $title", "Delete $title"), Modifier.size(18.dp), tint = iconTint)
+                    }
+                }
             }
         }
     }
@@ -148,18 +204,33 @@ private const val CHAINS = "\u0000"
         state.phase == Phase.STARTING -> t("取消", "Cancel")
         else -> t("启动", "Start")
     }
-    Row(Modifier.lift(12).background(colors.surfaceContainerLow).padding(horizontal = 6.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = probe, enabled = !checking && canTest && !busy, modifier = Modifier.width(62.dp).height(56.dp),
-            colors = IconButtonDefaults.iconButtonColors(contentColor = colors.primary)) {
-            if (checking) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            else Icon(Ink.speed, t("测试所列节点", "Probe listed nodes"), Modifier.size(24.dp))
-        }
-        Box(Modifier.width(1.dp).height(22.dp).background(colors.outlineVariant))
-        IconButton(onClick = toggle, modifier = Modifier.width(62.dp).height(56.dp), enabled = !busy && state.phase != Phase.STOPPING,
-            colors = IconButtonDefaults.iconButtonColors(contentColor = if (state.running) colors.error else colors.primary)) {
-            if (state.busy) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-            else Icon(if (state.running) Icons.Rounded.Stop else Ink.power, action, Modifier.size(25.dp))
+    val powerBg = if (state.running || state.problem == "recover") colors.error else colors.primary
+    val powerFg = if (state.running || state.problem == "recover") colors.onError else colors.onPrimary
+    Surface(
+        modifier = Modifier.lift(10),
+        shape = CircleShape,
+        color = colors.surfaceContainerLow,
+        border = cardBorder(),
+    ) {
+        Row(Modifier.padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            IconButton(onClick = probe, enabled = !checking && canTest && !busy, modifier = Modifier.size(48.dp),
+                colors = IconButtonDefaults.iconButtonColors(contentColor = colors.primary)) {
+                if (checking) CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
+                else Icon(Ink.speed, t("测试所列节点", "Probe listed nodes"), Modifier.size(22.dp))
+            }
+            Box(Modifier.width(1.dp).height(22.dp).background(colors.outlineVariant))
+            Spacer(Modifier.width(2.dp))
+            FilledIconButton(
+                onClick = toggle,
+                modifier = Modifier.size(48.dp),
+                enabled = !busy && state.phase != Phase.STOPPING,
+                shape = CircleShape,
+                colors = IconButtonDefaults.filledIconButtonColors(containerColor = powerBg, contentColor = powerFg),
+            ) {
+                if (state.busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = powerFg)
+                else Icon(if (state.running) Icons.Rounded.Stop else Ink.power, action, Modifier.size(22.dp))
+            }
         }
     }
 }
@@ -176,16 +247,23 @@ private const val CHAINS = "\u0000"
     var remove by remember { mutableStateOf(emptySet<String>()) }
     var check by remember(p.nodes) { mutableStateOf(emptySet<String>()) }
     var filter by remember { mutableStateOf("") }
-    var group by remember(p.nodes, p.chains) { mutableStateOf<String?>(null) }
+    var group by remember { mutableStateOf<String?>(null) }
     var more by remember { mutableStateOf(false) }
     val probes by model.probes.collectAsStateWithLifecycle()
     val groups = remember(p.nodes) { p.nodes.groupingBy { it.group }.eachCount() }
-    val shown = remember(p.nodes, filter, group) {
-        p.nodes.filter { (group == null || group == it.group) &&
+    val activeGroup = when {
+        group == null -> null
+        group == CHAINS -> if (p.chains.isNotEmpty()) CHAINS else null
+        group in groups -> group
+        else -> null
+    }
+    LaunchedEffect(activeGroup) { if (group != activeGroup) group = activeGroup }
+    val shown = remember(p.nodes, filter, activeGroup) {
+        p.nodes.filter { (activeGroup == null || activeGroup == it.group) &&
             (it.name.contains(filter, true) || it.address.contains(filter, true) || it.group.contains(filter, true)) }
     }
-    val chains = remember(p.chains, filter, group, check.isNotEmpty()) {
-        if (check.isNotEmpty()) emptyList() else p.chains.filter { (group == null || group == "\u0000") &&
+    val chains = remember(p.chains, filter, activeGroup, check.isNotEmpty()) {
+        if (check.isNotEmpty()) emptyList() else p.chains.filter { (activeGroup == null || activeGroup == CHAINS) &&
             (it.name.contains(filter, true) || it.path.contains(filter, true)) }
     }
     val scope = rememberCoroutineScope()
@@ -201,7 +279,7 @@ private const val CHAINS = "\u0000"
                             launch {
                                 val elapsed = runCatching { model.native.probe(node) }.getOrDefault(-1L)
                                 ensureActive()
-                                if (model.config.value?.nodes?.contains(node) == true) {
+                                if (model.config.value?.nodes?.any { it.name == node.name } == true) {
                                     model.probes.update { it + (node.name to elapsed) }
                                 }
                             }
@@ -225,28 +303,39 @@ private const val CHAINS = "\u0000"
         val controlsVisible = !empty && check.isEmpty()
         // Keep the scroll viewport above the controls, including at intermediate
         // scroll offsets. End padding alone only protects the final row.
-        Column(Modifier.fillMaxSize().padding(bottom = if (controlsVisible) 76.dp else 0.dp)) {
-            Row(Modifier.fillMaxWidth().padding(top = if (compact) 0.dp else 10.dp),
+        Column(Modifier.fillMaxSize().padding(bottom = if (controlsVisible) 74.dp else 0.dp)) {
+            Row(Modifier.fillMaxWidth().padding(top = if (compact) 2.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                if (compact) Text(t("代理节点", "Proxy nodes"), fontSize = 21.sp, modifier = Modifier.weight(1f),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                else Row(Modifier.weight(1f).heightIn(min = 48.dp).clip(CircleShape).clickable(onClick = overview)
-                    .padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(7.dp).background(when {
+                if (compact) Text(t("代理节点", "Proxy nodes"), fontSize = 21.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                else Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    val dotColor = when {
                         state.problem.isNotBlank() -> colors.error
-                        state.running -> colors.primary
+                        state.running -> goodColor
                         else -> colors.outline.copy(alpha = .55f)
-                    }, CircleShape))
-                    Spacer(Modifier.width(8.dp))
-                    val mode = if (p.root) "Root" else if (p.vpn) "VPN" else label("local_mode")
-                    Text(label(state.phase.name) + "  ·  " + mode, fontSize = 13.sp,
-                        color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false))
-                    Icon(Icons.Rounded.ChevronRight, t("查看概览", "View overview"),
-                        Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                    }
+                    Surface(
+                        modifier = Modifier.heightIn(min = 38.dp).clip(CircleShape).clickable(onClick = overview),
+                        shape = CircleShape,
+                        color = colors.surfaceContainerLow,
+                        border = cardBorder(state.running),
+                    ) {
+                        Row(Modifier.padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            StatusDot(dotColor, active = state.running || state.problem.isNotBlank(), size = 7.dp)
+                            Spacer(Modifier.width(5.dp))
+                            val mode = if (p.root) "Root" else if (p.vpn) "VPN" else label("local_mode")
+                            Text(label(state.phase.name) + " · " + mode, fontSize = 12.5.sp, fontWeight = FontWeight.Medium,
+                                color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false))
+                            Spacer(Modifier.width(2.dp))
+                            Icon(Icons.Rounded.ChevronRight, t("查看概览", "View overview"),
+                                Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                        }
+                    }
                 }
                 RoundAction(Ink.add, t("添加节点", "Add node")) { show("import") }
-                Spacer(Modifier.width(5.dp))
+                Spacer(Modifier.width(4.dp))
                 Box {
                     RoundAction(Icons.Rounded.MoreVert, t("更多", "More")) { more = true }
                     DropdownMenu(more, { more = false }) {
@@ -262,62 +351,93 @@ private const val CHAINS = "\u0000"
                                     "chains" -> Ink.link
                                     "subscription" -> Icons.Rounded.Refresh
                                     else -> Ink.activity
-                                }, null, Modifier.size(21.dp))
+                                }, null, Modifier.size(20.dp))
                             }, onClick = { more = false; show(id) })
                         }
                     }
                 }
             }
-            if (!compact) Text(t("代理节点", "Proxy nodes"), modifier = Modifier.padding(start = 12.dp, top = 2.dp, bottom = 15.dp),
-                fontSize = 32.sp, lineHeight = 43.sp, letterSpacing = 0.sp, fontWeight = FontWeight.Normal)
+            if (!compact) Text(t("代理节点", "Proxy nodes"),
+                modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 14.dp),
+                fontSize = 30.sp, lineHeight = 38.sp, letterSpacing = (-0.6).sp, fontWeight = FontWeight.SemiBold)
             if (state.problem.isNotBlank()) {
-                Hint(label(state.problem), true)
-                Spacer(Modifier.height(8.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.errorContainer.copy(alpha = if (isDarkSurface) 0.45f else 0.7f),
+                    border = BorderStroke(1.dp, colors.error.copy(alpha = 0.3f)),
+                ) {
+                    Row(Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(18.dp), tint = colors.error)
+                        Hint(label(state.problem), true)
+                    }
+                }
             }
             if (p.nodes.isNotEmpty() || filter.isNotBlank()) {
                 SearchLine(filter, t("搜索节点", "Search nodes")) { filter = it }
-                if (check.isEmpty()) Groups(p, groups, group) { group = it }
+                if (check.isEmpty()) Groups(p, groups, activeGroup) { group = it }
             }
-            if (check.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { check = emptySet() }) {
-                    Icon(Icons.Rounded.Close, t("取消选择", "Clear selection"))
+            if (check.isNotEmpty()) Surface(
+                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                shape = RoundedCornerShape(16.dp),
+                color = colors.primaryContainer,
+                border = cardBorder(true),
+            ) {
+                Row(Modifier.padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { check = emptySet() }) {
+                        Icon(Icons.Rounded.Close, t("取消选择", "Clear selection"), tint = colors.primary)
+                    }
+                    Text("${check.size}", fontWeight = FontWeight.SemiBold, color = colors.primary)
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { check = shown.map { it.name }.toSet() }) { Text(t("全选", "Select all")) }
+                    IconButton(onClick = ::probe, enabled = !checking && !busy) {
+                        Icon(Ink.speed, t("测试所选节点", "Probe selected nodes"), Modifier.size(20.dp), tint = colors.primary)
+                    }
+                    IconButton(onClick = { remove = check }) {
+                        Icon(Icons.Rounded.Delete, t("删除所选", "Delete selected"), Modifier.size(20.dp), tint = colors.error)
+                    }
                 }
-                Text("${check.size}")
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { check = shown.map { it.name }.toSet() }) { Text(t("全选", "Select all")) }
-                IconButton(onClick = ::probe, enabled = !checking && !busy) {
-                    Icon(Ink.speed, t("测试所选节点", "Probe selected nodes"))
-                }
-                IconButton(onClick = { remove = check }) { Icon(Icons.Rounded.Delete, t("删除所选", "Delete selected")) }
             }
-            LazyColumn(Modifier.weight(1f).testTag("node-list"),
-                contentPadding = PaddingValues(top = 8.dp, bottom = 10.dp)) {
+            LazyColumn(
+                Modifier.weight(1f).testTag("node-list"),
+                contentPadding = PaddingValues(top = 10.dp, bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 if (p.nodes.isEmpty()) {
                     item {
-                        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (compact) 16.dp else 58.dp),
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (compact) 16.dp else 54.dp),
                             horizontalAlignment = Alignment.CenterHorizontally) {
                             PaperPlane()
-                            Spacer(Modifier.height(20.dp))
-                            Text(t("添加第一个节点", "Add your first node"), fontSize = 21.sp, fontWeight = FontWeight.Medium)
-                            Spacer(Modifier.height(9.dp))
+                            Spacer(Modifier.height(22.dp))
+                            Text(t("添加第一个节点", "Add your first node"), fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(8.dp))
                             Text(t("粘贴邀请或节点链接，也可以从文件导入",
                                 "Paste a link or invitation, or import a file."),
                                 textAlign = TextAlign.Center, color = colors.onSurfaceVariant, fontSize = 14.sp, lineHeight = 21.sp)
                             Spacer(Modifier.height(24.dp))
-                            Button(onClick = { show("paste") }, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Button(onClick = { show("paste") }, shape = CircleShape,
+                                modifier = Modifier.heightIn(min = 48.dp)) {
                                 Icon(Icons.Rounded.ContentPaste, null, Modifier.size(18.dp))
                                 Spacer(Modifier.width(9.dp))
-                                Text(t("从剪贴板导入", "Import from clipboard"))
+                                Text(t("从剪贴板导入", "Import from clipboard"), fontWeight = FontWeight.Medium)
                             }
+                            Spacer(Modifier.height(4.dp))
                             TextButton(onClick = { show("import") }) { Text(t("其他导入方式", "More import options")) }
                         }
                     }
                 } else if (shown.isEmpty() && chains.isEmpty()) item {
-                    Hint(t("没有匹配的节点", "No matching nodes"))
+                    SectionCard {
+                        Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Ink.search, null, Modifier.size(24.dp), tint = colors.onSurfaceVariant)
+                            Hint(t("没有匹配的节点", "No matching nodes"))
+                        }
+                    }
                 }
                 items(chains, key = { "chain/" + it.name }) { chain ->
                     val active = p.activeChain == chain.name
-                    ProxyRow(chain.name, chain.path, "Chain", active,
+                    ProxyRow(chain.name, chain.path, "Chain", active, isChain = true,
                         click = {
                             if (!active) model.save { it.activate(chain.name) }
                             else show("chains")
@@ -326,23 +446,23 @@ private const val CHAINS = "\u0000"
                 }
                 items(shown, key = { "node/" + it.name }) { n ->
                     val selected = p.chain == null && n === p.nodes.firstOrNull()
-                    val probe = probes[n.name]?.let { if (it >= 0) "$it ms" else t("失败", "Failed") }
-                    ProxyRow(n.name, n.address, label(n.transport), selected, probe,
+                    ProxyRow(n.name, n.address, label(n.transport), selected,
+                        groupLabel = if (activeGroup == null && groups.size > 1) n.group else "",
+                        probeMs = probes[n.name],
                         picking = check.isNotEmpty(), checked = n.name in check,
                         longPress = { check = check + n.name }, click = { selectOne(n) },
                         copy = { share = n }, edit = { edit = n }, delete = { remove = setOf(n.name) })
                 }
             }
         }
-        if (controlsVisible) Box(Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = 7.dp)
+        if (controlsVisible) Box(Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 7.dp)
             .testTag("node-controls")) {
             QuickControls(state, busy, checking, shown.isNotEmpty(), ::probe, toggle)
         }
     }
     switchTo?.let { n ->
         Panel(t("切换到单节点", "Use one node"), { switchTo = null }, t("切换", "Switch"), {
-            model.save { it.activate(null).selected(n) }
-            switchTo = null
+            model.save(completed = { switchTo = null }) { it.activate(null).selected(n) }
         }) {
             Hint(t("停用当前链路并首选 ${n.name}。若它不可用，将尝试其他单节点。",
                 "Disable the active chain and prefer ${n.name}. The other individual nodes may be tried if it fails."))
@@ -352,14 +472,14 @@ private const val CHAINS = "\u0000"
         if (p.activeChain == chain.name) Panel(t("链路正在使用", "Active chain"), { deleteChain = null }) {
             Hint(t("请先在链式代理中停用这条链路。", "Disable this chain in Proxy chains first."))
         } else Panel(t("删除链路", "Delete chain"), { deleteChain = null }, t("删除", "Delete"), {
-            model.save { it.copy(chains = it.chains - chain) }
-            deleteChain = null
+            model.save(completed = { deleteChain = null }) { it.copy(chains = it.chains - chain) }
         }) { Text(chain.path) }
     }
     chainShare?.let { chain ->
         Panel(t("复制链路顺序", "Copy chain path"), { chainShare = null }, t("复制", "Copy"), {
             model.ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(
                 ClipData.newPlainText("Lyris", chain.path))
+            model.message("已复制到剪贴板", "Copied to clipboard")
             chainShare = null
         }) {
             Text(chain.path)
@@ -369,20 +489,29 @@ private const val CHAINS = "\u0000"
     edit?.let { n ->
         var name by remember { mutableStateOf(n.name) }
         var address by remember { mutableStateOf(n.address) }
-        var group by remember { mutableStateOf(n.group) }
+        var groupName by remember { mutableStateOf(n.group) }
         var tls by remember { mutableStateOf(n.serverName) }
         var transport by remember { mutableStateOf(n.transport) }
+        val candidate = remember(n, name, address, groupName, tls, transport, p) {
+            runCatching {
+                p.edited(n.name, n.edited(name.trim(), address.trim(), transport, groupName.trim(), tls.trim()))
+            }.getOrNull()
+        }
         Panel(t("编辑节点", "Edit node"), { edit = null }, onApply = {
             model.save(completed = { edit = null }) {
-                it.edited(n.name, n.edited(name.trim(), address.trim(), transport, group.trim(), tls.trim()))
+                it.edited(n.name, n.edited(name.trim(), address.trim(), transport, groupName.trim(), tls.trim()))
             }
-        }) {
-            OutlinedTextField(name, { name = it }, label = { Text(t("名称", "Name")) }, singleLine = true)
-            OutlinedTextField(group, { if (it.length <= 64) group = it }, label = { Text(t("分组", "Group")) }, singleLine = true)
-            OutlinedTextField(address, { address = it }, label = { Text(t("地址和端口", "Host and port")) }, singleLine = true)
-            OutlinedTextField(tls, { tls = it }, label = { Text(t("TLS 验证名称", "TLS server name")) }, singleLine = true)
+        }, enabled = candidate != null && !busy) {
+            OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text(t("名称", "Name")) }, singleLine = true)
+            OutlinedTextField(groupName, { if (it.length <= 64) groupName = it }, Modifier.fillMaxWidth(), label = { Text(t("分组", "Group")) }, singleLine = true)
+            OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), label = { Text(t("地址和端口", "Host and port")) }, singleLine = true)
+            OutlinedTextField(tls, { tls = it }, Modifier.fillMaxWidth(), label = { Text(t("TLS 验证名称", "TLS server name")) }, singleLine = true)
             Choices(listOf("quic", "tcp", "auto"), transport) { transport = it }
-            Hint(t("地址格式为主机名或 IP 加端口，IPv6 请加方括号。TLS 名称必须与服务证书匹配。", "Enter host:port or [IPv6]:port. The TLS name must match the server certificate."))
+            if (candidate == null) {
+                Hint(t("请检查名称（不可重复或保留名）、地址端口和 TLS 名称。", "Check name uniqueness, host:port format and TLS server name."), true)
+            } else {
+                Hint(t("地址格式为主机名或 IP 加端口，IPv6 请加方括号。TLS 名称必须与服务证书匹配。", "Enter host:port or [IPv6]:port. The TLS name must match the server certificate."))
+            }
             Option(Icons.Rounded.QrCode, t("分享凭据", "Share credentials")) { edit = null; share = n }
             Option(Icons.Rounded.DeleteOutline, t("删除节点", "Remove node")) { edit = null; remove = setOf(n.name) }
         }
@@ -394,9 +523,9 @@ private const val CHAINS = "\u0000"
     } else if (remove.isNotEmpty()) Panel(t("删除节点", "Delete nodes"), { remove = emptySet() },
         t("删除", "Delete"), {
             val deleting = remove
-            model.save { it.copy(nodes = it.nodes.filterNot { n -> n.name in deleting }) }
-            remove = emptySet()
-            check = emptySet()
+            model.save(completed = { remove = emptySet(); check = emptySet() }) {
+                it.copy(nodes = it.nodes.filterNot { n -> n.name in deleting })
+            }
         }) {
         Text(remove.joinToString(" · "))
         Hint(t("删除最后一个节点将停止代理。", "Deleting the last node stops the proxy."))
@@ -415,6 +544,7 @@ private const val CHAINS = "\u0000"
                     putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
                 }
                 model.ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                model.message("已复制到剪贴板", "Copied to clipboard")
                 dismiss()
             }
         }) {

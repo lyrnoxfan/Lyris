@@ -204,4 +204,32 @@ class ProfileTest {
         assertTrue(next.next(j, 9500).history.isEmpty())
         assertEquals("1.0 KiB", bytes(1024))
     }
+
+    @Test fun probeRetentionAndEditorValidatorsWorkAsExpected() {
+        val alpha = node("alpha").edited("alpha", "a.example:443", "quic", "g")
+        val beta = node("beta").edited("beta", "b.example:443", "tcp", "g")
+        val probes = mapOf("alpha" to 42L, "beta" to 180L)
+        // Reordering on selection preserves all probe readings.
+        assertEquals(probes, retainProbes(listOf(alpha, beta), listOf(beta, alpha), probes))
+        // Changing address or transport invalidates only that node's probe.
+        val betaMoved = beta.edited("beta", "b2.example:443", "tcp", "g")
+        assertEquals(mapOf("alpha" to 42L), retainProbes(listOf(alpha, beta), listOf(alpha, betaMoved), probes))
+        // Removing a node drops its probe.
+        assertEquals(mapOf("beta" to 180L), retainProbes(listOf(alpha, beta), listOf(beta), probes))
+
+        val rules = """[{"suffix":"a.example","outbound":"direct"},{"port":443,"outbound":"proxy"}]"""
+        val swapped = JSONArray(reorderRulesJson(rules, 1, 0))
+        assertEquals(443, swapped.getJSONObject(0).getInt("port"))
+        assertEquals("a.example", swapped.getJSONObject(1).getString("suffix"))
+
+        assertTrue(isValidHexColor(""))
+        assertTrue(isValidHexColor("#2563EB"))
+        assertFalse(isValidHexColor("#256"))
+        assertFalse(isValidHexColor("2563EB"))
+
+        assertTrue(isValidLimits("1080", "1053", "256"))
+        assertFalse(isValidLimits("1080", "1080", "256"))
+        assertFalse(isValidLimits("80", "1053", "256"))
+        assertFalse(isValidLimits("1080", "1053", "0"))
+    }
 }

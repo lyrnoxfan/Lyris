@@ -1,4 +1,4 @@
 <resources>
-    <color name="launch_surface">#121418</color>
+    <color name="launch_surface">#0E1116</color>
     <bool name="light_status">false</bool>
 </resources>

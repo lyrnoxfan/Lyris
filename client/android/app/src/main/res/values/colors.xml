@@ -1,5 +1,5 @@
 <resources>
-    <color name="launcher">#2368DF</color>
-    <color name="launch_surface">#F7F8FA</color>
+    <color name="launcher">#2563EB</color>
+    <color name="launch_surface">#F3F5F9</color>
     <bool name="light_status">true</bool>
 </resources>

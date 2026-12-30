@@ -57,6 +57,22 @@ class MainActivity : ComponentActivity() {
 
 fun Profile.isChinese() = language == "zh" || (language == "system" && Locale.getDefault().language == "zh")
 
+internal fun retainProbes(
+    previous: List<Node>, updated: List<Node>, probes: Map<String, Long>,
+): Map<String, Long> {
+    if (probes.isEmpty()) return emptyMap()
+    val byName = previous.associateBy { it.name }
+    return buildMap {
+        for (node in updated) {
+            val old = byName[node.name] ?: continue
+            val value = probes[node.name] ?: continue
+            if (old.address == node.address && old.transport == node.transport && old.serverName == node.serverName) {
+                put(node.name, value)
+            }
+        }
+    }
+}
+
 class AppModel(app: Application) : AndroidViewModel(app) {
     val config = MutableStateFlow<Profile?>(null)
     val locked = MutableStateFlow(false)
@@ -113,7 +129,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             }
             Vault.save(ctx, profile)
         }
-        if (config.value?.nodes != profile.nodes) probes.value = emptyMap()
+        val previousNodes = config.value?.nodes.orEmpty()
+        if (previousNodes != profile.nodes) {
+            probes.value = retainProbes(previousNodes, profile.nodes, probes.value)
+        }
         config.value = profile
         if (network && Engine.state.value.running) {
             Engine.action(ctx, if (profile.mode != "direct" && profile.nodes.isEmpty()) "stop" else "restart")

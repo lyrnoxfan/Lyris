@@ -25,28 +25,56 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+
+internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
+    val array = JSONArray(rulesJson)
+    val list = List(array.length()) { array.getJSONObject(it) }
+    val moved = list.moveHop(from, to)
+    return JSONArray().apply { moved.forEach(::put) }.toString()
+}
+
 @Composable private fun TrafficModes(current: String, choose: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth().selectableGroup().padding(vertical = 9.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxWidth().selectableGroup().padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
         for (modes in MODES.chunked(2)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 for (mode in modes) {
                     val active = mode == current
                     val tint = if (active) colors.primary else colors.onSurface
-                    Row(Modifier.weight(1f).clip(RoundedCornerShape(18.dp))
-                        .background(if (active) colors.primaryContainer else colors.surfaceContainerLow)
-                        .selectable(active, role = Role.RadioButton) { if (!active) choose(mode) }
-                        .heightIn(min = 59.dp).padding(horizontal = 15.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Icon(when (mode) {
-                            "proxy" -> Ink.nodes
-                            "rules" -> Ink.routes
-                            "mainland" -> Ink.globe
-                            else -> Ink.direct
-                        }, null, Modifier.size(20.dp), tint)
-                        Spacer(Modifier.width(10.dp))
-                        Text(label(mode), color = tint, fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
-                            fontSize = 14.sp, lineHeight = 18.sp)
+                    Surface(
+                        modifier = Modifier.weight(1f).clip(RoundedCornerShape(20.dp))
+                            .selectable(active, role = Role.RadioButton) { if (!active) choose(mode) },
+                        shape = RoundedCornerShape(20.dp),
+                        color = if (active) colors.primaryContainer else colors.surfaceContainerLow,
+                        border = cardBorder(active),
+                    ) {
+                        Row(Modifier.heightIn(min = 60.dp).padding(horizontal = 13.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier.size(34.dp).background(
+                                    if (active) colors.primary.copy(alpha = if (isDarkSurface) 0.24f else 0.14f)
+                                    else colors.surfaceContainerHigh,
+                                    RoundedCornerShape(10.dp),
+                                ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(when (mode) {
+                                    "proxy" -> Ink.nodes
+                                    "rules" -> Ink.routes
+                                    "mainland" -> Ink.globe
+                                    else -> Ink.direct
+                                }, null, Modifier.size(18.dp), tint)
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Text(label(mode), color = tint,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                fontSize = 14.sp, lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
@@ -62,47 +90,103 @@ import org.json.JSONObject
         }
         Subhead(t("流量处理", "Traffic mode"))
         TrafficModes(p.mode) { mode -> model.save { it.copy(mode = mode) } }
-        Hint(when (p.mode) {
-            "mainland" -> t("中国大陆直连，其他流量走代理。默认 DNS 经代理查询。", "Mainland China goes direct. Other traffic and default DNS use the proxy.")
-            "rules" -> t("自上而下首次匹配。未命中时使用代理。", "First match wins. Unmatched traffic uses the proxy.")
-            "direct" -> t("访问目标时不经过代理节点。", "Connect to destinations without a proxy node.")
-            else -> if (p.chain == null) t("默认通过首选节点转发。", "Send traffic through the preferred node.")
-                else p.chain!!.path
-        })
+        Spacer(Modifier.height(6.dp))
+        Box(Modifier.padding(horizontal = 6.dp)) {
+            Hint(when (p.mode) {
+                "mainland" -> t("中国大陆直连，其他流量走代理。默认 DNS 经代理查询。", "Mainland China goes direct. Other traffic and default DNS use the proxy.")
+                "rules" -> t("自上而下首次匹配。未命中时使用代理。", "First match wins. Unmatched traffic uses the proxy.")
+                "direct" -> t("访问目标时不经过代理节点。", "Connect to destinations without a proxy node.")
+                else -> if (p.chain == null) t("默认通过首选节点转发。", "Send traffic through the preferred node.")
+                    else p.chain!!.path
+            })
+        }
         if (p.mode == "mainland") TextButton(onClick = { show("notices") }) {
             Text(t("离线规则与许可证", "Offline rules and licenses"))
         }
         Subhead(t("网络", "Network"))
-        if (p.root) Toggle(Icons.Rounded.Lan, t("跳过局域网", "Bypass LAN"),
-            t("Root 接管时保留私有网络访问", "Preserve access to private networks in root mode"), p.lan) { v ->
-            model.save { it.copy(lan = v) }
+        SectionCard {
+            if (p.root) {
+                Toggle(Icons.Rounded.Lan, t("跳过局域网", "Bypass LAN"),
+                    t("Root 接管时保留私有网络访问", "Preserve access to private networks in root mode"), p.lan, inCard = true) { v ->
+                    model.save { it.copy(lan = v) }
+                }
+                InsetDivider()
+            }
+            Option(Ink.globe, "DNS", if (p.dns.isBlank()) {
+                if (p.mode == "direct") label("system") else t("通过代理查询", "Via proxy")
+            } else label("custom"), selected = p.dns.isNotBlank(), inCard = true) { show("dns") }
+            InsetDivider()
+            Option(Ink.routes, t("其他出站", "Other outbounds"),
+                "HTTP CONNECT · SOCKS5", inCard = true) { show("upstreams") }
         }
-        Option(Ink.globe, "DNS", if (p.dns.isBlank()) {
-            if (p.mode == "direct") label("system") else t("通过代理查询", "Via proxy")
-        } else label("custom")) { show("dns") }
-        Option(Ink.routes, t("其他出站", "Other outbounds"),
-            "HTTP CONNECT · SOCKS5") { show("upstreams") }
         Subhead(t("路由规则", "Routing rules") + " · ${rules.length()}")
-        Row {
-            FilledTonalButton(onClick = { show("rule") }) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilledTonalButton(onClick = { show("rule") }, shape = CircleShape) {
                 Icon(Ink.add, null, Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(t("添加规则", "Add rule"))
             }
-            TextButton(onClick = { show("rules") }) { Text(t("编辑 JSON", "Edit JSON")) }
+            OutlinedButton(
+                onClick = { show("rules") }, shape = CircleShape, border = cardBorder(),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.primary),
+            ) {
+                Text(t("编辑 JSON", "Edit JSON"))
+            }
         }
-        repeat(rules.length().coerceAtMost(30)) { i ->
-            val r = rules.getJSONObject(i)
-            Option(Icons.AutoMirrored.Rounded.AltRoute, "#${i + 1}  " + label(r.getString("outbound")),
-                r.optString("name").ifBlank { r.toString().take(86) }, trailing = {
-                    IconButton(onClick = { model.save { it.copy(rules = JSONArray(it.rules).apply { remove(i) }.toString()) } }) {
-                        Icon(Ink.delete, t("删除规则", "Remove rule"))
+        if (rules.length() > 0) {
+            Spacer(Modifier.height(10.dp))
+            SectionCard {
+                val previewCount = rules.length().coerceAtMost(30)
+                repeat(previewCount) { i ->
+                    val r = rules.getJSONObject(i)
+                    val out = r.getString("outbound")
+                    val outColor = when (out) {
+                        "direct" -> goodColor
+                        "block" -> colors.error
+                        else -> colors.primary
                     }
-                })
+                    Row(Modifier.fillMaxWidth().padding(start = 15.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                BadgePill("#${i + 1}", colors.onSurfaceVariant, colors.surfaceContainerHigh)
+                                BadgePill(label(out), outColor, outColor.copy(alpha = if (isDarkSurface) 0.18f else 0.11f))
+                            }
+                            Hint(r.optString("name").ifBlank { r.toString().take(86) })
+                        }
+                        if (rules.length() > 1) {
+                            IconButton(onClick = {
+                                model.save { it.copy(rules = reorderRulesJson(it.rules, i, i - 1)) }
+                            }, enabled = i > 0, modifier = Modifier.size(36.dp)) {
+                                Icon(Ink.up, t("上移规则 ${i + 1}", "Move rule ${i + 1} up"), Modifier.size(17.dp))
+                            }
+                            IconButton(onClick = {
+                                model.save { it.copy(rules = reorderRulesJson(it.rules, i, i + 1)) }
+                            }, enabled = i < rules.length() - 1, modifier = Modifier.size(36.dp)) {
+                                Icon(Ink.down, t("下移规则 ${i + 1}", "Move rule ${i + 1} down"), Modifier.size(17.dp))
+                            }
+                        }
+                        IconButton(onClick = {
+                            model.save { it.copy(rules = JSONArray(it.rules).apply { remove(i) }.toString()) }
+                        }, modifier = Modifier.size(36.dp)) {
+                            Icon(Ink.delete, t("删除规则", "Remove rule"), Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+                        }
+                    }
+                    if (i < previewCount - 1) InsetDivider(start = 15.dp)
+                }
+            }
         }
-        if (rules.length() > 30) Hint(t("仅预览前 30 条。完整列表请打开 JSON。", "Previewing 30 rules. Open JSON for the full list."))
-        Option(Ink.search, t("路由与 DNS 诊断", "Route and DNS diagnostics"),
-            t("检查实际命中顺序与解析路径", "Check rule selection and resolver path")) { show("route") }
+        if (rules.length() > 30) {
+            Spacer(Modifier.height(6.dp))
+            Box(Modifier.padding(horizontal = 6.dp)) {
+                Hint(t("仅预览前 30 条。完整列表请打开 JSON。", "Previewing 30 rules. Open JSON for the full list."))
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        SectionCard {
+            Option(Ink.search, t("路由与 DNS 诊断", "Route and DNS diagnostics"),
+                t("检查实际命中顺序与解析路径", "Check rule selection and resolver path"), inCard = true) { show("route") }
+        }
     }
 }
 
@@ -110,21 +194,50 @@ import org.json.JSONObject
     var kind by remember { mutableStateOf("suffix") }
     var value by remember { mutableStateOf("") }
     var target by remember { mutableStateOf("proxy") }
+    val valid = when (kind) {
+        "port" -> value.toIntOrNull() in 1..65535
+        "network" -> value in listOf("tcp", "udp")
+        else -> value.isNotBlank()
+    }
     Panel(t("添加路由规则", "Add routing rule"), dismiss, onApply = {
-        model.save {
+        model.save(completed = dismiss) {
             val test: Any = if (kind == "port") value.toInt() else value.trim()
             val rule = JSONObject().put(kind, test).put("outbound", target)
             it.copy(mode = "rules", rules = JSONArray(it.rules).put(rule).toString())
         }
-        dismiss()
-    }, enabled = value.isNotBlank()) {
+    }, enabled = valid) {
         Hint(t("追加到末尾，并切换到规则分流。", "Append to the list and switch to rules mode."))
         Choices(listOf("suffix", "domain", "keyword", "ip", "cidr", "port", "network"), kind) {
             kind = it
-            value = ""
+            value = if (it == "network") "tcp" else ""
         }
-        OutlinedTextField(value, { value = it }, Modifier.fillMaxWidth(),
-            label = { Text(kind) }, singleLine = true)
+        if (kind == "network") {
+            Choices(listOf("tcp", "udp"), value.ifBlank { "tcp" }) { value = it }
+        } else {
+            val placeholder = when (kind) {
+                "suffix" -> "example.org"
+                "domain" -> "api.example.org"
+                "keyword" -> "cdn"
+                "ip" -> "192.0.2.1"
+                "cidr" -> "192.0.2.0/24"
+                "port" -> "443"
+                else -> ""
+            }
+            OutlinedTextField(
+                value, { value = if (kind == "port") it.filter(Char::isDigit).take(5) else it },
+                Modifier.fillMaxWidth(),
+                label = { Text(label(kind)) },
+                placeholder = { Text(placeholder) },
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = if (kind == "port") KeyboardType.Number else KeyboardType.Uri,
+                    autoCorrectEnabled = false,
+                ),
+                singleLine = true,
+            )
+            if (kind == "port" && value.isNotEmpty() && value.toIntOrNull() !in 1..65535) {
+                Hint(t("端口范围 1–65535。", "Port must be between 1 and 65535."), true)
+            }
+        }
         Subhead(t("出站", "Outbound"))
         Choices(listOf("proxy", "direct", "block") + p.nodes.map { it.name } +
             JSONObject(p.upstreams).keys().asSequence().toList(), target) { target = it }
@@ -271,21 +384,28 @@ internal fun dnsForm(
     var port by remember { mutableStateOf("443") }
     var network by remember { mutableStateOf("tcp") }
     var result by remember { mutableStateOf("") }
+    val portNumber = port.toIntOrNull()
     Panel(t("路由与 DNS 诊断", "Route and DNS diagnostics"), dismiss) {
         OutlinedTextField(host, { host = it.trim(); result = "" }, singleLine = true, modifier = Modifier.fillMaxWidth(),
             label = { Text(t("域名或 IP", "Domain or IP")) })
-        OutlinedTextField(port, { port = it.filter(Char::isDigit); result = "" }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+        OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5); result = "" }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             label = { Text(t("端口", "Port")) })
         Choices(listOf("tcp", "udp"), network) { network = it; result = "" }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(onClick = {
-                model.perform { result = model.native.route(p, host, port.toInt(), network).toString(2) }
-            }, enabled = host.isNotBlank()) { Text(t("匹配", "Match")) }
+                model.perform { result = model.native.route(p, host, requireNotNull(portNumber), network).toString(2) }
+            }, enabled = host.isNotBlank() && portNumber in 1..65535, shape = CircleShape) { Text(t("匹配", "Match")) }
             FilledTonalButton(onClick = {
                 model.perform { result = model.native.dns(p, host).toString(2) }
-            }, enabled = host.isNotBlank()) { Text(t("查询 DNS", "DNS query")) }
+            }, enabled = host.isNotBlank(), shape = CircleShape) { Text(t("查询 DNS", "DNS query")) }
         }
         if (result.isBlank()) Hint(t("匹配不发送流量。查询 DNS 将实际联网。", "Match works offline. DNS query contacts your resolver."))
-        else Text(result, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+        else Box(
+            Modifier.fillMaxWidth().background(colors.surfaceContainerHigh, RoundedCornerShape(14.dp))
+                .border(1.dp, colors.outlineVariant, RoundedCornerShape(14.dp)).padding(12.dp),
+        ) {
+            Text(result, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+        }
     }
 }

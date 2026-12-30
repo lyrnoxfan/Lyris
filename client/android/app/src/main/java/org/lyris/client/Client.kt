@@ -149,7 +149,7 @@ private fun duration(s: Long) =
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                     AnimatedContent(page, transitionSpec = { fadeIn() togetherWith fadeOut() },
                         label = "page", modifier = Modifier.widthIn(max = 720.dp).fillMaxSize()
-                            .padding(horizontal = if (page == 0) 16.dp else 23.dp)) { current ->
+                            .padding(horizontal = if (page == 0) 16.dp else 18.dp)) { current ->
                         when (current) {
                             0 -> Nodes(p, model, state, saving, ::toggle, { page = 1 }, { sheet = it })
                             1 -> Home(p, state, saving, ::toggle, { page = it }, { sheet = it })
@@ -175,8 +175,7 @@ private fun duration(s: Long) =
         "restore", "backup" -> BackupPanel(model, sheet == "restore", dismiss)
         "preset", "appearance", "limits", "rules", "upstreams" -> Editor(sheet, p, model, dismiss)
         "root" -> Panel("Root · TPROXY", dismiss, t("启用", "Enable"), {
-            model.save { it.copy(root = true, vpn = false) }
-            dismiss()
+            model.save(completed = dismiss) { it.copy(root = true, vpn = false) }
         }) {
             Hint(t("启动时会请求 KernelSU 权限。守护进程独立接管 IPv4、IPv6 的 TCP、UDP 和 DNS。退出应用后仍会运行，请回到首页或使用磁贴停止。",
                 "KernelSU grants the daemon access to intercept TCP, UDP and DNS over IPv4 and IPv6. It continues after the app closes. Stop from Home or the tile."))
@@ -209,98 +208,153 @@ private fun duration(s: Long) =
         empty -> t("导入节点", "Add node")
         else -> t("启动", "Start")
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 18.dp)) {
-        Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(painterResource(R.drawable.mark), null, Modifier.size(27.dp), tint = colors.primary)
-            Spacer(Modifier.width(9.dp))
-            Text("Lyris", fontSize = 27.sp, letterSpacing = (-1).sp, fontWeight = FontWeight.Bold,
+    val heroTint = androidx.compose.ui.graphics.Brush.linearGradient(
+        listOf(
+            colors.surfaceContainerLow,
+            androidx.compose.ui.graphics.lerp(
+                colors.surfaceContainerLow,
+                if (state.problem.isNotBlank()) colors.error else colors.primary,
+                if (running) (if (isDarkSurface) 0.18f else 0.085f) else (if (isDarkSurface) 0.08f else 0.035f),
+            ),
+        ),
+    )
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 22.dp)) {
+        Row(Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(38.dp).background(colors.primaryContainer, RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(painterResource(R.drawable.mark), null, Modifier.size(22.dp), tint = colors.primary)
+            }
+            Spacer(Modifier.width(10.dp))
+            Text("Lyris", fontSize = 25.sp, letterSpacing = (-0.8).sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f))
             RoundAction(Ink.activity, t("内核与诊断", "Core and diagnostics")) { show("diagnostics") }
         }
-        Surface(shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerLow,
-            modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(22.dp)) {
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = colors.surfaceContainerLow,
+            border = cardBorder(running),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.background(heroTint).padding(20.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(8.dp).background(if (running) colors.primary else colors.outline, CircleShape))
-                    Spacer(Modifier.width(9.dp))
-                    Text(if (p.root) "Root · TPROXY" else if (p.vpn) "VPN" else t("本地代理", "Local proxy"),
-                        style = MaterialTheme.typography.labelLarge)
+                    val dotColor = when {
+                        state.problem.isNotBlank() -> colors.error
+                        running -> goodColor
+                        else -> colors.outline.copy(alpha = 0.65f)
+                    }
+                    Row(
+                        Modifier.background(colors.surfaceContainerHigh.copy(alpha = 0.72f), CircleShape)
+                            .padding(start = 7.dp, end = 11.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatusDot(dotColor, active = running || state.problem.isNotBlank(), size = 7.dp)
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (p.root) "Root · TPROXY" else if (p.vpn) "VPN" else t("本地代理", "Local proxy"),
+                            fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+                    }
                     Spacer(Modifier.weight(1f))
-                    Text(if (running) duration(stats.uptime) else label(p.preset), fontSize = 13.sp)
+                    BadgePill(
+                        if (running) duration(stats.uptime) else label(p.preset),
+                        color = if (running) colors.primary else colors.onSurfaceVariant,
+                        container = if (running) colors.primaryContainer else colors.surfaceContainerHigh,
+                    )
                 }
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(20.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(if (state.phase == Phase.OFF && empty) t("开始使用", "Get started") else label(state.phase.name),
-                            fontSize = 29.sp, lineHeight = 35.sp, fontWeight = FontWeight.Medium)
-                        Spacer(Modifier.height(6.dp))
+                            fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp)
+                        Spacer(Modifier.height(5.dp))
                         Text(when {
                             empty -> t("添加你的首个节点", "Import your first node")
                             p.root -> t("独立守护进程", "Independent daemon")
                             p.vpn -> "TCP · UDP · DNS"
                             else -> "127.0.0.1:${p.localPort}"
-                        }, color = colors.onSurfaceVariant, fontSize = 14.sp)
+                        }, color = colors.onSurfaceVariant, fontSize = 13.5.sp)
                     }
-                    Spacer(Modifier.width(8.dp))
-                    Surface(modifier = Modifier.size(64.dp).semantics { contentDescription = action }
-                        .clickable(enabled = !saving && state.phase != Phase.STOPPING,
-                            role = Role.Button, onClick = toggle),
-                        shape = CircleShape, color = colors.primary, contentColor = colors.onPrimary) {
-                        Column(verticalArrangement = Arrangement.Center,
-                            horizontalAlignment = Alignment.CenterHorizontally) {
-                            if (state.busy) CircularProgressIndicator(Modifier.size(22.dp), color = colors.onPrimary)
-                            else Icon(when {
-                                state.problem == "recover" -> Icons.Rounded.HealthAndSafety
-                                running -> Icons.Rounded.Stop
-                                empty -> Ink.add
-                                else -> Ink.power
-                            }, null, Modifier.size(28.dp))
+                    Spacer(Modifier.width(10.dp))
+                    val btnColor = if (running || state.problem == "recover") colors.error else colors.primary
+                    val btnContent = if (running || state.problem == "recover") colors.onError else colors.onPrimary
+                    Box(
+                        Modifier.size(72.dp).background(btnColor.copy(alpha = if (running) 0.16f else 0.10f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Surface(
+                            modifier = Modifier.size(60.dp).semantics { contentDescription = action }
+                                .clickable(enabled = !saving && state.phase != Phase.STOPPING,
+                                    role = Role.Button, onClick = toggle),
+                            shape = CircleShape, color = btnColor, contentColor = btnContent,
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                if (state.busy) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.2.dp, color = btnContent)
+                                else Icon(when {
+                                    state.problem == "recover" -> Icons.Rounded.HealthAndSafety
+                                    running -> Icons.Rounded.Stop
+                                    empty -> Ink.add
+                                    else -> Ink.power
+                                }, null, Modifier.size(26.dp))
+                            }
                         }
                     }
                 }
                 if (state.problem.isNotBlank()) {
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(14.dp))
                     Hint(label(state.problem), true)
                 }
-                Spacer(Modifier.height(19.dp))
-                HorizontalDivider(color = colors.onPrimaryContainer.copy(alpha = .13f))
-                Row(Modifier.fillMaxWidth().padding(top = 14.dp)) {
+                Spacer(Modifier.height(18.dp))
+                Row(
+                    Modifier.fillMaxWidth()
+                        .background(colors.surfaceContainerHigh.copy(alpha = if (isDarkSurface) 0.55f else 0.65f), RoundedCornerShape(18.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                ) {
                     Metric(t("连接数", "Active"), if (running) stats.active.toString() else "—")
                     Metric(t("往返延迟", "RTT"), if (stats.rtt > 0) "${stats.rtt} ms" else "—")
                     Metric(t("累计流量", "Total"), if (running) bytes(stats.rx + stats.tx) else "—")
                 }
             }
         }
-        Spacer(Modifier.height(12.dp))
-        val chain = p.chain
-        if (chain != null && p.mode != "direct") {
-            Option(Ink.link, chain.name, chain.path) { show("chains") }
-        } else {
-            Option(Ink.globe, t("当前节点", "Selected node"),
-                if (p.mode == "direct") label("direct") else current?.name ?: t("尚未添加", "No node yet")) { go(0) }
+        Spacer(Modifier.height(14.dp))
+        SectionCard {
+            val chain = p.chain
+            if (chain != null && p.mode != "direct") {
+                Option(Ink.link, chain.name, chain.path, selected = true, inCard = true) { show("chains") }
+            } else {
+                Option(Ink.globe, t("当前节点", "Selected node"),
+                    if (p.mode == "direct") label("direct") else current?.name ?: t("尚未添加", "No node yet"),
+                    selected = current != null, inCard = true) { go(0) }
+            }
+            InsetDivider()
+            Option(Ink.routes, t("路由方式", "Routing"), label(p.mode), inCard = true) { go(2) }
         }
-        HorizontalDivider(color = colors.outlineVariant)
-        Option(Ink.routes, t("路由方式", "Routing"), label(p.mode)) { go(2) }
-        HorizontalDivider(color = colors.outlineVariant)
-        Row(Modifier.fillMaxWidth().padding(top = 22.dp), verticalAlignment = Alignment.Top) {
-            val last = stats.history.lastOrNull()
-            Metric(t("下载", "Download"), last?.let { bytes(it.down) + "/s" } ?: "—", colors.primary)
-            Metric(t("上传", "Upload"), last?.let { bytes(it.up) + "/s" } ?: "—", uploadColor)
-            IconButton(onClick = { go(3) }) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowForward, t("查看连接", "View activity"))
+        Spacer(Modifier.height(14.dp))
+        SectionCard {
+            Column(Modifier.padding(start = 16.dp, end = 10.dp, top = 16.dp, bottom = 10.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val last = stats.history.lastOrNull()
+                    Metric(t("下载", "Download"), last?.let { bytes(it.down) + "/s" } ?: "—", colors.primary)
+                    Metric(t("上传", "Upload"), last?.let { bytes(it.up) + "/s" } ?: "—", uploadColor)
+                    IconButton(onClick = { go(3) }) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowForward, t("查看连接", "View activity"),
+                            tint = colors.onSurfaceVariant)
+                    }
+                }
+                Box(Modifier.padding(end = 6.dp)) {
+                    Graph(stats.history)
+                }
             }
         }
-        Graph(stats.history)
     }
 }
 
 @Composable fun RowScope.Metric(title: String, value: String, series: Color? = null) {
-    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (series != null) Box(Modifier.size(8.dp).background(series, CircleShape))
-            Text(title, fontSize = 13.sp, color = colors.onSurfaceVariant)
+            if (series != null) Box(Modifier.size(7.dp).background(series, CircleShape))
+            Text(title, fontSize = 12.sp, color = colors.onSurfaceVariant, fontWeight = FontWeight.Medium)
         }
-        Text(value, fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
+        Text(value, fontSize = 15.5.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -308,30 +362,58 @@ private fun duration(s: Long) =
 @Composable fun Graph(points: List<Sample>) {
     val down = colors.primary
     val up = uploadColor
-    val grid = colors.outlineVariant
-    Box(Modifier.fillMaxWidth().height(96.dp).padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+    val grid = colors.outlineVariant.copy(alpha = 0.75f)
+    Box(Modifier.fillMaxWidth().height(104.dp).padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
-            val ticks = PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 4.dp.toPx()), 0f)
+            val ticks = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 4.dp.toPx()), 0f)
             (0..3).forEach {
                 val y = it * size.height / 3
                 drawLine(grid, Offset(0f, y), Offset(size.width, y), strokeWidth = 1.dp.toPx(),
                     pathEffect = if (it in 1..2) ticks else null)
             }
-            val maximum = (points.maxOfOrNull { maxOf(it.up, it.down) } ?: 0).coerceAtLeast(1)
-            listOf(down, up).forEachIndexed { i, color ->
-                val path = Path()
-                points.forEachIndexed { index, sample ->
-                    val x = size.width * (60 - points.size + index) / 59
-                    val y = size.height * (1f - (if (i == 0) sample.down else sample.up).toFloat() / maximum)
-                    if (index > 0) path.lineTo(x, y) else path.moveTo(x, y)
+            if (points.size >= 2) {
+                val maximum = (points.maxOfOrNull { maxOf(it.up, it.down) } ?: 0).coerceAtLeast(1)
+                listOf(down, up).forEachIndexed { i, color ->
+                    val coords = points.mapIndexed { index, sample ->
+                        val x = size.width * (60 - points.size + index) / 59f
+                        val y = size.height * (1f - (if (i == 0) sample.down else sample.up).toFloat() / maximum)
+                        Offset(x, y)
+                    }
+                    val strokePath = Path().apply {
+                        moveTo(coords.first().x, coords.first().y)
+                        for (idx in 1 until coords.size) {
+                            val prev = coords[idx - 1]
+                            val curr = coords[idx]
+                            val midX = (prev.x + curr.x) / 2f
+                            cubicTo(midX, prev.y, midX, curr.y, curr.x, curr.y)
+                        }
+                    }
+                    val fillPath = Path().apply {
+                        addPath(strokePath)
+                        lineTo(coords.last().x, size.height)
+                        lineTo(coords.first().x, size.height)
+                        close()
+                    }
+                    drawPath(
+                        fillPath,
+                        brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                            listOf(color.copy(alpha = 0.20f), Color.Transparent),
+                            startY = 0f, endY = size.height,
+                        ),
+                    )
+                    drawPath(strokePath, color, style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round))
                 }
-                drawPath(path, color, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
             }
         }
         if (points.size < 2) {
-            Surface(color = colors.background, shape = CircleShape) {
-                Text(t("等待流量采样", "Waiting for samples"), modifier = Modifier.padding(8.dp),
-                    fontSize = 12.sp, color = colors.onSurfaceVariant)
+            Surface(
+                color = colors.surfaceContainerHigh,
+                shape = CircleShape,
+                border = cardBorder(),
+            ) {
+                Text(t("等待流量采样", "Waiting for samples"),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.onSurfaceVariant)
             }
         }
     }
