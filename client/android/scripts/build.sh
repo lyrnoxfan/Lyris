@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Run from anywhere on Linux x86-64 with the official SDK/NDK, JDK 21 and Rust.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK}"
+ndk=${LYRIS_NDK_HOME:-"$ANDROID_HOME/ndk/29.0.14206865"}
+tools="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+export CC_aarch64_linux_android="$tools/aarch64-linux-android29-clang"
+export AR_aarch64_linux_android="$tools/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+test -x "$CC_aarch64_linux_android"
+cargo build --manifest-path ../../Cargo.toml --locked --release --target aarch64-linux-android
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+./scripts/verify-apk.sh
