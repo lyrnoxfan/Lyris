@@ -15,6 +15,15 @@ android {
         versionName = "0.2.0"
         ndk { abiFilters += "arm64-v8a" }
     }
+    buildTypes {
+        getByName("release") {
+            // Compose and the icon library include many unused entry points.
+            // Keep the compiler defaults for manifest and platform callbacks.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
     buildFeatures {
         compose = true
         buildConfig = true
