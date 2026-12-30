@@ -42,3 +42,5 @@ lyris route client.json 2001:db8::1 443 udp --inbound socks5
 ```
 
 Inspect the zero-based `rule_index`, `reason`, `outbound` and candidate `dns` path. The command evaluates explicit inputs. It cannot infer a live device UID or confirm that dialing succeeded.
+
+For transparent inbound, a missing package mapping blocks the connection before matching if any active predicate requires a package. This also applies to negated conditions. UID-only policies require an observed UID. Prefer numeric UIDs where package visibility is restricted.

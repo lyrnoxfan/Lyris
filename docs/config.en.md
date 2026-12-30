@@ -164,3 +164,5 @@ wait "$client_pid"
 kill -TERM "$server_pid"
 wait "$server_pid"
 ```
+
+In `status`, `queue_drops` counts drops when inserting received QUIC or local SOCKS datagrams into bounded queues. `send_drops` counts waits for QUIC send space that timed out. These differ from path loss. They exclude queues inside the separate privileged guard. Byte counters track application payload accepted for forwarding and cannot establish UDP delivery. Changing the server's `bytes_per_second` terminates existing sessions so the same account cannot use two independent budgets.

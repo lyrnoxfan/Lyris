@@ -1,5 +1,9 @@
-# Current state
-Verified account and repository-local identity. Empty workspace initialized on main. GitHub refused createRepository for the connected integration. Work remains local.
-Rust 1.101 with Linux and Android ARM64 targets available. No attached Android device. Host lacks NETEM, IPv6 TPROXY and KVM.
+# Working state / 开发状态
 
-First full Linux loopback e2e passed on the debug build. Includes new CA per server, one-time enrollment, negative identities, SOCKS, HTTP CONNECT, DNS, FakeIP HTTPS, stream and datagram integrity, both transports, dual-stack targets, relay outage and recovery, failed reload, revocation and cleanup. Remaining changes must be retested against the final binary. Initial library suite 22/22. Device testing is outstanding.
+Local main, repository-local identity `lyrnoxfan <114891841+lyrnoxfan@users.noreply.github.com>`. GitHub rejected private repository creation for the current integration. No remote changes or publication. All credential-bearing fixtures are temporary.
+
+Verified on Linux x86-64 with Rust 1.101.0. The current core passed 41 regular Rust tests, isolated IPv4 TPROXY, the complete process suite, encrypted DNS, transparent-only listener and IPC checks, schema comparisons, connection churn and a simulated two-sided UDP rebind. The separate FEC and weak-network experiments are in benchmarks. Extreme loss results are a release risk. See TEST_REPORT.md for the final per-artifact verification matrix.
+
+Resume with git status, PLAN.md and TEST_REPORT.md. Re-run scripts/verify.sh with Python validation dependencies, then scripts/test-tproxy.sh on a capable Linux host. Run client/android/scripts/build.sh with the specified SDK and verify the embedded binary. Privileged device work requires an authorized target and recovery path. ADB reported no attached device during development. No KVM.
+
+当前状态和剩余工作见测试报告与验收计划。保留现有分支和提交，不在仓库内存放签发密钥或测试凭据，不向外部发布。

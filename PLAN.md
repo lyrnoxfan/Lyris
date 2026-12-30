@@ -1,10 +1,20 @@
-# Acceptance order
-0. Check environment, sources and licenses.
-1. Freeze interfaces and verify repository identity.
-2–4. First authenticated client/server TCP, UDP and DNS exchange.
-5–6. Bounded FEC, congestion profiles, routing, FakeIP and relays.
-7–9. ARM64 builds, supervised Root interception and Android controls.
-10–12. Linux packaging, isolated fault injection and security review.
-13–14. UI verification, CI, bilingual documentation and signed test artifacts.
+# 验收路线 · Acceptance plan
 
-Only measured results belong in TEST_REPORT.md. Preserve explicit gaps through every phase.
+1. [x] 环境、Git 身份、来源与许可证 / Workspace, identity and source review.
+2. [x] 线格式、证书、独立客户端互通 / Framing, credentials and independent TLS interoperability.
+3. [x] 真实 TCP、UDP、DNS、链式转发与故障恢复 / Real TCP, UDP, DNS, relay and recovery tests.
+4. [x] 六个回环弱网剖面和可重复 FEC 矩阵 / Six loopback profiles and reproducible erasure matrix.
+5. [x] 规则、FakeIP、配置、热重载和管理 / Routing, FakeIP, configuration, reload and administration.
+6. [x] IPv4 隔离命名空间接管与清理 / IPv4 namespace interception and cleanup.
+7. [x] Linux 部署和守护脚本的隔离验证 / Staged Linux deployment and service script verification.
+8. [ ] 真机双栈、UID、私有 DNS、权限与崩溃恢复 / Device dual-stack, ownership, Private DNS, permission loss and crash recovery.
+9. [ ] Android 17 设备端 UI、无障碍、120 Hz 与电池 / Android 17 UI, accessibility, frame pacing and battery measurement.
+10. [ ] 低配 VPS 持续压力、真实网络切换与拥塞公平性 / Sustained VPS load, carrier handoff and congestion fairness.
+11. [ ] 第三方审计、正式签名与所有者发布决策 / Independent audit, owner-controlled signing and distribution decision.
+
+## 后续工程 · Follow-up work
+
+- 在可控带宽下改变应用发送速率和突发长度，分别测量编码、发送队列和线上丢包。自适应策略应以实际到达率和尾延迟验收。Vary offered rate and burst length independently. Measure application drops separately from loss on the wire. Evaluate adaptation by delivery and tail latency.
+- 在 RMX8899 上先验证紧急恢复，再核对 netd 标记、双卡、后台限制、应用表可见性、共享 UID 和热点。Verify recovery first, then test netd marks, dual SIM, background limits, package visibility, shared UIDs and tethering.
+- 增加非导出设备证书签发流程，处理上游依赖警告，开展长时间覆盖率引导的模糊测试。Design device-owned keys, resolve the remaining dependency warning and run sustained coverage-guided fuzzing.
+- 在公开分发前解决许可清单、远端权限和签名密钥管理。Resolve license notices, repository access and owner-managed signing before public distribution.

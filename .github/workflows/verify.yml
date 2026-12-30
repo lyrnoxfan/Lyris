@@ -1,0 +1,125 @@
+name: Verify and package
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Create an unpublished draft from the selected existing version tag
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  RUST_VERSION: '1.101.0'
+  CARGO_TERM_COLOR: always
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy && rustup default "$RUST_VERSION"
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked && python3 tests/e2e.py
+      - run: python3 tests/encrypted_dns.py && python3 tests/lifecycle.py
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/schema"
+          "$RUNNER_TEMP/schema/bin/pip" install --only-binary=:all: jsonschema==4.26.0 referencing==0.37.0
+          "$RUNNER_TEMP/schema/bin/python" tests/config_schema.py
+      - run: cargo install cargo-audit --locked --version 0.23.0 && cargo audit
+      - run: |
+          python3 scripts/sbom.py > dependencies.cdx.json
+          python3 scripts/notices.py > CARGO-NOTICES.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dependencies
+          path: |
+            dependencies.cdx.json
+            CARGO-NOTICES.txt
+          if-no-files-found: error
+  linux:
+    needs: checks
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - run: cargo build --locked --release
+      - run: |
+          export LYRIS_BIN=target/release/lyris
+          python3 tests/e2e.py
+          python3 tests/lifecycle.py
+          python3 tests/migration.py
+          python3 tests/resource.py
+          python3 tests/encrypted_dns.py
+      - run: scripts/linux/test-install.sh target/release/lyris
+      - run: cp target/release/lyris lyris-linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-${{ matrix.arch }}
+          path: lyris-linux-${{ matrix.arch }}
+          if-no-files-found: error
+  android:
+    needs: checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with: {distribution: temurin, java-version: '21'}
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android && rustup default "$RUST_VERSION"
+      - run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0' 'ndk;29.0.14206865'
+      - run: client/android/scripts/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-ui
+          path: client/android/app/build/reports/lyris-ui/*.png
+          if-no-files-found: error
+      - run: |
+          cp client/android/app/build/outputs/apk/debug/app-debug.apk lyris-arm64-test.apk
+          cp target/aarch64-linux-android/release/lyris lyris-android-arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android
+          path: |
+            lyris-arm64-test.apk
+            lyris-android-arm64
+          if-no-files-found: error
+  checksums:
+    needs: [android, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {merge-multiple: true, path: dist}
+      - run: |
+          mkdir package
+          mv dist/lyris-* dist/dependencies.cdx.json dist/CARGO-NOTICES.txt package/
+          cd package
+          sha256sum lyris-* dependencies.cdx.json CARGO-NOTICES.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: {name: lyris-distribution, path: package, if-no-files-found: error}
+  draft:
+    if: github.event_name == 'workflow_dispatch' && inputs.draft && startsWith(github.ref, 'refs/tags/v')
+    needs: checksums
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: lyris-distribution, path: dist}
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Lyris $GITHUB_REF_NAME test" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

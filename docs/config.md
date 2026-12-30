@@ -164,3 +164,5 @@ wait "$client_pid"
 kill -TERM "$server_pid"
 wait "$server_pid"
 ```
+
+`status` 的 `queue_drops` 是内核在 QUIC 接收或本地 SOCKS 入队时因队列限制而丢弃的数据报数，`send_drops` 是等待 QUIC 发送缓冲超时的计数。它们都与路径丢包不同。Root 进程内部队列不计入客户端计数。字节数表示在该端接受转交的载荷，不能证明对方已收到每一个 UDP 数据报。改变服务端 `bytes_per_second` 会重置当前连接，防止新旧流同时占用两份账户预算。
