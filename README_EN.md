@@ -1,24 +1,41 @@
 # Lyris
 
-Run a proxy on your own Linux server and connect from Android. The APK includes the core and works without Root.
+Host a proxy on your Linux server and connect from Android with a single APK. Use VPN without Root or TPROXY on a rooted phone.
 
-**[Download Android · v0.3.0](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.0/Lyris-v0.3.0-arm64-v8a.apk)**　[Release notes](CHANGELOG.md)　[中文](README.md)
+**[Download Android](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.0/Lyris-v0.3.0-arm64-v8a.apk)** · **[Download the Linux installer](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh)** · [Release notes](https://github.com/lyrnoxfan/Lyris/releases/latest) · [中文](README.md)
 
-## Run this on your server
+Already have a `lyris://` link? Skip to [Connect your phone](#connect-your-phone).
 
-If your server can download public GitHub releases, run this in Bash.
+## Set up your server
+
+Copy `lyris-offline.sh` to the server and run this command from the same directory.
+
+```bash
+bash lyris-offline.sh
+```
+
+The script includes AMD64 and ARM64 builds. It detects the public IP, provisions certificates, starts Lyris and enables it at boot. **Copy the full line starting with `lyris://v1/`**. It contains your device’s private key. Keep it to yourself.
+
+Use a root or sudo account on Debian or Ubuntu with systemd. Allow **TCP and UDP on port 4433** in the cloud security group and host firewall.
+
+<details>
+<summary>Prefer to download and install directly on the server?</summary>
+
+If GitHub CLI is signed in with read access to the repository, run this command.
+
+```bash
+bash <(gh release download -R lyrnoxfan/Lyris -p lyris-offline.sh -O -)
+```
+
+When the repository is public, curl can fetch the installer without authentication.
 
 ```bash
 bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh)
 ```
 
-If your server cannot reach GitHub or gets a 404, sign in with a browser, download [lyris-offline.sh](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh), copy it to the server and run `bash lyris-offline.sh`. It includes both Linux builds.
+</details>
 
-Use a root or sudo account on Debian or Ubuntu with systemd, on AMD64 or ARM64. Allow **TCP and UDP on port 4433** in the cloud security group and host firewall.
-
-The installer detects the public IP, downloads and verifies the package, starts Lyris and enables it at boot. Copy the entire line starting with **`lyris://v1/`**. It contains your device’s private key. Keep it to yourself.
-
-[Custom host or port](docs/deploy.en.md#quick-install) · [Inspect the script](lyris.sh)
+[Custom host or port](docs/deploy.en.md#quick-install) · [Manage devices](docs/deploy.en.md#manage-devices) · [Inspect the script](lyris.sh)
 
 ## Connect your phone
 

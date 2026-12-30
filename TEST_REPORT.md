@@ -4,6 +4,12 @@
 - Debian 12 隔离容器中以非特权服务账号运行实际服务端，模拟 systemctl 与下载和查址响应。自动检测、安装、权限、热重载、撤销、注入重启失败后的回滚、更新、卸载和保留授权的重装通过。单文件安装脚本的独立暂存测试还覆盖损坏数据拒绝。
 - The installer tests exercise a real terminal link and loopback auth, credential retention and revocation. A disposable container used local download fixtures and a service manager shim. These tests do not establish public GitHub access, a real systemd boot or Android device compatibility.
 
+### [v0.3.0 正式版](https://github.com/lyrnoxfan/Lyris/releases/tag/v0.3.0)
+
+- [主分支构建](https://github.com/lyrnoxfan/Lyris/actions/runs/52739629115)通过。Linux AMD64 和 ARM64 由对应架构的运行器构建并测试。本地 Android 宿主测试 28 项通过，14 张渲染图与文档一致。Lint 没有错误，4 条警告涉及属性兼容、ChromeOS ABI、备份规则与单色启动图标。正式 APK 通过 v3 签名、内核比对与 16 KiB 对齐检查，签名证书与 v0.2.0 一致。
+- 复测 Debian 12 和 13 隔离容器中的安装、探测、撤销、更新回滚和重装。下载正式版全部 11 个附件，核对 SHA256SUMS 和清单中的 10 项摘要。在独立暂存目录中以回环地址验证已登录 GitHub CLI 的单行安装与节点输出。私有仓库的匿名下载返回 404。
+- Release build `d3d6b40` passed the main workflow and 28 Android host tests. The signed APK matches the previous release certificate. All 11 release files were downloaded and checked. Both Debian 12 and 13 containers used a service manager shim. Android 17 on-device verification is still outstanding.
+
 ## 0.2.0 及后续开发验证 · Earlier checks
 
 [使用说明 / Usage](docs/0.2.md) · [网络数据 / Network data](benchmarks/v020/README.md) · [上版记录 / Previous version](TEST_REPORT_0.1.md)

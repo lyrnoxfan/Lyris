@@ -45,7 +45,7 @@ Keep encrypted backups of the root-only authority and profiles in `/var/lib/lyri
 If GitHub returns 404, check repository access. For a private repository use an authenticated GitHub CLI with read access, or transfer the offline kit. Keep credentials out of URLs and command lines.
 
 ```bash
-bash <(gh release download -R lyrnoxfan/Lyris -p lyris.sh -O -)
+bash <(gh release download -R lyrnoxfan/Lyris -p lyris-offline.sh -O -)
 ```
 
 ### Offline install

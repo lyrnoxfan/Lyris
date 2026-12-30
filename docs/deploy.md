@@ -45,7 +45,7 @@ manage list              # 查看授权设备
 如果访问 GitHub 下载链接返回 404，先确认仓库可见性。仓库为私有时，需要在有读取权限、已登录 GitHub CLI 的环境运行，或将离线包复制到服务器。请勿在命令或 URL 中附加凭据。
 
 ```bash
-bash <(gh release download -R lyrnoxfan/Lyris -p lyris.sh -O -)
+bash <(gh release download -R lyrnoxfan/Lyris -p lyris-offline.sh -O -)
 ```
 
 ### 离线安装

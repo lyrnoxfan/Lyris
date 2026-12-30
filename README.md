@@ -1,24 +1,41 @@
 # Lyris
 
-在自己的 Linux 服务器上搭一个节点，用 Android 手机连接。手机无需 Root，装一个 APK 就够了。
+用自己的 Linux 服务器搭一个代理节点，手机装一个 APK 就能连接。Android 支持免 Root 的 VPN，也支持 Root 下的 TPROXY。
 
-**[下载 Android 正式版 · v0.3.0](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.0/Lyris-v0.3.0-arm64-v8a.apk)**　[更新记录](CHANGELOG.md)　[English](README_EN.md)
+**[下载 Android 正式版](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.0/Lyris-v0.3.0-arm64-v8a.apk)**　·　**[下载 Linux 安装脚本](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh)**　·　[新版变化](https://github.com/lyrnoxfan/Lyris/releases/latest)　·　[English](README_EN.md)
 
-## 搭建自己的节点
+已有 `lyris://` 节点？直接看[手机连接步骤](#在手机上连接)。
 
-在服务器的 Bash 终端运行下面这一行。
+## 在服务器上搭建节点
+
+把上面的 `lyris-offline.sh` 传到服务器，在文件所在目录运行这一行。
+
+```bash
+bash lyris-offline.sh
+```
+
+脚本已包含 AMD64 和 ARM64 两种服务端。它会自动检测公网 IP，创建证书，启动服务并设置开机自启。**复制终端中 `lyris://v1/` 开头的整行**。这是你的手机节点，里面有设备私钥，请勿公开。
+
+使用运行 systemd 的 Debian 或 Ubuntu 服务器，以 root 或有 sudo 权限的账号执行。记得在云安全组和防火墙放行 **TCP 和 UDP 的 4433 端口**。
+
+<details>
+<summary>想在服务器上直接下载并安装？</summary>
+
+服务器已登录有仓库读取权限的 GitHub CLI 时，运行这一行。
+
+```bash
+bash <(gh release download -R lyrnoxfan/Lyris -p lyris-offline.sh -O -)
+```
+
+仓库公开后，任何能访问 GitHub 的服务器都可以直接用 curl。
 
 ```bash
 bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh)
 ```
 
-**仓库为私有或下载返回 404 时**，登录 GitHub 下载 [lyris-offline.sh](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh)，传到服务器，运行 `bash lyris-offline.sh`。它已包含两个架构的服务端。
+</details>
 
-服务器需要运行 systemd，支持 Debian / Ubuntu 的 AMD64 和 ARM64 版本。请用 root 或有 sudo 权限的账号运行。请在云安全组和防火墙放行 **4433 的 TCP 和 UDP**。
-
-脚本会检测公网 IP，下载并校验安装包，启动服务并设置开机自启。看到 **`lyris://v1/`** 开头的链接就装好了。复制完整的一行，别把它发给别人，里面有这台设备的私钥。
-
-[改用域名或其他端口](docs/deploy.md#一键安装) · [查看安装脚本](lyris.sh)
+[改用域名或其他端口](docs/deploy.md#一键安装) · [管理设备](docs/deploy.md#管理设备) · [查看安装脚本](lyris.sh)
 
 ## 在手机上连接
 
