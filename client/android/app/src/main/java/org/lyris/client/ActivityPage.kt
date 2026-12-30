@@ -31,7 +31,7 @@ import java.util.Date
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
             Heading(t("连接", "Activity")) {
-                IconButton(onClick = { show("logs") }) { Icon(Icons.AutoMirrored.Rounded.ListAlt, t("事件日志", "Session log")) }
+                RoundAction(Ink.log, t("事件日志", "Session log")) { show("logs") }
             }
             Subhead(t("本次会话", "This session"))
             Row(Modifier.padding(top = 10.dp)) {
@@ -40,7 +40,7 @@ import java.util.Date
                 Metric(t("活动连接", "Active"), if (state.running) data.active.toString() else "—")
             }
             Graph(data.history)
-            Option(Icons.Rounded.MonitorHeart, t("内核与诊断", "Core and diagnostics"),
+            Option(Ink.activity, t("内核与诊断", "Core and diagnostics"),
                 if (state.running) "FEC · ${data.recovered}" else label(state.phase.name)) { show("diagnostics") }
             HorizontalDivider()
             Subhead(t("实时连接", "Live connections"))

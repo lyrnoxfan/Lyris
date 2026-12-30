@@ -38,9 +38,11 @@ import org.json.JSONObject
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-        Heading(t("设置", "Settings"))
+        Heading(t("设置", "Settings")) {
+            RoundAction(Icons.Rounded.Palette, t("切换外观", "Change theme")) { show("appearance") }
+        }
         Subhead(t("连接", "Connection"))
-        Option(Icons.Rounded.Speed, t("性能预设", "Performance profile"), label(p.preset)) { show("preset") }
+        Option(Ink.speed, t("性能预设", "Performance profile"), label(p.preset)) { show("preset") }
         Subhead(t("接管方式", "Network mode"))
         val mode = if (p.root) "root_mode" else if (p.vpn) "vpn_mode" else "local_mode"
         Choices(listOf("local_mode", "root_mode", "vpn_mode"), mode) { next ->
@@ -59,10 +61,10 @@ import org.json.JSONObject
         Option(Icons.Rounded.Tune, t("端口与连接上限", "Ports and connection limits"),
             if (p.root || p.vpn) t("已关闭本地入口", "Local listeners are off")
             else "127.0.0.1:${p.localPort}  ·  DNS ${p.dnsPort}") { show("limits") }
-        Option(Icons.Rounded.MonitorHeart, t("内核与诊断", "Core and diagnostics"), label(state.phase.name)) {
+        Option(Ink.activity, t("内核与诊断", "Core and diagnostics"), label(state.phase.name)) {
             show("diagnostics")
         }
-        Option(Icons.AutoMirrored.Rounded.ListAlt, t("事件日志", "Session log")) { show("logs") }
+        Option(Ink.log, t("事件日志", "Session log")) { show("logs") }
         Option(Icons.Rounded.HealthAndSafety, t("紧急恢复", "Emergency recovery"),
             t("停止后清理 Lyris 规则", "Clean up Lyris rules after stopping")) { show("recover") }
         HorizontalDivider()

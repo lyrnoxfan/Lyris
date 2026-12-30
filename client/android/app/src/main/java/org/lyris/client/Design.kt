@@ -2,6 +2,9 @@ package org.lyris.client
 
 import android.os.Build
 import androidx.compose.foundation.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -100,7 +103,7 @@ val Chinese = staticCompositionLocalOf { false }
             if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
         } else {
             val base = when (profile.accent) {
-                "blue" -> Color(0xff145fb9)
+                "blue" -> Color(0xff2368df)
                 "rose" -> Color(0xff9b415a)
                 "jade", "dynamic" -> Color(0xff126454)
                 else -> Color(android.graphics.Color.parseColor(profile.accent))
@@ -108,22 +111,22 @@ val Chinese = staticCompositionLocalOf { false }
             var primary = base
             repeat(12) {
                 if (dark && primary.luminance() < .45f) primary = lerp(primary, Color.White, .18f)
-                if (!dark && primary.luminance() > .16f) primary = lerp(primary, Color.Black, .2f)
+                if (!dark && primary.luminance() > .18f) primary = lerp(primary, Color.Black, .2f)
             }
-            val bg = if (dark) Color(0xff12141b) else Color(0xfffcfcff)
-            val fg = if (dark) Color(0xfff2f4fd) else Color(0xff11151d)
-            val faint = if (dark) Color(0xffbac1d0) else Color(0xff606776)
-            val tint = lerp(bg, primary, if (dark) .22f else .14f)
+            val bg = if (dark) Color(0xff121418) else Color(0xfff7f8fa)
+            val fg = if (dark) Color(0xfff2f4fd) else Color(0xff14171c)
+            val faint = if (dark) Color(0xffbac1d0) else Color(0xff656c77)
+            val tint = lerp(bg, primary, if (dark) .22f else .105f)
             (if (dark) darkColorScheme() else lightColorScheme()).copy(
-                primary = primary, onPrimary = if (dark) Color(0xff12141b) else Color.White,
+                primary = primary, onPrimary = if (dark) Color(0xff121418) else Color.White,
                 primaryContainer = tint, onPrimaryContainer = fg,
                 secondary = primary, secondaryContainer = tint, onSecondaryContainer = fg,
                 background = bg, onBackground = fg, surface = bg, onSurface = fg,
-                surfaceContainerLowest = if (dark) Color(0xff111a18) else Color.White,
-                surfaceContainerLow = if (dark) Color(0xff1b2029) else Color.White,
-                surfaceContainer = bg, surfaceContainerHigh = lerp(bg, fg, .055f),
+                surfaceContainerLowest = if (dark) Color(0xff16171b) else Color.White,
+                surfaceContainerLow = if (dark) Color(0xff202329) else Color.White,
+                surfaceContainer = bg, surfaceContainerHigh = lerp(bg, fg, .04f),
                 surfaceContainerHighest = lerp(bg, fg, .085f), surfaceVariant = lerp(bg, fg, .07f),
-                onSurfaceVariant = faint, outlineVariant = lerp(bg, fg, .14f), outline = faint,
+                onSurfaceVariant = faint, outlineVariant = lerp(bg, fg, .09f), outline = faint,
                 surfaceTint = primary,
             )
         }
@@ -147,19 +150,19 @@ val Chinese = staticCompositionLocalOf { false }
 val colors: ColorScheme @Composable get() = MaterialTheme.colorScheme
 
 @Composable fun Heading(title: String, action: @Composable RowScope.() -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), fontSize = 30.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-.8).sp)
+    Row(Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 10.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), fontSize = 31.sp, lineHeight = 40.sp, fontWeight = FontWeight.Normal, letterSpacing = 0.sp)
         action()
     }
 }
 
 @Composable fun Subhead(title: String) {
-    Text(title, Modifier.padding(top = 16.dp, bottom = 7.dp), color = colors.primary,
-        fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    Text(title, Modifier.padding(top = 20.dp, bottom = 6.dp), color = colors.onSurfaceVariant,
+        fontSize = 13.sp, fontWeight = FontWeight.Medium)
 }
 
 @Composable fun Hint(value: String, error: Boolean = false) {
-    Text(value, color = if (error) colors.error else colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+    Text(value, color = if (error) colors.error else colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, fontSize = 13.sp, lineHeight = 19.sp)
 }
 
 @Composable fun Option(
@@ -170,9 +173,9 @@ val colors: ColorScheme @Composable get() = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().then(modifier).padding(vertical = 12.dp).heightIn(min = 34.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(15.dp)) {
         Icon(icon, contentDescription = null, tint = if (selected) colors.primary else colors.onSurfaceVariant,
-            modifier = Modifier.size(23.dp))
+            modifier = Modifier.size(21.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, fontWeight = FontWeight.Medium, fontSize = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(title, fontWeight = FontWeight.Normal, fontSize = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (summary.isNotEmpty()) Hint(summary)
         }
         if (trailing != null) trailing()
@@ -187,12 +190,17 @@ val colors: ColorScheme @Composable get() = MaterialTheme.colorScheme
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable fun Choices(values: List<String>, current: String, choose: (String) -> Unit) {
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-        values.forEach {
-            FilterChip(it == current, { choose(it) }, { Text(label(it)) },
-                shape = CircleShape, leadingIcon = if (it == current) {
-                    { Icon(Icons.Rounded.Done, null, Modifier.size(17.dp)) }
-                } else null)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        values.forEach { value ->
+            val active = value == current
+            Box(Modifier.clip(CircleShape).selectable(active, role = Role.RadioButton) { choose(value) }
+                .heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                Text(label(value), modifier = Modifier.background(
+                    if (active) colors.primaryContainer else colors.surfaceContainerLow, CircleShape)
+                    .padding(horizontal = 15.dp, vertical = 9.dp), fontSize = 14.sp, lineHeight = 19.sp,
+                    fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                    color = if (active) colors.primary else colors.onSurface)
+            }
         }
     }
 }

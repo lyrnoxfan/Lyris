@@ -88,9 +88,27 @@ class ScreenTest {
         ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java].config.value = fixture }
         ui.onNodeWithText("双跳示例").assertExists()
         capture("nodes")
+        // Filtering never changes the active chain or initiates a connection.
+        tab("链路")
+        ui.onNodeWithText("中继示例").assertDoesNotExist()
+        ui.onNodeWithText("双跳示例").assertExists()
+        tab("全部")
+        ui.onNode(hasSetTextAction()).performTextInput("relay.example")
+        ui.onNodeWithText("中继示例").assertExists()
+        ui.onNodeWithText("双跳示例").assertDoesNotExist()
+        ui.onNodeWithContentDescription("清空").performClick()
+        ui.runOnIdle {
+            val model = ViewModelProvider(ui.activity)[AppModel::class.java]
+            assertEquals(fixture.activeChain, model.config.value?.activeChain)
+            assertEquals(Phase.OFF, Engine.state.value.phase)
+            model.config.value = fixture.copy(theme = "black")
+        }
+        capture("nodes-amoled")
+        ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java].config.value = fixture }
         ui.onNodeWithContentDescription("编辑 双跳示例").performClick()
         ui.onNodeWithText("添加中继").performScrollTo().performClick()
         ui.onNodeWithText("选择节点").performClick()
+        capture("chain-picker")
         ui.onNodeWithText("中继示例").performClick()
         ui.onNodeWithContentDescription("上移第 2 跳").performClick()
         ui.onNodeWithContentDescription("下移第 1 跳").performClick()

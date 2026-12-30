@@ -1,6 +1,15 @@
 package org.lyris.client
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -16,14 +25,43 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+@Composable private fun TrafficModes(current: String, choose: (String) -> Unit) {
+    Column(Modifier.fillMaxWidth().selectableGroup().padding(vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (modes in MODES.chunked(2)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (mode in modes) {
+                    val active = mode == current
+                    val tint = if (active) colors.primary else colors.onSurface
+                    Row(Modifier.weight(1f).clip(RoundedCornerShape(18.dp))
+                        .background(if (active) colors.primaryContainer else colors.surfaceContainerLow)
+                        .selectable(active, role = Role.RadioButton) { if (!active) choose(mode) }
+                        .heightIn(min = 59.dp).padding(horizontal = 15.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(when (mode) {
+                            "proxy" -> Ink.nodes
+                            "rules" -> Ink.routes
+                            "mainland" -> Ink.globe
+                            else -> Ink.direct
+                        }, null, Modifier.size(20.dp), tint)
+                        Spacer(Modifier.width(10.dp))
+                        Text(label(mode), color = tint, fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                            fontSize = 14.sp, lineHeight = 18.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable fun Routes(p: Profile, model: AppModel, show: (String) -> Unit) {
     val rules = remember(p.rules) { JSONArray(p.rules) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         Heading(t("路由", "Routing")) {
-            IconButton(onClick = { show("route") }) { Icon(Icons.Rounded.TravelExplore, t("诊断", "Diagnostics")) }
+            RoundAction(Ink.search, t("诊断", "Diagnostics")) { show("route") }
         }
         Subhead(t("流量处理", "Traffic mode"))
-        Choices(MODES, p.mode) { mode -> model.save { it.copy(mode = mode) } }
+        TrafficModes(p.mode) { mode -> model.save { it.copy(mode = mode) } }
         Hint(when (p.mode) {
             "mainland" -> t("中国大陆直连，其他流量走代理。默认 DNS 经代理查询。", "Mainland China goes direct. Other traffic and default DNS use the proxy.")
             "rules" -> t("自上而下首次匹配。未命中时使用代理。", "First match wins. Unmatched traffic uses the proxy.")
@@ -39,16 +77,16 @@ import org.json.JSONObject
             t("Root 接管时保留私有网络访问", "Preserve access to private networks in root mode"), p.lan) { v ->
             model.save { it.copy(lan = v) }
         }
-        HorizontalDivider()
-        Option(Icons.Rounded.Dns, "DNS", if (p.dns.isBlank()) {
+        Option(Ink.globe, "DNS", if (p.dns.isBlank()) {
             if (p.mode == "direct") label("system") else t("通过代理查询", "Via proxy")
         } else label("custom")) { show("dns") }
-        Option(Icons.Rounded.AccountTree, t("其他出站", "Other outbounds"),
+        Option(Ink.routes, t("其他出站", "Other outbounds"),
             "HTTP CONNECT · SOCKS5") { show("upstreams") }
         Subhead(t("路由规则", "Routing rules") + " · ${rules.length()}")
         Row {
             FilledTonalButton(onClick = { show("rule") }) {
-                Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
+                Icon(Ink.add, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
                 Text(t("添加规则", "Add rule"))
             }
             TextButton(onClick = { show("rules") }) { Text(t("编辑 JSON", "Edit JSON")) }
@@ -58,12 +96,12 @@ import org.json.JSONObject
             Option(Icons.AutoMirrored.Rounded.AltRoute, "#${i + 1}  " + label(r.getString("outbound")),
                 r.optString("name").ifBlank { r.toString().take(86) }, trailing = {
                     IconButton(onClick = { model.save { it.copy(rules = JSONArray(it.rules).apply { remove(i) }.toString()) } }) {
-                        Icon(Icons.Rounded.DeleteOutline, t("删除规则", "Remove rule"))
+                        Icon(Ink.delete, t("删除规则", "Remove rule"))
                     }
                 })
         }
         if (rules.length() > 30) Hint(t("仅预览前 30 条。完整列表请打开 JSON。", "Previewing 30 rules. Open JSON for the full list."))
-        Option(Icons.Rounded.TravelExplore, t("路由与 DNS 诊断", "Route and DNS diagnostics"),
+        Option(Ink.search, t("路由与 DNS 诊断", "Route and DNS diagnostics"),
             t("检查实际命中顺序与解析路径", "Check rule selection and resolver path")) { show("route") }
     }
 }

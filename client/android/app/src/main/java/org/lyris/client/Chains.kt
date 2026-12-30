@@ -2,6 +2,8 @@ package org.lyris.client
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -62,11 +64,11 @@ import androidx.compose.ui.unit.dp
             .widthIn(max = 720.dp).fillMaxSize().padding(horizontal = 18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 10.dp)) {
                 IconButton(onClick = ::back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, t("返回", "Back")) }
-                Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold,
+                Text(title, fontSize = 22.sp, fontWeight = FontWeight.Normal,
                     modifier = Modifier.weight(1f))
                 if (saved != null && saved.name != active?.name && picker < 0) {
                     IconButton(onClick = { deleting = saved.name }) {
-                        Icon(Icons.Rounded.DeleteOutline, t("删除链路", "Delete chain"))
+                        Icon(Ink.delete, t("删除链路", "Delete chain"))
                     }
                 }
             }
@@ -76,9 +78,7 @@ import androidx.compose.ui.unit.dp
                     var search by remember { mutableStateOf("") }
                     val selected = p.nodes.filter { it.name in hops.filterIndexed { index, _ -> index != picker } }
                     Subhead(hopLabel(picker, hops.size))
-                    OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true,
-                        leadingIcon = { Icon(Icons.Rounded.Search, null) },
-                        placeholder = { Text(t("搜索节点或分组", "Search nodes or groups")) })
+                    SearchLine(search, t("搜索节点或分组", "Search nodes or groups")) { search = it }
                     Spacer(Modifier.height(12.dp))
                     Hint(t("已用节点及同一端点不可重复选择。", "Each endpoint can appear only once."))
                     LazyColumn(Modifier.weight(1f)) {
@@ -102,59 +102,76 @@ import androidx.compose.ui.unit.dp
                 editor != null -> {
                     LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
                         item {
-                            OutlinedTextField(name, { if (it.length <= 64) name = it }, Modifier.fillMaxWidth(),
-                                singleLine = true, label = { Text(t("链路名称", "Chain name")) })
+                            TextField(name, { if (it.length <= 64) name = it }, Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(19.dp), singleLine = true,
+                                colors = TextFieldDefaults.colors(
+                                    unfocusedContainerColor = colors.surfaceContainerLow,
+                                    focusedContainerColor = colors.surfaceContainerLow,
+                                    focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                                    unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent),
+                                label = { Text(t("链路名称", "Chain name")) })
                             if (name.trim() != saved?.name && p.chains.any { it.name == name.trim() }) {
                                 Hint(t("名称已存在", "Name already in use"), true)
                             }
-                            Subhead(t("入口 → 出口", "Entry → Exit"))
+                            Spacer(Modifier.height(12.dp))
                         }
                         items(hops.size) { index ->
                             val member = p.nodes.firstOrNull { it.name == hops[index] }
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Row(Modifier.weight(1f).clickable { picker = index }.padding(vertical = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    Box(Modifier.size(34.dp).background(colors.primaryContainer, CircleShape),
-                                        contentAlignment = Alignment.Center) {
-                                        Text("${index + 1}", fontWeight = FontWeight.SemiBold)
+                            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.width(24.dp).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                                    if (index > 0) Box(Modifier.align(Alignment.TopCenter).width(2.dp)
+                                        .fillMaxHeight(.5f).background(colors.primary.copy(alpha = .32f)))
+                                    if (index < hops.lastIndex) Box(Modifier.align(Alignment.BottomCenter).width(2.dp)
+                                        .fillMaxHeight(.5f).background(colors.primary.copy(alpha = .32f)))
+                                    Box(Modifier.size(14.dp).background(colors.surfaceContainerLow, CircleShape)
+                                        .border(2.dp, colors.primary, CircleShape), contentAlignment = Alignment.Center) {
+                                        if (member != null) Box(Modifier.size(6.dp).background(colors.primary, CircleShape))
                                     }
-                                    Column(Modifier.weight(1f)) {
-                                        Text(hopLabel(index, hops.size), style = MaterialTheme.typography.labelMedium,
-                                            color = colors.primary)
-                                        Text(member?.name ?: t("选择节点", "Choose a node"), fontWeight = FontWeight.Medium,
+                                }
+                                Column(Modifier.weight(1f).clickable { picker = index }.padding(start = 9.dp, top = 19.dp, bottom = 19.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(hopLabel(index, hops.size), fontSize = 12.sp, color = colors.primary)
+                                        if (member != null) Text("  ·  " + if (index == 0) label(member.transport) else "TLS/TCP",
+                                            fontSize = 12.sp, color = colors.onSurfaceVariant)
+                                    }
+                                    Spacer(Modifier.height(5.dp))
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(member?.name ?: t("选择节点", "Choose a node"), fontSize = 17.sp,
+                                            fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f, fill = false),
                                             maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                        member?.let {
-                                            Hint(if (index == 0) label(it.transport) else "TLS · TCP")
-                                        }
+                                        Icon(Ink.down, null, Modifier.padding(start = 6.dp).size(15.dp),
+                                            tint = colors.onSurfaceVariant)
                                     }
-                                    Icon(Icons.Rounded.ExpandMore, null, tint = colors.onSurfaceVariant)
                                 }
                                 IconButton(onClick = { hops = hops.moveHop(index, index - 1) }, enabled = index > 0) {
-                                    Icon(Icons.Rounded.ArrowUpward, t("上移第 ${index + 1} 跳", "Move hop ${index + 1} up"))
+                                    Icon(Ink.up, t("上移第 ${index + 1} 跳", "Move hop ${index + 1} up"), Modifier.size(19.dp))
                                 }
                                 IconButton(onClick = { hops = hops.moveHop(index, index + 1) }, enabled = index < hops.lastIndex) {
-                                    Icon(Icons.Rounded.ArrowDownward, t("下移第 ${index + 1} 跳", "Move hop ${index + 1} down"))
+                                    Icon(Ink.down, t("下移第 ${index + 1} 跳", "Move hop ${index + 1} down"), Modifier.size(19.dp))
                                 }
                                 if (hops.size > 2) IconButton(onClick = {
                                     hops = hops.filterIndexed { i, _ -> index != i }
-                                }) { Icon(Icons.Rounded.RemoveCircleOutline, t("移除第 ${index + 1} 跳", "Remove hop ${index + 1}")) }
+                                }) { Icon(Ink.delete, t("移除第 ${index + 1} 跳", "Remove hop ${index + 1}"), Modifier.size(19.dp)) }
                             }
-                            HorizontalDivider()
                         }
                         item {
-                            if (hops.size < 4) TextButton(onClick = {
+                            if (hops.size < 4) FilledTonalButton(onClick = {
                                 hops = hops.toMutableList().apply { add(lastIndex, "") }
                             }) {
-                                Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
+                                Icon(Ink.add, null, Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
                                 Text(t("添加中继", "Add relay"))
                             }
-                            Spacer(Modifier.height(10.dp))
-                            Hint(t("每个中间节点都要能连接下一跳，且不得配置服务端 next。首跳使用节点传输设置，后续跳使用 TLS/TCP。",
-                                "Each intermediate server must reach the next hop and have no server-side next. The entry uses its configured transport. Later hops use TLS/TCP."))
-                            Spacer(Modifier.height(10.dp))
-                            Hint(t("代理和默认代理 DNS 使用整条链路。指定节点的规则仍单独生效。任一跳失败时不会自动改为单节点或直连。",
-                                "Proxy traffic and default proxy DNS follow this path. Named rules still apply. Failure at any hop stops the request without single-node or direct fallback."))
+                            Spacer(Modifier.height(20.dp))
+                            Hint(t("默认代理和 DNS 按顺序经过以上节点。任一跳失败即停止，不回退到直连。",
+                                "Proxy traffic and DNS follow this route by default. A failed hop stops the request without direct fallback."))
+                            var details by remember { mutableStateOf(false) }
+                            TextButton(onClick = { details = !details }) {
+                                Text(t("转发要求与例外", "Requirements and exceptions"))
+                                Icon(if (details) Ink.up else Ink.down, null, Modifier.padding(start = 6.dp).size(15.dp))
+                            }
+                            if (details) Hint(t("首跳使用节点传输设置，其后均用 TLS/TCP。中间服务器须可访问下一跳且未配置 next。指定节点的规则仍单独生效。",
+                                "Entry uses its configured transport. Later hops use TLS/TCP. Each intermediate server must reach the next hop and have no next setting. Named rules still apply."))
                             if (p.mode == "direct") {
                                 Spacer(Modifier.height(8.dp))
                                 Hint(t("启用链路会切换到全局代理。", "Activation switches Direct to Proxy."))
@@ -163,11 +180,11 @@ import androidx.compose.ui.unit.dp
                     }
                     Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         if (saved == null || active?.name != saved.name) {
-                            OutlinedButton(onClick = { commit(false) }, enabled = valid && !saving, modifier = Modifier.weight(1f)) {
+                            OutlinedButton(onClick = { commit(false) }, enabled = valid && !saving, modifier = Modifier.weight(1f).heightIn(min = 50.dp)) {
                                 Text(t("仅保存", "Save"))
                             }
                         }
-                        Button(onClick = { commit(true) }, enabled = valid && !saving, modifier = Modifier.weight(1.5f)) {
+                        Button(onClick = { commit(true) }, enabled = valid && !saving, modifier = Modifier.weight(1.5f).heightIn(min = 50.dp)) {
                             Text(t("保存并启用", "Save and use"))
                         }
                     }
@@ -175,7 +192,7 @@ import androidx.compose.ui.unit.dp
                 else -> {
                     LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 24.dp)) {
                         item {
-                            Surface(color = colors.primaryContainer, shape = RoundedCornerShape(24.dp)) {
+                            Surface(color = colors.surfaceContainerLow, shape = RoundedCornerShape(24.dp)) {
                                 Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(if (active == null) t("链式代理未启用", "No active chain")
                                         else active.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
@@ -196,7 +213,7 @@ import androidx.compose.ui.unit.dp
                             if (p.chains.isNotEmpty()) Subhead(t("已保存的链路", "Saved chains"))
                         }
                         items(p.chains, key = { it.name }) { item ->
-                            Option(Icons.Rounded.Link, item.name, item.path, selected = item.name == active?.name,
+                            Option(Ink.link, item.name, item.path, selected = item.name == active?.name,
                                 trailing = {
                                     if (item.name == active?.name) Icon(Icons.Rounded.CheckCircle, t("已启用", "Active"), tint = colors.primary)
                                     else TextButton(onClick = { model.save { it.activate(item.name) } }, enabled = !saving) {

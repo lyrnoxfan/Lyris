@@ -15,7 +15,6 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -66,11 +65,11 @@ private fun duration(s: Long) =
 @Composable fun Client(p: Profile, model: AppModel, state: EngineState, saving: Boolean) {
     val ctx = LocalContext.current
     val pages = listOf(
-        t("节点", "Nodes") to Icons.Rounded.Public,
-        t("概览", "Overview") to Icons.Rounded.Home,
-        t("路由", "Routing") to Icons.AutoMirrored.Rounded.AltRoute,
-        t("连接", "Activity") to Icons.Rounded.GraphicEq,
-        t("设置", "Settings") to Icons.Rounded.Settings,
+        t("节点", "Nodes") to Ink.nodes,
+        t("概览", "Overview") to Ink.overview,
+        t("路由", "Routing") to Ink.routes,
+        t("连接", "Activity") to Ink.activity,
+        t("设置", "Settings") to Ink.settings,
     )
     var page by rememberSaveable { mutableIntStateOf(0) }
     var sheet by rememberSaveable { mutableStateOf("") }
@@ -136,20 +135,7 @@ private fun duration(s: Long) =
         Scaffold(
             snackbarHost = { SnackbarHost(snack) },
             bottomBar = {
-                if (!rail) Column {
-                    HorizontalDivider(color = colors.outlineVariant.copy(alpha = .55f))
-                    Row(Modifier.fillMaxWidth().navigationBarsPadding()) {
-                        pages.forEachIndexed { i, (title, icon) ->
-                            val tint = if (page == i) colors.primary else colors.onSurfaceVariant
-                            Column(Modifier.weight(1f).selectable(page == i, role = Role.Tab) { page = i }
-                                .padding(vertical = 9.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Icon(icon, null, Modifier.size(23.dp), tint)
-                                Text(title, maxLines = 1, color = tint, style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                }
+                if (!rail) Dock(pages, page) { page = it }
             },
         ) { insets ->
             Row(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
@@ -163,7 +149,7 @@ private fun duration(s: Long) =
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                     AnimatedContent(page, transitionSpec = { fadeIn() togetherWith fadeOut() },
                         label = "page", modifier = Modifier.widthIn(max = 720.dp).fillMaxSize()
-                            .padding(horizontal = 22.dp)) { current ->
+                            .padding(horizontal = if (page == 0) 16.dp else 23.dp)) { current ->
                         when (current) {
                             0 -> Nodes(p, model, state, saving, ::toggle, { page = 1 }, { sheet = it })
                             1 -> Home(p, state, saving, ::toggle, { page = it }, { sheet = it })
@@ -229,11 +215,9 @@ private fun duration(s: Long) =
             Spacer(Modifier.width(9.dp))
             Text("Lyris", fontSize = 27.sp, letterSpacing = (-1).sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f))
-            IconButton(onClick = { show("diagnostics") }) {
-                Icon(Icons.Rounded.MonitorHeart, t("内核与诊断", "Core and diagnostics"), tint = colors.primary)
-            }
+            RoundAction(Ink.activity, t("内核与诊断", "Core and diagnostics")) { show("diagnostics") }
         }
-        Surface(shape = RoundedCornerShape(32.dp), color = colors.primaryContainer,
+        Surface(shape = RoundedCornerShape(28.dp), color = colors.surfaceContainerLow,
             modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(22.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -248,7 +232,7 @@ private fun duration(s: Long) =
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(if (state.phase == Phase.OFF && empty) t("开始使用", "Get started") else label(state.phase.name),
-                            fontSize = 30.sp, lineHeight = 35.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-.9).sp)
+                            fontSize = 29.sp, lineHeight = 35.sp, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(6.dp))
                         Text(when {
                             empty -> t("添加你的首个节点", "Import your first node")
@@ -258,16 +242,19 @@ private fun duration(s: Long) =
                         }, color = colors.onSurfaceVariant, fontSize = 14.sp)
                     }
                     Spacer(Modifier.width(8.dp))
-                    Surface(modifier = Modifier.size(94.dp).semantics { contentDescription = action }
+                    Surface(modifier = Modifier.size(64.dp).semantics { contentDescription = action }
                         .clickable(enabled = !saving && state.phase != Phase.STOPPING,
                             role = Role.Button, onClick = toggle),
                         shape = CircleShape, color = colors.primary, contentColor = colors.onPrimary) {
                         Column(verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally) {
                             if (state.busy) CircularProgressIndicator(Modifier.size(22.dp), color = colors.onPrimary)
-                            else Icon(if (empty) Icons.Rounded.Add else Icons.Rounded.PowerSettingsNew,
-                                null, Modifier.size(32.dp))
-                            Text(action, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            else Icon(when {
+                                state.problem == "recover" -> Icons.Rounded.HealthAndSafety
+                                running -> Icons.Rounded.Stop
+                                empty -> Ink.add
+                                else -> Ink.power
+                            }, null, Modifier.size(28.dp))
                         }
                     }
                 }
@@ -287,13 +274,13 @@ private fun duration(s: Long) =
         Spacer(Modifier.height(12.dp))
         val chain = p.chain
         if (chain != null && p.mode != "direct") {
-            Option(Icons.Rounded.Link, chain.name, chain.path) { show("chains") }
+            Option(Ink.link, chain.name, chain.path) { show("chains") }
         } else {
-            Option(Icons.Rounded.Public, t("当前节点", "Selected node"),
+            Option(Ink.globe, t("当前节点", "Selected node"),
                 if (p.mode == "direct") label("direct") else current?.name ?: t("尚未添加", "No node yet")) { go(0) }
         }
         HorizontalDivider(color = colors.outlineVariant)
-        Option(Icons.AutoMirrored.Rounded.AltRoute, t("路由方式", "Routing"), label(p.mode)) { go(2) }
+        Option(Ink.routes, t("路由方式", "Routing"), label(p.mode)) { go(2) }
         HorizontalDivider(color = colors.outlineVariant)
         Row(Modifier.fillMaxWidth().padding(top = 22.dp), verticalAlignment = Alignment.Top) {
             val last = stats.history.lastOrNull()
