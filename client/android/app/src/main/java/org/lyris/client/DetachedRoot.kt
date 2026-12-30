@@ -9,6 +9,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 internal class RecoveryNeeded : Exception()
+internal class RootStartFailure(val code: String) : Exception()
+
+internal fun rootFailure(stage: String): String = when (stage) {
+    "guard_lock", "guard_core", "guard_socket", "guard_policy", "guard_rules", "recover" -> stage
+    else -> "guard"
+}
 
 // No Java service, app heartbeat or held su stream is required after handover.
 // Only a visible activity, explicit command, or listening tile contacts the UDS.
@@ -32,37 +38,30 @@ internal object DetachedRoot {
         if (native.control.exists()) {
             sample(reader, Sampling.SUMMARY)?.let { return@withLock it }
         }
+        // The launcher now acknowledges verified policy installation. Never
+        // hold an uncancellable 45-second lease while su is prompting.
         var submitted = false
         var ready = false
         try {
-            withContext(NonCancellable) {
-                native.daemon(profile)
-                submitted = true
-            }
-            val result = withTimeoutOrNull(45_000) {
-                var stats: Reading? = null
-                var pause = 120L
-                while (stats == null) {
-                    if (native.control.exists()) stats = sample(reader, Sampling.SUMMARY)
-                    if (stats == null) {
-                        delay(pause)
-                        pause = (pause * 3 / 2).coerceAtMost(600L)
-                    }
+            native.daemon(profile)
+            submitted = true
+            val result = withTimeoutOrNull(2_000L) {
+                var reading: Reading? = null
+                while (reading == null) {
+                    if (!native.control.exists()) throw RootStartFailure("guard_core")
+                    reading = sample(reader, Sampling.SUMMARY)
+                    if (reading == null) delay(40)
                 }
-                stats
-            } ?: error("handover")
+                reading
+            } ?: throw RootStartFailure("guard_core")
             currentCoroutineContext().ensureActive()
             ready = true
             result
         } finally {
-            if (!ready && submitted) {
+            if (!ready && (submitted || !currentCoroutineContext().isActive)) {
                 withContext(NonCancellable) {
-                    // The launcher may have exited before its child opened the socket.
-                    val ok = withTimeoutOrNull(15_000) {
-                        while (!native.control.exists()) delay(150)
-                        stopNative(native)
-                    }
-                    if (ok != true) throw RecoveryNeeded()
+                    if (native.control.exists() && !stopNative(native) &&
+                        (native.control.exists() || native.guard.exists())) throw RecoveryNeeded()
                 }
             }
         }
@@ -71,10 +70,21 @@ internal object DetachedRoot {
     private suspend fun stopNative(native: Native): Boolean {
         return try {
             if (!native.control("stop").optBoolean("ok")) return false
-            withTimeoutOrNull(15_000L) {
-                while (native.control.exists() || native.guard.exists()) delay(150)
+            withTimeoutOrNull(5_000L) {
+                while (native.control.exists() || native.guard.exists()) delay(50)
                 true
             } == true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun replace(ctx: Context, next: Profile): Boolean = lock.withLock {
+        if (!Engine.state.value.detached || !Engine.state.value.running) return@withLock false
+        try {
+            Native(ctx).replace(next)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

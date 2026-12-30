@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.3.1 增加短链接与 TCP 默认值，保留每节点传输选择。Root 启动有明确就绪反馈，兼容配置走私有套接字热更新。设备实测仍需 RMX8899 与 KernelSU，请勿将隔离容器或 Linux TUN 成绩视为手机实测。
 - v0.3.0 将正式 APK、对应的 Android 内核、双架构 Linux 安装包、在线与单文件安装器一起发布。首次安装默认在终端显示 phone 节点，支持 node、invite、revoke。下次发版同步调整 Cargo 版本、Android 版本、lyris.sh 的固定标签与 README 的 APK 链接。
 - 仓库 `lyrnoxfan/Lyris` 的 `main` 保留 0.1.0 历史和发布标签。签发目录、签名密钥与备份均不得放进仓库。提交身份仅用本仓库的 `lyrnoxfan <114891841+lyrnoxfan@users.noreply.github.com>`。
 - 0.2.0 增加节点首屏、已有节点链、离线大陆路由、独立 Root 会话和免 Root VPN。Android 应用分流已按要求移除，旧配置检测到范围限制时禁止自动接管，CLI 仍兼容已有配置。原用户截图仅作交互参考。

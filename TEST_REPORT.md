@@ -1,3 +1,10 @@
+# 0.3.1 验证记录 · Verification record
+
+- 安装脚本在伪终端的本地 IPv4 样例中输出 113 字节的短链接。旧完整配置约 1950 字节。脚本支持刷新、更新和保留原凭据。验证错误签发者指纹、错误主机、重复兑换和撤销后认证失败。
+- 在 Debian 13 独立 PID 和网络命名空间运行 `python3 tests/daemon.py`。非法子进程配置由启动器立即报告。相同应用 UID 可在进程、规则日志不变的情况下更换预设，非法控制路径与连接上限修改被拒。首次 HTTPS、UDP、DNS、停止、崩溃恢复及 VPN 冲突验证通过。当前测试内核缺少 IPv6 mangle，IPv6 只验证策略路由、透明套接字和原始目标。
+- 用 `LYRIS_VPN_TRANSPORT=tcp LYRIS_VPN_BENCH=1 python3 tests/vpn.py` 在隔离网络中创建真实 TUN。设为 `quic` 可切换到 UDP。对基于 1500 MTU 的旧版额外设置 `LYRIS_TEST_MTU=1500`。TCP 可附加 `LYRIS_TEST_RTT=250`，在每个方向将 TLS 字节流延迟 125 ms。TCP SYN、内核 ACK 与拥塞控制仍在本地。这是应用层延迟实验，不能复现运营商 QoS。每组为五次新连接的首字节和 2 MiB 回显有效速率中位数。
+- Verified compact enrollment and revocation, a detached Root supervisor in a network-isolated container and Linux TUN forwarding. The optional TCP relay delays application bytes only. There is no physical RMX8899, Android KernelSU or carrier performance result in these tests.
+
 # 0.3.0 验证记录 · Verification record
 
 - 在隔离目录中用伪终端读取实际的 `lyris://v1/` 节点，核对设备配置、服务端与签发私钥隔离、重复安装、重定向隐藏链接，并用节点执行回环认证。撤销后旧节点认证失败，新邀请仅可兑换一次。常规 Rust 测试 54 项通过，另 3 项为独立任务。

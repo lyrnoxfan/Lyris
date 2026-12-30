@@ -76,6 +76,12 @@ private val LocalChinese = staticCompositionLocalOf { false }
     "quic" -> "QUIC"
     "tcp" -> "TCP"
     "core" -> t("内核无法启动，请检查配置和端口", "Check the configuration and ports")
+    "guard_timeout" -> t("Root 请求超时，请检查 KernelSU 授权", "Root timed out. Check KernelSU authorization.")
+    "guard_lock" -> t("上一次接管尚未退出，请检查残留进程", "Previous root session still owns the lock")
+    "guard_core" -> t("独立内核启动失败，请检查权限与配置", "Detached core startup failed. Check permissions and configuration.")
+    "guard_socket" -> t("无法创建双栈透明套接字", "Could not open dual-stack transparent sockets")
+    "guard_policy" -> t("策略路由预检失败，请检查 VPN、其他代理或 ip 命令", "Policy preflight failed. Check VPNs, other proxies and ip support.")
+    "guard_rules" -> t("TPROXY 规则安装失败，请检查 iptables 和 IPv6 支持", "TPROXY setup failed. Check iptables and IPv6 support.")
     "guard" -> t("检查 Root、VPN 冲突和双栈 TPROXY", "Check root access, VPN conflicts and dual-stack TPROXY")
     "exit" -> t("内核失去响应，请检查网络并按需恢复", "Core stopped responding. Check networking and recover if needed.")
     "vault" -> t("无法解密配置", "Cannot decrypt settings")

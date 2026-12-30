@@ -66,7 +66,7 @@ import androidx.compose.ui.unit.dp
         val members = hops.toList()
         model.save(completed = ::finishEdit) { it.saveChain(previous, NodeChain(newName, members), use) }
     }
-    Scaffold(snackbarHost = { SnackbarHost(snack) }) { insets ->
+    Scaffold(snackbarHost = { NoticeHost(snack) }) { insets ->
         Column(Modifier.padding(insets).consumeWindowInsets(insets).imePadding()
             .widthIn(max = 720.dp).fillMaxSize().padding(horizontal = 18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 10.dp)) {

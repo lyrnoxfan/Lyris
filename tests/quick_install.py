@@ -1,5 +1,4 @@
 """Install the exact offline kit in a temporary root and enroll on loopback."""
-import base64
 import errno
 import json
 import os
@@ -50,8 +49,9 @@ def test_kit(tmp, binary):
                 if e.errno != errno.EIO:
                     raise
             links = [line for line in bytes(buf).splitlines() if line.startswith(b"lyris://")]
-            assert len(links) == 1 and links[0].startswith(b"lyris://v1/")
-            return base64.urlsafe_b64decode(links[0].split(b"/")[-1] + b"===")
+            assert len(links) == 1 and links[0].startswith(b"lyris://s/")
+            assert len(links[0]) <= 120
+            return links[0]
 
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -63,7 +63,7 @@ def test_kit(tmp, binary):
     for address, bad_port in [("x;whoami", port), ("127.0.0.1", "443"), ("bad/path", port)]:
         run("install", address, bad_port, ok=False)
         assert not program.exists()
-    node = terminal_node("install", "127.0.0.1", port)
+    old = terminal_node("install", "127.0.0.1", port)
     assert run("list").strip() == b"phone"
     assert not (config / "issuer.json").exists()
     assert not json.loads((config / "server.json").read_bytes())["allow_private"]
@@ -71,9 +71,12 @@ def test_kit(tmp, binary):
                authority / "nodes/phone.json"]
     initial = [path.read_bytes() for path in tracked]
     assert all(path.stat().st_mode & 0o777 == 0o600 for path in tracked)
-    assert json.loads(node) == json.loads(initial[-1])["nodes"][0]
-    assert json.loads(node)["key"] not in {json.loads(initial[i])["key"] for i in (0, 2)}
-    assert terminal_node("install") == terminal_node("node", "phone") == node
+    node = json.loads(initial[-1])["nodes"][0]
+    assert node["key"] not in {json.loads(initial[i])["key"] for i in (0, 2)}
+    assert old != terminal_node("install")
+    assert old != terminal_node("node", "phone")
+    short = terminal_node("update")
+    assert len(list((config / "invites").iterdir())) == 1
     run("node", "phone")
     run("node", "../bad", ok=False)
     run("install")
@@ -108,6 +111,18 @@ def test_kit(tmp, binary):
                                    env=env | {"RUST_LOG": "info"}, stdout=output, stderr=output)
         try:
             wait_log(b"server ready")
+            full = cli("node", tracked[-1])
+            assert full.startswith(b"lyris://v1/") and len(short) * 10 < len(full)
+            cli("enroll", "-", data=old, ok=False)
+            addr, pin, token = short.rsplit(b"/", 2)
+            cli("enroll", "-", data=b"/".join((addr, b"A"*43, token)), ok=False)
+            cli("enroll", "-", data=short.replace(b"127.0.0.1", b"localhost"), ok=False)
+            cli("enroll", "-", data=short + b"/extra", ok=False)
+            received = cli("enroll", "-", data=short)
+            assert json.loads(received) == {**node, "transport": "tcp"}
+            node = received
+            cli("enroll", "-", data=short, ok=False)
+            print(f"PASS {len(short)}-byte TCP import vs {len(full.strip())}-byte profile, CA pin and replay checks")
             cli("probe", "-", data=node)
             run("invite", "tablet")
             run("revoke", "phone")

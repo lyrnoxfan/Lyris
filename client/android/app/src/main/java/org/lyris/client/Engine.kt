@@ -165,10 +165,12 @@ class Native(private val ctx: Context, private val dir: File = ctx.noBackupFiles
         val cm = ctx.getSystemService(ConnectivityManager::class.java)
         // Snapshot before granting root. A live VPN callback covers later changes.
         @Suppress("DEPRECATION")
-        require(cm.allNetworks.none { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true })
+        if (cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }) {
+            throw RootStartFailure("vpn")
+        }
         val args = listOf("daemon", guard.absolutePath, "$uid") + if (profile.lan) listOf("--lan") else emptyList()
         invoke(args,
-            runtime(profile), privileged = true, seconds = 45)
+            runtime(profile), privileged = true, seconds = 20)
     }
 
     private suspend fun invoke(
@@ -180,9 +182,19 @@ class Native(private val ctx: Context, private val dir: File = ctx.noBackupFiles
         val writer = async { proc.outputStream.use { if (input != null) it.write(input.toByteArray()) } }
         val output = async { proc.inputStream.use { it.bounded() } }
         try {
-            check(runInterruptible { proc.waitFor(seconds, TimeUnit.SECONDS) } && proc.exitValue() == 0)
+            if (!runInterruptible { proc.waitFor(seconds, TimeUnit.SECONDS) }) {
+                if (privileged && args.first() == "daemon") throw RootStartFailure("guard_timeout")
+                error("core timeout")
+            }
+            val response = output.await().decodeToString(throwOnInvalidSequence = true).trim()
+            if (proc.exitValue() != 0 && privileged && args.first() == "daemon") {
+                val code = rootFailure(response)
+                if (code == "recover") throw RecoveryNeeded()
+                throw RootStartFailure(code)
+            }
+            check(proc.exitValue() == 0)
             writer.await()
-            output.await().decodeToString(throwOnInvalidSequence = true).trim()
+            response
         } finally {
             if (proc.isAlive) proc.destroyForcibly()
         }
@@ -207,13 +219,28 @@ class Native(private val ctx: Context, private val dir: File = ctx.noBackupFiles
         JSONObject(invoke(listOf("dns", "-", host), runtime(profile), seconds = 15))
     }
 
-    suspend fun control(cmd: String): JSONObject = withContext(Dispatchers.IO) {
+    suspend fun control(cmd: String): JSONObject {
         require(cmd == "status" || cmd == "summary" || cmd == "stop" || cmd == "network")
+        return request(cmd, null)
+    }
+    suspend fun replace(profile: Profile): Boolean = withContext(Dispatchers.IO) {
+        require(profile.root && dir == ctx.noBackupFilesDir)
+        request("apply", runtime(profile).toByteArray()).optBoolean("ok")
+    }
+    private suspend fun request(cmd: String, body: ByteArray?): JSONObject = withContext(Dispatchers.IO) {
         LocalSocket().use { socket ->
             socket.connect(LocalSocketAddress(control.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
             check(socket.peerCredentials.uid == uid)
             socket.soTimeout = 3000
             socket.outputStream.write((cmd + "\n").toByteArray())
+            if (body != null) {
+                require(body.size in 1..MAX_CONFIG)
+                java.io.DataOutputStream(socket.outputStream).apply {
+                    writeInt(body.size)
+                    write(body)
+                    flush()
+                }
+            }
             JSONObject(socket.inputStream.controlLine())
         }
     }
@@ -408,6 +435,9 @@ class ProxyService : VpnService() {
                     }
                 }
             }
+        } catch (e: RootStartFailure) {
+            problem = e.code
+            failure = true
         } catch (_: RecoveryNeeded) {
             recoveryRequired = true
             failure = true

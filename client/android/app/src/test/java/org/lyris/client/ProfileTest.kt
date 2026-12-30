@@ -9,6 +9,31 @@ import java.security.SecureRandom
 import java.util.Base64
 
 class ProfileTest {
+    @Test fun rootUpdatesKeepTheExistingLeaseOnlyWhenCompatible() {
+        val root = Profile(root = true)
+        assertTrue(root.canApplyToRoot(root.copy(mode = "mainland", preset = "latency")))
+        assertFalse(root.canApplyToRoot(root.copy(lan = !root.lan)))
+        assertFalse(root.canApplyToRoot(root.copy(limits = 64)))
+        assertFalse(root.canApplyToRoot(root.copy(root = false, vpn = true)))
+    }
+
+    @Test fun compactImportOnlyPreviewsValidatedHosts() {
+        val token = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32))
+        val path = "/$token/$token"
+        for (addr in listOf("127.0.0.1:4433", "[2001:db8::1]:4433", "proxy.example.org:4433")) {
+            val uri = SHORT_URI + addr + path
+            assertTrue(isInvitation(uri))
+            assertEquals(addr, invitationAddress(uri))
+            assertTrue(runCatching { parseNodes(uri) }.isFailure)
+        }
+        for (value in listOf("a@host:4433$path", "host:0$path", "host:4433$path/", "host:4433/$token/x",
+            "host:4433$path#fragment", "host:4433/$token/$token=")) {
+            assertTrue(runCatching { invitationAddress(SHORT_URI + value) }.isFailure)
+        }
+        assertEquals("guard_rules", rootFailure("guard_rules"))
+        assertEquals("guard", rootFailure("untrusted diagnostic"))
+    }
+
     private fun key(): String {
         val bytes = ByteArray(48).also(SecureRandom()::nextBytes)
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
@@ -17,6 +42,20 @@ class ProfileTest {
     private fun node(name: String) = Node(JSONObject().put("name", name)
         .put("addr", "[2001:db8::1]:4433").put("server_name", "test.example")
         .put("cert", key()).put("ca", key()).put("key", key()).toString())
+
+    @Test fun transportIsSavedAndAppliedIndependentlyPerNode() {
+        val first = node("one")
+        val second = node("two")
+        val profile = Profile(nodes = listOf(first, second))
+        for (choice in listOf("tcp", "quic", "auto")) {
+            val changed = profile.edited(first.name, first.edited(first.name, first.address, choice, ""))
+            val saved = Profile.deserialize(changed.serialize())
+            val nodes = JSONObject(saved.runtime(File("/private"))).getJSONArray("nodes")
+            assertEquals(choice, nodes.getJSONObject(0).getString("transport"))
+            assertEquals("quic", saved.nodes.last().transport)
+            assertEquals(choice, parseNodes(saved.nodes.first().uri).single().transport)
+        }
+    }
 
     @Test fun addingAnExceptionPreservesEveryRoutingPolicy() {
         for (mode in MODES) {

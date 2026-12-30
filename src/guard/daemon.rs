@@ -6,7 +6,7 @@ use crate::config::Client;
 use anyhow::{Context, Result, ensure};
 use std::{
     env, fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -134,11 +134,23 @@ fn command() -> Result<Command> {
     Ok(cmd)
 }
 
+// Only the short-lived launcher reads this pipe. No diagnostics, credentials
+// or untrusted profile bytes cross it. A vanished reader cancels setup.
+pub(super) fn stage(code: u8) -> Result<()> {
+    if env::var_os(SESSION).is_some() {
+        let mut out = io::stdout().lock();
+        out.write_all(&[code])?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
 fn spawn_session() -> Result<()> {
     let mut cmd = command()?;
     cmd.args(env::args_os().skip(1))
         .env(SESSION, "1")
         .current_dir("/")
+        .stdout(Stdio::piped())
         .stdin(Stdio::piped());
     // SAFETY: setsid has no arguments and runs only in the new child process.
     unsafe {
@@ -160,7 +172,23 @@ fn spawn_session() -> Result<()> {
         (1..=MAX_PROFILE).contains(&n),
         "missing or oversized profile"
     );
-    Ok(())
+    let mut state = "guard_core";
+    let mut status = child.stdout.take().context("no setup channel")?;
+    let mut byte = [0];
+    while status.read_exact(&mut byte).is_ok() {
+        state = match byte[0] {
+            b'R' => return Ok(()),
+            b'L' => "guard_lock",
+            b'C' => "guard_core",
+            b'S' => "guard_socket",
+            b'P' => "guard_policy",
+            b'A' => "guard_rules",
+            b'F' => "recover",
+            _ => break,
+        };
+    }
+    println!("{state}");
+    anyhow::bail!("transparent handover failed")
 }
 
 fn core(dir: &Path, uid: u32) -> Result<tokio::process::Child> {
@@ -203,7 +231,9 @@ fn core(dir: &Path, uid: u32) -> Result<tokio::process::Child> {
 
 async fn supervise(opt: Options, dir: PathBuf) -> Result<()> {
     // A previous client can disappear before its guard has finished cleanup.
+    stage(b'L')?;
     super::rules::wait_until_free(opt.uid).await?;
+    stage(b'C')?;
     let mut child = core(&dir, opt.uid)?;
     let pid = child.id().context("managed child missing")?;
     let null = fs::File::open("/dev/null")?;

@@ -12,7 +12,7 @@ usage() {
     cat <<'HELP'
 bash lyris.sh                          自动安装并在终端显示手机节点
 sudo bash lyris.sh install HOST [PORT] 安装，默认 TCP + UDP 4433
-sudo bash lyris.sh node NAME           新建设备或查看本机签发的节点
+sudo bash lyris.sh node NAME           新建设备或重新生成短链接
 sudo bash lyris.sh invite NAME         给新设备签发一次性邀请
 sudo bash lyris.sh list                查看已授权的设备名
 sudo bash lyris.sh revoke NAME         撤销设备授权
@@ -42,7 +42,7 @@ esac
 if [[ -z $root && -z ${LYRIS_BIN:-} && ! -e $base/kit.sha256 &&
       ! -e $base/lyris-linux-$arch && ! -e $base/target/release/lyris &&
       ( $action == install || $action == update || ! -f $base/scripts/linux/uninstall.sh ) ]]; then
-    tag=v0.3.0
+    tag=v0.3.1
     repo=lyrnoxfan/Lyris
     url=https://github.com/$repo/releases/download/$tag
     asset=Lyris-linux-$arch.tar.gz
@@ -224,7 +224,12 @@ if [[ $action == update ]]; then
         fail '更新失败，已恢复旧版本'
     fi
     "$bin" --version
-    exit 0
+    if [[ ! -t 1 || ! -f $admin/nodes/phone.json ]] || { [[ -z $root ]] && ! $restart; }; then
+        exit 0
+    fi
+    # Only refresh an existing, still authorized device on an interactive upgrade.
+    action=node
+    set -- node phone
 fi
 if [[ $action == install ]]; then
     validate_service "$bin"
@@ -248,15 +253,38 @@ if [[ $action == list ]]; then
 fi
 
 cmp -s "$admin/users.json" "$conf/users.json" || fail '运行端授权表已手动修改，请先核对'
-show_node() {
-    if [[ $device == phone && -f $admin/first-boot ]]; then rm -- "$admin/first-boot"; fi
-    if [[ -t 1 ]]; then
-        printf '\n复制下面整行到 Lyris「节点 → ＋ → 从剪贴板导入」。链接含设备私钥，请勿分享。\n'
-        "$bin" node "$profile"
-    else
-        printf '已生成设备节点，当前输出已重定向，不写入私钥。\n'
+forget_link() {
+    local id
+    if [[ -f $profile.grant && ! -L $profile.grant ]]; then
+        id=$(<"$profile.grant")
+        [[ $id =~ ^[A-Za-z0-9_-]{43}$ ]] || fail '无效的设备记录'
+        rm -f -- "$conf/invites/$id" "$profile.grant"
     fi
-    printf '再次查看请运行 sudo /usr/local/bin/lyris node %s\n' "$profile"
+}
+show_node() {
+    local grants id
+    if [[ $device == phone && -f $admin/first-boot ]]; then rm -- "$admin/first-boot"; fi
+    if [[ ! -t 1 ]]; then
+        printf '已保存设备节点，重定向时不输出凭据。请在终端运行本脚本并加上 node %s。\n' "$device"
+        return
+    fi
+    if ! "$bin" node --help | grep -q -- '--link-dir'; then
+        printf '旧版服务端请先运行本脚本的 update，再运行 node %s。\n' "$device"
+        return
+    fi
+    mkdir "$work/links"
+    "$bin" node "$profile" --link-dir "$work/links" > "$work/link"
+    grants=("$work/links/"*)
+    [[ ${#grants[@]} == 1 && -f ${grants[0]} ]] || fail '未生成唯一设备授权'
+    id=${grants[0]##*/}
+    [[ $id =~ ^[A-Za-z0-9_-]{43}$ ]] || fail '无效的设备授权'
+    forget_link
+    printf '%s\n' "$id" > "$work/grant"
+    mv -fT "$work/grant" "$profile.grant"
+    publish_private "${grants[0]}" "$conf/invites/$id"
+    printf '\n复制下面一行到 Lyris 0.3.1 及以上版本「节点 → ＋ → 从剪贴板导入」。\n'
+    cat "$work/link"
+    printf '\nTCP · 10 分钟内导入一次。导入后可长期使用。重新生成请运行本脚本的 node %s。\n' "$device"
 }
 profiles=$admin/nodes
 [[ ! -L $profiles ]] || fail '节点目录不能为符号链接'
@@ -296,6 +324,7 @@ elif [[ $action == invite ]]; then
     printf '找回刚才的邀请请运行 sudo cat %s/latest.invite\n' "$state"
 else
     if [[ $device == phone && -f $admin/first-boot ]]; then rm -- "$admin/first-boot"; fi
+    forget_link
     if [[ -f $profile ]]; then rm -- "$profile"; fi
     printf '已撤销 %s 的授权。\n' "$device"
 fi

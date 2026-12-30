@@ -18,11 +18,9 @@ bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/ly
 bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) install proxy.example.org 8443
 ```
 
-脚本根据架构下载对应版本，核对压缩包和包内文件的 SHA-256，创建签发目录并启动 systemd 服务。复制终端显示的 `lyris://v1/` 链接到手机。节点链接含设备私钥，可以反复使用，请关闭终端录制。标准输出重定向时不会打印链接。重新查看首台设备的节点可直接在服务器终端运行以下命令。
+首次安装核对安装包和包内文件的 SHA-256。复制终端中的 `lyris://s/` 短链接，在 0.3.1 或更高版本客户端确认服务器地址并导入。请关闭终端录制。链接包含一次性令牌，10 分钟后过期。默认使用 TCP 与 TLS 1.3，导入后可单独改用 QUIC 或自动。输出重定向时不打印链接。在服务器上重新运行安装命令可刷新同一设备的短链接，未使用的上一个链接随即失效。已导入设备的密钥不变。
 
-```bash
-sudo /usr/local/bin/lyris node /var/lib/lyris/authority/nodes/phone.json
-```
+0.3.0 用户可以先升级手机，直接编辑现有节点的传输方式。生成短链接需要升级服务端。对旧客户端仍可在可信终端运行 `sudo /usr/local/bin/lyris node /var/lib/lyris/authority/nodes/phone.json`，输出的是含长期私钥的完整链接，请妥善保护。
 
 ### 管理设备
 
@@ -31,7 +29,7 @@ sudo /usr/local/bin/lyris node /var/lib/lyris/authority/nodes/phone.json
 ```bash
 manage() { bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) "$@"; }
 manage status            # 检查服务
-manage node tablet       # 新建或查看平板专用的长期节点
+manage node tablet       # 给平板签发或刷新短链接
 manage invite laptop     # 签发一次性邀请，10 分钟内使用
 manage list              # 查看授权设备
 ```

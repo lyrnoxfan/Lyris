@@ -86,6 +86,7 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     let response = timeout(SETUP, session.read_u8()).await??;
     ensure!((1..=2).contains(&response), "guard handshake failed");
     let verify_uid = response == 2 || !opt.include.is_empty() || !opt.exclude.is_empty();
+    daemon::stage(b'S')?;
     let (tcp4, udp4) = sockets::listen(false)?;
     let port4 = tcp4.local_addr()?.port();
     let six = if opt.ipv4_only {
@@ -97,6 +98,7 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
         .as_ref()
         .map(|p| p.0.local_addr().map(|a| a.port()))
         .transpose()?;
+    daemon::stage(b'P')?;
     let lock = rules::prepare(&opt, port4, port6)?;
     let mut watchdog = Command::new(std::env::current_exe()?)
         .args(["watch", &opt.uid.to_string(), &lock.tag().to_string()])
@@ -104,8 +106,10 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
         .stdout(Stdio::null())
         .spawn()?;
     let result = async {
+        daemon::stage(b'A')?;
         rules::apply(&lock)?;
         session.write_u8(3).await?;
+        daemon::stage(b'R')?;
         let (mut health, network) = session.into_split();
         let limit = Arc::new(Semaphore::new(256));
         let v6 = async {
@@ -142,6 +146,9 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     drop(lock);
     drop(watchdog.stdin.take());
     let _ = watchdog.wait();
+    if cleanup.is_err() {
+        let _ = daemon::stage(b'F');
+    }
     cleanup?;
     result
 }
@@ -172,6 +179,7 @@ async fn forward_tcp(
     src: SocketAddr,
     dest: SocketAddr,
 ) -> Result<()> {
+    sock.set_nodelay(true)?;
     let mut local = opt.connect().await?;
     let uid = sockets::owner(src, dest, false).map(|owner| owner.uid);
     ensure!(opt.accepts(uid), "unexpected TCP application identity");
@@ -199,7 +207,7 @@ pub async fn serve(path: &str, state: State) -> Result<()> {
                 let app=state.borrow().clone();
                 // One long-lived health channel in addition to the data streams.
                 if workers.len()>app.cfg.max_connections {continue}
-                workers.spawn(handle(local,app));
+                workers.spawn(handle(local,app,state.clone()));
             },
             Some(result) = workers.join_next() => {
                 if !matches!(result,Ok(Ok(()))) {tracing::debug!("guard channel closed");}
@@ -208,7 +216,7 @@ pub async fn serve(path: &str, state: State) -> Result<()> {
     }
 }
 
-async fn handle(mut local: UnixStream, app: Arc<crate::client::App>) -> Result<()> {
+async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: State) -> Result<()> {
     match timeout(SETUP, local.read_u8()).await?? {
         1 => {
             local
@@ -219,6 +227,8 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>) -> Result<(
                 !app.stats.transparent.swap(true, Relaxed),
                 "duplicate guard"
             );
+            let stats = app.stats.clone();
+            drop(app);
             let changes = tokio::sync::Notify::new();
             let incoming = async {
                 while matches!(local.read_u8().await, Ok(4)) {
@@ -228,12 +238,13 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>) -> Result<(
             let refresh = async {
                 loop {
                     changes.notified().await;
-                    app.changed().await;
+                    let current = state.borrow().clone();
+                    current.changed().await;
                 }
             };
             tokio::select! { _=incoming=>{}, _=refresh=>{} }
 
-            app.stats.transparent.store(false, Relaxed);
+            stats.transparent.store(false, Relaxed);
             return Ok(());
         }
         2 => {}

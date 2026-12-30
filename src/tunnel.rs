@@ -442,10 +442,16 @@ impl Peer {
             *lock = None;
         }
     }
-    async fn open(&self) -> Result<(Stream, Option<Arc<Mux>>)> {
+    async fn open(&self, request: Option<Request>) -> Result<(Stream, Option<Arc<Mux>>)> {
         if self.node.transport != "tcp" {
             match self.connect().await {
-                Ok(m) => return Ok((m.stream().await?, Some(m))),
+                Ok(m) => {
+                    let mut stream = m.stream().await?;
+                    if let Some(req) = request {
+                        wire::request(&mut stream, req).await?;
+                    }
+                    return Ok((stream, Some(m)));
+                }
                 Err(e)
                     if self.node.transport == "auto"
                         && e.downcast_ref::<std::io::Error>()
@@ -458,9 +464,9 @@ impl Peer {
         }
         let tcp = TcpStream::connect(&self.node.addr).await?;
         tcp.set_nodelay(true)?;
-        Ok((self.wrap(Box::new(tcp)).await?, None))
+        Ok((self.wrap(Box::new(tcp), request).await?, None))
     }
-    async fn wrap(&self, tcp: Stream) -> Result<Stream> {
+    async fn wrap(&self, tcp: Stream, request: Option<Request>) -> Result<Stream> {
         let tls = tokio_rustls::TlsConnector::from(self.tls.clone())
             .connect(ServerName::try_from(self.node.server_name.clone())?, tcp)
             .await?;
@@ -469,30 +475,36 @@ impl Peer {
             "ALPN"
         );
         let mut s: Stream = Box::new(tls);
-        let hello = wire::request(
+        // Only after authenticated TLS. Pipeline the two v1 frames, but
+        // release no application bytes until both replies are successful.
+        wire::send(
             &mut s,
-            Request::Hello {
+            &Request::Hello {
                 version: 1,
                 datagram: false,
             },
         )
         .await?;
-        ensure!(!hello.datagram, "bad TCP HELLO");
+        if let Some(ref op) = request {
+            wire::send(&mut s, op).await?;
+        }
+        ensure!(!wire::reply(&mut s).await?.datagram, "bad TCP HELLO");
+        if request.is_some() {
+            ensure!(!wire::reply(&mut s).await?.datagram, "bad TCP reply");
+        }
         Ok(s)
     }
     pub async fn probe(&self) -> Result<()> {
-        let _ = self.open().await?;
+        let _ = self.open(None).await?;
         Ok(())
     }
     pub async fn tcp(&self, target: Target, hops: u8) -> Result<Stream> {
-        let (mut s, _) = self.open().await?;
-        wire::request(&mut s, Request::Tcp { target, hops }).await?;
+        let (s, _) = self.open(Some(Request::Tcp { target, hops })).await?;
         Ok(s)
     }
     pub async fn udp(&self, target: Target, hops: u8) -> Result<Packet> {
-        let (mut s, mux) = self.open().await?;
         let id = rand::random();
-        wire::request(&mut s, Request::Udp { target, id, hops }).await?;
+        let (s, mux) = self.open(Some(Request::Udp { target, id, hops })).await?;
         if let Some(m) = mux {
             m.associate(id, s)
         } else {
@@ -500,8 +512,7 @@ impl Peer {
         }
     }
     pub async fn dns(&self, data: &[u8], hops: u8) -> Result<Vec<u8>> {
-        let (mut s, _) = self.open().await?;
-        wire::request(&mut s, Request::Dns { hops }).await?;
+        let (mut s, _) = self.open(Some(Request::Dns { hops })).await?;
         wire::write(&mut s, data).await?;
         wire::read(&mut s, 65535).await
     }
@@ -531,24 +542,26 @@ impl Chain {
         })
     }
     async fn open(&self, op: Request) -> Result<Stream> {
-        let (mut s, _) = self.hops[0].open().await.context("chain entry")?;
-        for (i, hop) in self.hops.iter().enumerate().skip(1) {
-            let target = Target::parse(&hop.node.addr)?;
-            wire::request(
-                &mut s,
+        let mut stream = None;
+        let mut exit = Some(op);
+        for (i, hop) in self.hops.iter().enumerate() {
+            let req = if let Some(next) = self.hops.get(i + 1) {
                 Request::Tcp {
-                    target,
-                    hops: (i - 1) as u8,
-                },
-            )
-            .await
-            .with_context(|| format!("connection to hop {} refused", i + 1))?;
-            s = hop
-                .wrap(s)
-                .await
-                .with_context(|| format!("hop {} authentication", i + 1))?;
+                    target: Target::parse(&next.node.addr)?,
+                    hops: i as u8,
+                }
+            } else {
+                exit.take().context("missing chain exit")?
+            };
+            stream = Some(match stream {
+                None => hop.open(Some(req)).await.context("chain entry")?.0,
+                Some(s) => hop
+                    .wrap(s, Some(req))
+                    .await
+                    .with_context(|| format!("hop {} authentication or forwarding", i + 1))?,
+            });
         }
-        wire::request(&mut s, op).await.context("chain exit")?;
+        let s = stream.context("empty chain")?;
         Ok(s)
     }
     fn depth(&self) -> u8 {
@@ -578,26 +591,49 @@ impl Chain {
     }
 }
 pub async fn enroll(uri: &str) -> Result<Node> {
-    let invite: identity::Invite = serde_json::from_slice(&identity::decode(
-        uri.strip_prefix("lyris://enroll/")
-            .context("invalid invite")?,
-    )?)?;
-    let tcp = TcpStream::connect(&invite.addr).await?;
-    let tls = identity::client_tls(&invite.ca, None)?;
+    let (addr, host, token, tls, pin, expected_name) = if uri.starts_with(crate::compact::PREFIX) {
+        let link = crate::compact::Link::parse(uri)?;
+        let tls = link.tls()?;
+        (
+            link.address.to_owned(),
+            link.host,
+            link.token.to_owned(),
+            tls,
+            link.pin.to_owned(),
+            None,
+        )
+    } else {
+        let invite: identity::Invite = serde_json::from_slice(&identity::decode(
+            uri.strip_prefix("lyris://enroll/")
+                .context("invalid invite")?,
+        )?)?;
+        let tls = identity::client_tls(&invite.ca, None)?;
+        let pin = identity::digest(identity::decode(&invite.ca)?);
+        (
+            invite.addr,
+            invite.server_name,
+            invite.token,
+            tls,
+            pin,
+            Some(invite.name),
+        )
+    };
+    let tcp = TcpStream::connect(&addr).await?;
+    tcp.set_nodelay(true)?;
     let mut conn = tokio_rustls::TlsConnector::from(Arc::new(tls))
-        .connect(ServerName::try_from(invite.server_name.clone())?, tcp)
+        .connect(ServerName::try_from(host.clone())?, tcp)
         .await?;
     ensure!(
         conn.get_ref().1.alpn_protocol() == Some(identity::ENROLL),
         "ALPN"
     );
-    wire::write(&mut conn, invite.token.as_bytes()).await?;
+    wire::write(&mut conn, token.as_bytes()).await?;
     let n: Node = serde_json::from_slice(&wire::read(&mut conn, 8192).await?)?;
     ensure!(
-        n.ca == invite.ca
-            && n.addr == invite.addr
-            && n.server_name == invite.server_name
-            && n.name == invite.name,
+        identity::digest(identity::decode(&n.ca)?) == pin
+            && n.addr == addr
+            && n.server_name == host
+            && expected_name.as_ref().is_none_or(|name| n.name == *name),
         "enrollment mismatch"
     );
     identity::client_tls(&n.ca, Some(&n))?;

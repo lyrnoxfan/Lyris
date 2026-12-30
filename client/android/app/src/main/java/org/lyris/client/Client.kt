@@ -44,6 +44,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
+import kotlinx.coroutines.flow.collectLatest
 import org.json.JSONArray
 
 fun bytes(n: Long): String {
@@ -60,6 +61,22 @@ val uploadColor: Color @Composable get() = if (colors.background.luminance() > .
 
 private fun duration(s: Long) =
     String.format(Locale.ROOT, "%02d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60)
+
+@Composable internal fun NoticeHost(snack: SnackbarHostState) {
+    SnackbarHost(snack) { notice ->
+        Snackbar(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            shape = RoundedCornerShape(18.dp),
+            containerColor = colors.surfaceContainerHigh,
+            contentColor = colors.onSurface,
+            dismissAction = {
+                IconButton(onClick = { notice.dismiss() }) {
+                    Icon(Icons.Rounded.Close, t("关闭提示", "Dismiss message"), tint = colors.onSurfaceVariant)
+                }
+            },
+        ) { Text(notice.visuals.message) }
+    }
+}
 
 @Composable fun Client(p: Profile, model: AppModel, state: EngineState, saving: Boolean) {
     val ctx = LocalContext.current
@@ -99,9 +116,8 @@ private fun duration(s: Long) =
         else model.message("未授予 VPN 权限", "VPN permission was not granted")
     }
     LaunchedEffect(model) {
-        model.messages.collect {
-            snack.currentSnackbarData?.dismiss()
-            snack.showSnackbar(it)
+        model.messages.collectLatest {
+            snack.showSnackbar(it, withDismissAction = true, duration = SnackbarDuration.Short)
         }
     }
     BackHandler(enabled = page != Page.NODES && sheet.isBlank()) { page = page.back }
@@ -139,7 +155,7 @@ private fun duration(s: Long) =
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 720.dp
         Scaffold(
-            snackbarHost = { SnackbarHost(snack) },
+            snackbarHost = { NoticeHost(snack) },
             bottomBar = {
                 if (!rail) Dock(pages, activeTab) { page = tabs[it] }
             },

@@ -385,6 +385,7 @@ async fn tls_session(
     main: Arc<rustls::ServerConfig>,
     enroll: Arc<rustls::ServerConfig>,
 ) -> Result<()> {
+    sock.set_nodelay(true)?;
     let (s, acct) = timeout(SETUP, async {
         let inc = tokio_rustls::LazyConfigAcceptor::new(Default::default(), sock).await?;
         let registering = inc

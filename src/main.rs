@@ -1,4 +1,5 @@
 mod client;
+mod compact;
 mod config;
 mod guard;
 mod identity;
@@ -57,6 +58,9 @@ enum Command {
     /// Export a sensitive device profile. Treat the URI like a password.
     Node {
         file: String,
+        /// Issue a ten-minute compact TCP enrollment for this existing device.
+        #[arg(long)]
+        link_dir: Option<PathBuf>,
         #[arg(long)]
         qr: Option<PathBuf>,
     },
@@ -177,13 +181,17 @@ async fn main() -> Result<()> {
                 )?;
             }
         }
-        Command::Node { file, qr } => {
+        Command::Node { file, qr, link_dir } => {
             let cfg: config::Client = config::read(&file)?;
             ensure!(cfg.nodes.len() == 1, "expected one node");
-            let uri = format!(
-                "lyris://v1/{}",
-                identity::encode(serde_json::to_vec(&cfg.nodes[0])?)
-            );
+            let uri = if let Some(dir) = link_dir {
+                identity::compact_link(&dir, &cfg.nodes[0])?
+            } else {
+                format!(
+                    "lyris://v1/{}",
+                    identity::encode(serde_json::to_vec(&cfg.nodes[0])?)
+                )
+            };
             if let Some(out) = qr {
                 identity::qr(&uri, &out)?;
             } else {

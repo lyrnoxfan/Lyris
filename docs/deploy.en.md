@@ -18,11 +18,9 @@ The first run queries ipify over HTTPS for the public address, trying IPv4 befor
 bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) install proxy.example.org 8443
 ```
 
-The installer checks the architecture-specific archive and its contents with SHA-256, creates the local authority and starts the systemd service. Copy the full `lyris://v1/` line into the app. This reusable link includes a device private key. Disable session recording. Redirected installer output omits links. To display the first phone link again in a trusted terminal, run the following command.
+The installer checks SHA-256 for the archive and its contents. Confirm the server address on Lyris 0.3.1 or later and redeem the `lyris://s/` link once within ten minutes. Disable terminal recording. Redirected output omits links. Rerun to replace a pending link without changing the enrolled key. Imported nodes default to TLS 1.3 over TCP. Edit individual nodes to select QUIC or Auto.
 
-```bash
-sudo /usr/local/bin/lyris node /var/lib/lyris/authority/nodes/phone.json
-```
+Version 0.3.0 servers already support TCP. Upgrade the server for short links. For older clients run `sudo /usr/local/bin/lyris node /var/lib/lyris/authority/nodes/phone.json` in a trusted terminal to get the full export containing a long-lived private key.
 
 ### Manage devices
 
@@ -31,7 +29,7 @@ Use the commands below in the same Bash session. For offline use replace the fir
 ```bash
 manage() { bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) "$@"; }
 manage status           # Check service health
-manage node tablet      # Issue or display a persistent link for the tablet
+manage node tablet      # Issue or refresh a short link for the tablet
 manage invite laptop    # Create a single-use invitation valid for ten minutes
 manage list             # List authorized devices
 ```

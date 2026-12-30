@@ -357,9 +357,9 @@ pub async fn run(file: &str, vpn: bool) -> Result<()> {
     };
     tokio::pin!(dns, root, stop);
     let mut workers = tokio::task::JoinSet::new();
-    let reload = || -> Result<()> {
-        ensure!(file != "-", "stdin configuration");
-        let mut app = App::new(config::read(file)?, stats.clone())?;
+    let replace = |cfg: Client| -> Result<()> {
+        guard::validate_daemon_client(&cfg)?;
+        let mut app = App::new(cfg, stats.clone())?;
         {
             let current = state.borrow();
             let new = Arc::get_mut(&mut app).unwrap();
@@ -384,6 +384,10 @@ pub async fn run(file: &str, vpn: bool) -> Result<()> {
         sender.send_replace(app);
         Ok(())
     };
+    let reload = || -> Result<()> {
+        ensure!(file != "-", "stdin configuration");
+        replace(config::read(file)?)
+    };
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     tracing::info!("client ready");
     loop {
@@ -395,13 +399,25 @@ pub async fn run(file: &str, vpn: bool) -> Result<()> {
         Some(_)=workers.join_next()=>{},
         request=local.0.accept()=>{
         let (s,_)=request?;if s.peer_cred()?.uid()!=unsafe{libc::geteuid()}{continue}
-        let mut buf=String::new();let mut reader=BufReader::new(s.take(64));
-        if !matches!(timeout(Duration::from_millis(500),reader.read_line(&mut buf)).await,Ok(Ok(_))){continue;}
-        let mut sock=reader.into_inner().into_inner();
+        let mut buf=String::new();
+        let mut reader=BufReader::new(s);
+        if !matches!(timeout(Duration::from_millis(500),(&mut reader).take(64).read_line(&mut buf)).await,Ok(Ok(_))){continue;}
+        // The unprivileged same-UID controller can replace a running Root
+        // profile without invoking su or changing interception rules. The
+        // frame stays on the private socket. Never log parser errors or bytes.
+        let applied = if buf == "apply\n" && file == "-" && state.borrow().cfg.transparent {
+            let body = timeout(Duration::from_secs(2), crate::wire::read(&mut reader, 1048576)).await;
+            match body {
+                Ok(Ok(bytes)) => serde_json::from_slice(&bytes).is_ok_and(|cfg|replace(cfg).is_ok()),
+                _ => false
+            }
+        } else { false };
+        let mut sock=reader.into_inner();
         let response=match buf.trim(){
         "status"=>stats.snapshot(),
         "summary"=>stats.summary(),
         "stop"=>serde_json::json!({"ok":true}),
+        "apply" if applied=>serde_json::json!({"ok":true}),
         "reload" if reload().is_ok()=>serde_json::json!({"ok":true}),
         "network"=>{let a=state.borrow().clone();tokio::spawn(async move{a.changed().await;});serde_json::json!({"ok":true})},
         _=>serde_json::json!({"error":"rejected"})

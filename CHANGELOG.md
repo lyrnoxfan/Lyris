@@ -1,3 +1,10 @@
+# 0.3.1
+
+- 安装脚本输出短链接，导入后默认使用 TCP。每个节点可以单独选择 TCP、UDP · QUIC 或自动，保留旧链接兼容性。
+- Root 启动直接返回失败阶段。支持同 UID 热更新，减少重复请求 su 和逐条安装规则的开销。常规保存不再弹提示，其余应用内消息可以点击关闭。
+- 合并小帧写入，在认证后连续发送 TCP 握手和请求头。提高本地 VPN 虚拟接口的 MTU，外层网络仍独立执行路径 MTU 处理。
+- Short enrollment links, per-node TCP or QUIC selection, Root readiness reporting, live profile updates and fewer TCP setup round trips.
+
 # 0.3.0
 
 - 在服务器运行 `lyris.sh`，自动检测地址、校验安装包并启动服务。终端直接显示手机能导入的节点。再次运行保留原授权。另提供含 AMD64 和 ARM64 程序的单文件 `lyris-offline.sh`。

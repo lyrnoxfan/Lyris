@@ -2,38 +2,21 @@
 
 用自己的 Linux 服务器搭一个代理节点，手机装一个 APK 就能连接。Android 支持免 Root 的 VPN，也支持 Root 下的 TPROXY。
 
-**[下载 Android 正式版](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.0/Lyris-v0.3.0-arm64-v8a.apk)**　·　**[下载 Linux 安装脚本](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh)**　·　[新版变化](https://github.com/lyrnoxfan/Lyris/releases/latest)　·　[English](README_EN.md)
+**[下载 Android 正式版](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.1/Lyris-v0.3.1-arm64-v8a.apk)**　·　**[下载 Linux 安装脚本](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh)**　·　[新版变化](https://github.com/lyrnoxfan/Lyris/releases/latest)　·　[English](README_EN.md)
 
 已有 `lyris://` 节点？直接看[手机连接步骤](#在手机上连接)。
 
-## 在服务器上搭建节点
-
-把上面的 `lyris-offline.sh` 传到服务器，在文件所在目录运行这一行。
-
-```bash
-bash lyris-offline.sh
-```
-
-脚本已包含 AMD64 和 ARM64 两种服务端。它会自动检测公网 IP，创建证书，启动服务并设置开机自启。**复制终端中 `lyris://v1/` 开头的整行**。这是你的手机节点，里面有设备私钥，请勿公开。
-
-使用运行 systemd 的 Debian 或 Ubuntu 服务器，以 root 或有 sudo 权限的账号执行。记得在云安全组和防火墙放行 **TCP 和 UDP 的 4433 端口**。
-
-<details>
-<summary>想在服务器上直接下载并安装？</summary>
-
-服务器已登录有仓库读取权限的 GitHub CLI 时，运行这一行。
-
-```bash
-bash <(gh release download -R lyrnoxfan/Lyris -p lyris-offline.sh -O -)
-```
-
-仓库公开后，任何能访问 GitHub 的服务器都可以直接用 curl。
+## 在服务器上运行这一行
 
 ```bash
 bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh)
 ```
 
-</details>
+准备一台运行 systemd 的 Debian 或 Ubuntu 服务器，用 root 或有 sudo 权限的账号执行。脚本自动识别 AMD64 或 ARM64、检测公网 IP、安装服务并设置开机自启。
+
+**复制终端里 `lyris://s/` 开头的整行**，在 10 分钟内导入一次。导入后的节点可以长期使用。不要把链接发给别人。
+
+云安全组和防火墙需要放行 **TCP 4433**。要使用 QUIC，再放行 **UDP 4433**。无法在线安装时，把上面的单文件脚本传到服务器，执行 `bash lyris-offline.sh`。
 
 [改用域名或其他端口](docs/deploy.md#一键安装) · [管理设备](docs/deploy.md#管理设备) · [查看安装脚本](lyris.sh)
 
@@ -42,6 +25,8 @@ bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/ly
 1. 安装上面的 APK，支持 Android 10 及以上的 ARM64 手机。
 2. 复制节点链接，在 **节点 → ＋ → 从剪贴板导入** 中确认地址。
 3. 打开 **设置 → 接管方式**，选择 **VPN**。回到 **节点**，选中刚导入的节点，点右下角电源键，允许系统建立 VPN。
+
+**切换 TCP 或 UDP**　点节点旁的编辑按钮，在「传输方式」选 **TCP**、**UDP · QUIC** 或 **自动**，保存即可。新短链接默认 TCP。旧节点保留原设置。自动模式先试 QUIC，连接超时后改用 TCP。
 
 想让国内网站直连、其他流量走代理，在 **路由** 里选 **大陆直连**。想串联几个节点，长按第一个节点，按顺序选到出口，点链路图标保存。每条链可选 2 到 4 个节点。
 
@@ -53,7 +38,13 @@ bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/ly
 
 ## 常见问题
 
-**关掉终端后，去哪里找节点？** 在服务器上再运行一次安装命令，就能看到原来的手机节点。给第二台设备用时，请[单独创建节点](docs/deploy.md#管理设备)。
+**短链接过期了？** 再运行一次安装命令，会给原节点签发新的短链接。已导入的设备不受影响。给第二台设备用时，请[单独创建节点](docs/deploy.md#管理设备)。
+
+**已经用 0.3.0 搭好服务器？** 现有节点可以直接切换 TCP。要生成短链接，先更新手机 APK，再在服务器运行下面这行。升级会短暂重启服务，保留原有凭据。
+
+```bash
+bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) update
+```
 
 **已经装了测试版？** `android-latest` 和正式版的签名不同。先停掉代理并导出加密备份，再卸载测试版、安装正式版并恢复备份。已有正式版可直接升级。
 

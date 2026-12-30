@@ -77,7 +77,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     val config = MutableStateFlow<Profile?>(null)
     val locked = MutableStateFlow(false)
     val busy = MutableStateFlow(false)
-    private val notices = Channel<String>(Channel.BUFFERED)
+    private val notices = Channel<String>(Channel.CONFLATED)
     val messages = notices.receiveAsFlow()
     val ctx get() = getApplication<Application>()
     val native = Native(app)
@@ -139,7 +139,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
         config.value = profile
         if (restart && Engine.state.value.running) {
-            Engine.action(ctx, if (profile.mode != "direct" && profile.nodes.isEmpty()) "stop" else "restart")
+            val stop = profile.mode != "direct" && profile.nodes.isEmpty()
+            if (!stop && previous.canApplyToRoot(profile) && DetachedRoot.replace(ctx, profile)) return
+            if (Engine.state.value.running) Engine.action(ctx, if (stop) "stop" else "restart")
         }
     }
 
@@ -148,7 +150,6 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             val profile = update(checkNotNull(config.value))
             commit(profile, network)
             completed?.invoke()
-            message("已保存", "Saved")
         }
     }
 
@@ -181,7 +182,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             val nodes = withContext(Dispatchers.IO) {
                 when {
                     subscription -> fetchNodes(data)
-                    data.startsWith(INVITE_URI) -> listOf(native.enroll(data))
+                    isInvitation(data) -> listOf(native.enroll(data))
                     else -> parseNodes(data)
                 }.map { Node(it.fields().toString(), group.trim()) }
             }

@@ -26,6 +26,8 @@ import javax.net.ssl.HttpsURLConnection
 const val MAX_CONFIG = 1_048_576
 const val NODE_URI = "lyris://v1/"
 const val INVITE_URI = "lyris://enroll/"
+const val SHORT_URI = "lyris://s/"
+fun isInvitation(text: String) = text.startsWith(INVITE_URI) || text.startsWith(SHORT_URI)
 private const val KEY = "lyris.profiles.v1"
 val MODES = listOf("proxy", "rules", "mainland", "direct")
 val PRESETS = listOf("auto", "balanced", "performance", "latency", "weak", "power", "custom")
@@ -144,6 +146,15 @@ fun parseNodes(raw: String): List<Node> {
 }
 
 fun invitationAddress(uri: String): String {
+    if (uri.startsWith(SHORT_URI)) {
+        require(uri.length <= 400)
+        val parts = uri.removePrefix(SHORT_URI).split('/')
+        require(parts.size == 3 && parts[0].length <= 260)
+        endpoint(parts[0])
+        require(parts[0].all { it in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._:[]" })
+        for (part in parts.drop(1)) require(part.length == 43 && decode(part).size == 32)
+        return parts[0]
+    }
     require(uri.startsWith(INVITE_URI) && uri.length <= 8192)
     val json = JSONObject(boundedJson(decode(uri.removePrefix(INVITE_URI)).decodeToString(throwOnInvalidSequence = true)))
     require(decode(json.getString("token")).size == 32)
@@ -302,6 +313,9 @@ data class Profile(
             startOnBoot = next.startOnBoot, subscription = next.subscription,
         ) != next
     }
+
+    internal fun canApplyToRoot(next: Profile) = root && next.root && !next.reviewRequired &&
+        lan == next.lan && limits == next.limits && localPort == next.localPort && dnsPort == next.dnsPort
 
     fun runtime(dir: File): String {
         require(!reviewRequired)

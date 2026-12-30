@@ -27,7 +27,9 @@ use tokio::{
     time::timeout,
 };
 
-const MTU: usize = 1500;
+// The TUN terminates TCP locally. Larger internal segments amortize TUN
+// syscalls. The outbound TCP and QUIC stacks still enforce path MTU.
+const MTU: usize = 8192;
 type Pair = (SocketAddr, SocketAddr);
 
 fn receive(socket: &UnixStream) -> io::Result<OwnedFd> {

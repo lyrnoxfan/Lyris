@@ -33,6 +33,57 @@ def ip(*args):
     subprocess.run(["ip", *args], check=True)
 
 
+def delayed_link(stack, server_port, rtt_ms):
+    """Delay TCP payloads in each direction. SYN and congestion control stay local."""
+    import queue
+
+    delay = rtt_ms / 2000
+    assert 0 < delay <= 0.25
+    listener = stack.enter_context(socket.socket())
+    listener.bind((IP, 0))
+    listener.listen()
+
+    def forward(src, dst):
+        pending = queue.Queue(64)
+
+        def consume():
+            while True:
+                deadline, data = pending.get()
+                time.sleep(max(0, deadline - time.monotonic()))
+                try:
+                    if not data:
+                        dst.shutdown(socket.SHUT_WR)
+                    else:
+                        dst.sendall(data)
+                except OSError:
+                    pass
+                if not data:
+                    return
+
+        thread(consume)
+        try:
+            while data := src.recv(65536):
+                pending.put((time.monotonic() + delay, data))
+        except OSError:
+            pass
+        finally:
+            pending.put((time.monotonic() + delay, b""))
+
+    def serve():
+        while True:
+            try:
+                client, _ = listener.accept()
+                upstream = socket.create_connection((IP, server_port))
+            except OSError:
+                return
+            for source, dest in ((client, upstream), (upstream, client)):
+                dest.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                thread(forward, source, dest)
+
+    thread(serve)
+    return listener.getsockname()[1]
+
+
 def attach(tmp, proc, fd):
     path = tmp / "tun.sock"
     deadline = time.monotonic() + 10
@@ -90,7 +141,7 @@ def run(tmp, stack):
     fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH", b"lvpn", 0x1001))
     ip("addr", "add", "10.77.0.2/24", "dev", "lvpn")
     ip("-6", "addr", "add", "fd77:1975::2/64", "dev", "lvpn", "nodad")
-    ip("link", "set", "dev", "lvpn", "mtu", "1500", "up")
+    ip("link", "set", "dev", "lvpn", "mtu", os.getenv("LYRIS_TEST_MTU", "8192"), "up")
     ip("route", "add", "198.18.0.0/15", "dev", "lvpn")
     ip("-6", "route", "add", "2001:2::/48", "dev", "lvpn")
     _, stream = bind(stack, socket.SOCK_STREAM)
@@ -102,6 +153,13 @@ def run(tmp, stack):
     packets, packet = bind(stack)
     thread(udp_fixture, packets, [], False)
     node, logs, _ = node_fixture(tmp, stack, "vpn")
+    if mode := os.environ.get("LYRIS_VPN_TRANSPORT"):
+        assert mode in ("tcp", "quic", "auto")
+        node["transport"] = mode
+    if delay := int(os.environ.get("LYRIS_TEST_RTT", 0)):
+        assert node["transport"] == "tcp"
+        front = delayed_link(stack, int(node["addr"].split(":")[-1]), delay)
+        node["addr"] = f"{IP}:{front}"
     mixed = port()
     save(
         tmp / "client.json",
@@ -146,6 +204,27 @@ def run(tmp, stack):
                 response, remote = s.recvfrom(2048)
                 assert response == data and remote[:2] == (fake, packet)
         cli("network", "control.sock", cwd=tmp)
+    if os.getenv("LYRIS_VPN_BENCH") == "1":
+        # Each sample uses the real TUN and an authenticated tunnel. Exclude
+        # DNS and connection setup from bulk throughput. Never touch host links.
+        import statistics
+
+        fake = resolve("10.77.0.1", False)
+        first, rates = [], []
+        body = secrets.token_bytes(2 * 1024 * 1024)
+        for _ in range(5):
+            started = time.perf_counter()
+            with socket.create_connection((fake, stream), timeout=15) as s:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.sendall(b"x")
+                assert s.recv(1) == b"x"
+                first.append((time.perf_counter() - started) * 1000)
+                started = time.perf_counter()
+                s.sendall(body)
+                assert s.makefile("rb").read(len(body)) == body
+                rates.append(len(body) * 8 / (time.perf_counter() - started) / 1e6)
+        print("TUN", node["transport"], "added payload RTT ms", delay, "first byte ms", round(statistics.median(first), 2),
+              "echo Mbit/s", round(statistics.median(rates), 2), flush=True)
     assert logs
     cli("stop", "control.sock", cwd=tmp)
     assert proc.wait(7) == 0
@@ -172,5 +251,5 @@ if __name__ == "__main__":
             ],
             env={**os.environ, "LYRIS_PARENT_NET": os.readlink("/proc/self/ns/net")},
             check=True,
-            timeout=90,
+            timeout=180,
         )

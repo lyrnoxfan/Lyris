@@ -46,6 +46,18 @@ class ScreenTest {
         bitmap.recycle()
     }
 
+    @Test fun noticesCanBeDismissedWithoutWaiting() {
+        ui.waitUntil(30_000) { ui.onAllNodesWithText("Proxy nodes").fetchSemanticsNodes().isNotEmpty() }
+        val model = ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java] }
+        ui.runOnIdle { model.message("提示", "First message") }
+        ui.onNodeWithText("First message").assertExists()
+        ui.runOnIdle { model.message("重试", "Retry message") }
+        ui.onNodeWithText("Retry message").assertExists()
+        ui.onNodeWithText("First message").assertDoesNotExist()
+        ui.onNodeWithContentDescription("Dismiss message").performClick()
+        ui.onNodeWithText("Retry message").assertDoesNotExist()
+    }
+
     @Test fun firstRunNavigationAndLifecycle() {
         ui.waitUntil(30_000) { ui.onAllNodesWithText("Proxy nodes").fetchSemanticsNodes().isNotEmpty() }
         capture("home")

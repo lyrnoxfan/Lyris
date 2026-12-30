@@ -237,6 +237,21 @@ pub fn manage(action: &str, user: &str, dir: &Path, qr_path: Option<&Path>) -> R
     lock.sync_all()?;
     Ok(())
 }
+pub fn compact_link(dir: &Path, node: &Node) -> Result<String> {
+    let token = encode(rand::random::<[u8; 32]>());
+    let uri = crate::compact::encode(node, &token)?;
+    let mut node = node.clone();
+    node.transport = "tcp".into();
+    private(
+        &dir.join(digest(token)),
+        &Grant {
+            expires: OffsetDateTime::now_utc().unix_timestamp() + 600,
+            node,
+        },
+    )?;
+    Ok(uri)
+}
+
 pub fn redeem(dir: &str, token: &str) -> Result<Node> {
     ensure!(token.len() == 43, "invalid token");
     let file = Path::new(dir).join(digest(token));
@@ -266,7 +281,10 @@ fn roots(ca: &str) -> Result<rustls::RootCertStore> {
     Ok(r)
 }
 pub fn server_tls(c: &Server, enroll: bool) -> Result<rustls::ServerConfig> {
-    let (chain, key) = identity(&c.cert, &c.key)?;
+    let (mut chain, key) = identity(&c.cert, &c.key)?;
+    if enroll {
+        chain.push(CertificateDer::from(decode(&c.ca)?));
+    }
     let b = rustls::ServerConfig::builder_with_provider(lyris::crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?;
     let mut tls = if enroll {

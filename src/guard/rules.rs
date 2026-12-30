@@ -8,7 +8,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
     time::Duration,
 };
 #[derive(Serialize, Deserialize)]
@@ -99,13 +99,26 @@ pub(super) async fn wait_until_free(uid: u32) -> Result<()> {
     .context("another guard is running")?;
     Ok(())
 }
-fn tool(program: &str, args: &str) -> Result<String> {
+fn program_path(program: &str) -> String {
     let dir = if cfg!(target_os = "android") {
         "/system/bin"
     } else {
         "/usr/sbin"
     };
-    let output = Command::new(format!("{dir}/{program}"))
+    format!("{dir}/{program}")
+}
+fn tool(program: &str, args: &str) -> Result<String> {
+    // Some Android iproute2 builds omit -N. Only retry read-only inventory
+    // queries. The same exact ownership checks still gate every deletion.
+    match invoke(program, args) {
+        Err(_) if program == "ip" && args.contains(" -N ") && args.contains(" show") => {
+            invoke(program, &args.replace(" -N ", " "))
+        }
+        r => r,
+    }
+}
+fn invoke(program: &str, args: &str) -> Result<String> {
+    let output = Command::new(program_path(program))
         .args(args.split_ascii_whitespace())
         .output()?;
     if !output.status.success() {
@@ -133,11 +146,50 @@ fn families(v6: Option<u16>) -> impl Iterator<Item = bool> {
         .into_iter()
         .filter(move |six| !*six || v6.is_some())
 }
+// Never flush mangle or a whole chain. Apply one COMMIT containing only
+// exact tagged operations. Fallback to individual commands on older ROMs.
+fn transaction(six: bool, entries: &[String]) -> Result<()> {
+    let path = program_path(&format!("{}-restore", xt(six)));
+    let mut child = Command::new(path)
+        .args(["-w", "2", "--noflush"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let batch = format!("*mangle\n{}\nCOMMIT\n", entries.join("\n"));
+    let written = child
+        .stdin
+        .take()
+        .context("no restore input")?
+        .write_all(batch.as_bytes());
+    let status = child.wait()?;
+    written?;
+    ensure!(status.success(), "mangle transaction failed");
+    Ok(())
+}
+
+fn tunnel_conflict(line: &str) -> bool {
+    let Some((_, device)) = line.split_once(": ") else {
+        return false;
+    };
+    let Some((name, flags)) = device.split_once(": ") else {
+        return false;
+    };
+    let name = name.split('@').next().unwrap_or_default();
+    // Linux can expose its dormant IP-in-IP fallback device even when
+    // no VPN exists. Do not confuse it with a live tun0 or WireGuard.
+    if name == "tunl0"
+        && flags.contains("state DOWN")
+        && !flags.split(['<', '>', ',']).any(|f| f == "UP")
+    {
+        return false;
+    }
+    name.starts_with("tun") || name.starts_with("wg")
+}
+
 pub(super) fn check_tunnel() -> Result<()> {
     ensure!(
-        !tool("ip", "link show")?
-            .lines()
-            .any(|l| l.contains(": tun") || l.contains(": wg")),
+        !tool("ip", "link show")?.lines().any(tunnel_conflict),
         "VPN or tunnel interface active"
     );
     Ok(())
@@ -246,8 +298,16 @@ impl Plan {
         routes.lines().any(|line| {
             let fields: Vec<_> = line.split_ascii_whitespace().collect();
             // RTN_LOCAL is printed as 2 with ip -N. Some builds still print "local".
-            matches!(&*fields, ["2" | "local", "default", "dev", "lo", ..])
-                && fields.windows(2).any(|v| v == ["table", &*table])
+            matches!(
+                &*fields,
+                [
+                    "2" | "local",
+                    "default" | "0.0.0.0/0" | "::/0",
+                    "dev",
+                    "lo",
+                    ..
+                ]
+            ) && fields.windows(2).any(|v| v == ["table", &*table])
                 && fields.windows(2).any(|v| v == ["proto", "242"])
         })
     }
@@ -340,8 +400,11 @@ pub(super) fn apply(l: &Lease) -> Result<()> {
     let p = &l.plan;
     let (out, pre) = p.chains();
     for six in families(p.v6) {
-        for entry in p.entries(six, if six { p.v6.unwrap() } else { p.v4 }) {
-            tool(xt(six), &format!("-w 2 -t mangle {entry}"))?;
+        let entries = p.entries(six, if six { p.v6.unwrap() } else { p.v4 });
+        if transaction(six, &entries).is_err() {
+            for entry in entries {
+                tool(xt(six), &format!("-w 2 -t mangle {entry}"))?;
+            }
         }
         for route in p.route(six, "add") {
             tool("ip", &route)?;
@@ -400,11 +463,16 @@ fn remove(uid: u32) -> Result<()> {
         // entries during the lease. Delete our exact entries in reverse order.
         // -X only succeeds for an empty, unreferenced chain.
         let port = if six { p.v6.unwrap() } else { p.v4 };
-        for entry in p.entries(six, port).into_iter().rev() {
-            if let Some(rule) = entry.strip_prefix("-A ") {
-                let _ = call(&format!("-D {rule}"));
-            } else if let Some(chain) = entry.strip_prefix("-N ") {
-                let _ = call(&format!("-X {chain}"));
+        let entries: Vec<_> = p
+            .entries(six, port)
+            .into_iter()
+            .rev()
+            .map(|entry| entry.replacen("-A ", "-D ", 1).replacen("-N ", "-X ", 1))
+            .collect();
+        if transaction(six, &entries).is_err() {
+            // A partial install can leave just a subset of the expected rules.
+            for entry in entries {
+                let _ = call(&entry);
             }
         }
         failed |= call("-S").map_or(true, |s| s.contains(&out) || s.contains(&pre));
@@ -457,6 +525,21 @@ pub fn watch(uid: u32, tag: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_fallback_is_not_an_active_vpn() {
+        assert!(!tunnel_conflict(
+            "2: tunl0@NONE: <NOARP> mtu 1480 state DOWN mode DEFAULT"
+        ));
+        assert!(tunnel_conflict(
+            "2: tunl0@NONE: <UP,NOARP> mtu 1480 state UNKNOWN"
+        ));
+        assert!(tunnel_conflict(
+            "3: tun0: <UP,POINTOPOINT> mtu 1500 state UNKNOWN"
+        ));
+        assert!(tunnel_conflict("4: wg0: <UP> mtu 1400 state UNKNOWN"));
+        assert!(!tunnel_conflict("5: wlan0: <UP> mtu 1500 state UP"));
+    }
     #[cfg(target_os = "linux")]
     async fn check_ipv6(
         p: &Plan,

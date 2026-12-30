@@ -466,7 +466,7 @@ private const val CHAINS = "\u0000"
                 }
                 items(shown, key = { "node/" + it.name }) { n ->
                     val selected = p.mode != "direct" && p.chain == null && n === p.nodes.firstOrNull()
-                    ProxyRow(n.name, n.address, label(n.transport), selected,
+                    ProxyRow(n.name, n.address, if (n.transport == "quic") "UDP · QUIC" else label(n.transport), selected,
                         groupLabel = if (activeGroup == null && groups.size > 1) n.group else "",
                         probeMs = probes[n.name],
                         picking = check.isNotEmpty(), checked = n.name in check,
@@ -525,7 +525,7 @@ private const val CHAINS = "\u0000"
         var address by remember { mutableStateOf(n.address) }
         var groupName by remember { mutableStateOf(n.group) }
         var tls by remember { mutableStateOf(n.serverName) }
-        var transport by remember { mutableStateOf(n.transport) }
+        var transport by remember(n.name) { mutableStateOf(n.transport) }
         val candidate = remember(n, name, address, groupName, tls, transport, p) {
             runCatching {
                 p.edited(n.name, n.edited(name.trim(), address.trim(), transport, groupName.trim(), tls.trim()))
@@ -540,7 +540,14 @@ private const val CHAINS = "\u0000"
             OutlinedTextField(groupName, { if (it.length <= 64) groupName = it }, Modifier.fillMaxWidth(), label = { Text(t("分组", "Group")) }, singleLine = true)
             OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), label = { Text(t("地址和端口", "Host and port")) }, singleLine = true)
             OutlinedTextField(tls, { tls = it }, Modifier.fillMaxWidth(), label = { Text(t("TLS 验证名称", "TLS server name")) }, singleLine = true)
-            Choices(listOf("quic", "tcp", "auto"), transport) { transport = it }
+            Subhead(t("传输方式", "Transport"))
+            Choices(listOf("tcp", "quic", "auto"), transport,
+                caption = { if (it == "quic") "UDP · QUIC" else label(it) }) { transport = it }
+            Hint(when (transport) {
+                "tcp" -> t("TLS 1.3 · TCP 隧道，适合 UDP 受限的网络", "TLS 1.3 over TCP for networks with restricted UDP")
+                "quic" -> t("QUIC 使用 UDP，支持多路复用", "QUIC multiplexes streams over UDP")
+                else -> t("先尝试 QUIC，连接超时后再用 TCP", "Try QUIC first, then TCP on timeout")
+            })
             if (candidate == null) {
                 Hint(t("请检查名称（不可重复或保留名）、地址端口和 TLS 名称。", "Check name uniqueness, host:port format and TLS server name."), true)
             } else {
@@ -638,7 +645,7 @@ private const val CHAINS = "\u0000"
                     val uri = java.net.URI(input)
                     require(input.length <= 4096 && uri.scheme == "https" && uri.userInfo == null && uri.fragment == null)
                     uri.host
-                } else if (input.trim().startsWith(INVITE_URI)) invitationAddress(input.trim())
+                } else if (isInvitation(input.trim())) invitationAddress(input.trim())
                 else {
                     val list = parseNodes(input)
                     list.joinToString("\n") { it.name + "  " + it.address }
@@ -678,7 +685,7 @@ private const val CHAINS = "\u0000"
         OutlinedTextField(group, { if (it.length <= 64) group = it }, Modifier.fillMaxWidth(),
             label = { Text(t("分组（可选）", "Group (optional)")) }, singleLine = true)
         if (!preview.isNullOrBlank()) {
-            if (!subscription && !input.trim().startsWith(INVITE_URI)) {
+            if (!subscription && !isInvitation(input.trim())) {
                 val count = preview.count { it == '\n' } + 1
                 Subhead(t("将导入 $count 个节点", "$count nodes to import"))
             }
@@ -687,7 +694,7 @@ private const val CHAINS = "\u0000"
         else if (value.isNotBlank() && prepared?.first == value) Hint(t("无法识别此格式", "Unrecognized format"), true)
         Hint(t("仅导入节点。同名凭据会被替换，留空可保留原分组。",
             "Imports nodes only. Matching credentials are replaced. Leave the group blank to keep existing groups."))
-        if (!subscription && input.trim().startsWith(INVITE_URI)) {
+        if (!subscription && isInvitation(input.trim())) {
             Hint(t("确认后将连接上方服务器领取凭据。", "Confirmation contacts the server above to enroll."))
         }
         Row(Modifier.fillMaxWidth().toggleable(accepted, role = Role.Checkbox) { accepted = it },

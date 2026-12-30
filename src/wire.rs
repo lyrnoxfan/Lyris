@@ -103,8 +103,17 @@ pub async fn read(r: &mut (impl AsyncRead + Unpin), max: usize) -> Result<Vec<u8
 }
 pub async fn write(w: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
     ensure!(data.len() <= 65535, "oversized frame");
-    w.write_u32(data.len() as u32).await?;
-    w.write_all(data).await?;
+    // One small frame should not turn into two TLS records or two
+    // independent TCP writes separated by a delayed acknowledgement.
+    if data.len() <= 512 {
+        let mut buf = [0; 516];
+        buf[..4].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        buf[4..4 + data.len()].copy_from_slice(data);
+        w.write_all(&buf[..4 + data.len()]).await?;
+    } else {
+        w.write_u32(data.len() as u32).await?;
+        w.write_all(data).await?;
+    }
     w.flush().await?;
     Ok(())
 }
@@ -116,6 +125,9 @@ pub async fn get<T: serde::de::DeserializeOwned>(r: &mut (impl AsyncRead + Unpin
 }
 pub async fn request(s: &mut Stream, req: Request) -> Result<Reply> {
     send(s, &req).await?;
+    reply(s).await
+}
+pub async fn reply(s: &mut Stream) -> Result<Reply> {
     let reply: Reply = get(s).await?;
     ensure!(
         reply.code == 0,

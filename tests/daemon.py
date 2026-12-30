@@ -150,12 +150,19 @@ def main():
     DIR.chmod(0o700)
     run(*launch, data=b" " * (1048576 + 1), ok=False)
     # An unprivileged child must reject attempts to select other control paths.
-    run(*launch, data=json.dumps({**config, "control": "/tmp/other.sock"}).encode())
-    time.sleep(0.6)
+    failed = run(*launch, data=json.dumps({**config, "control": "/tmp/other.sock"}).encode(), ok=False)
+    assert failed.strip() == b"guard_core", "missing child exit report"
     assert not JOURNAL.exists() and not Path("/tmp/other.sock").exists()
     pid, parent = start()
     run(*launch, data=body, ok=False)
     assert status()
+    before = JOURNAL.read_bytes()
+    for delta, expected in [({"control":"/tmp/other.sock"},False), ({"max_connections":7},False), ({"preset":"power"},True)]:
+        reply = run(sys.executable, "-B", __file__, "--apply", uid=APP,
+                    data=json.dumps({**config, **delta}).encode())
+        assert (json.loads(reply).get("ok") is True) == expected
+        assert status() and peer(CONTROL)[0] == pid and JOURNAL.read_bytes() == before
+    print("PASS same-UID Root profile change, rejection and stable daemon/rules",flush=True)
     cold_origin()
     # A genuine OUTPUT path without SO_MARK. Default capture includes ordinary
     # apps and exempts Lyris. The veth has no external network or DNS server.
@@ -368,7 +375,7 @@ def container():
                 (Path("/usr/lib") / python.name / "lib-dynload").glob("_ssl.*.so")
             )
             stage(ssl_ext, str(ssl_ext).lstrip("/"))
-            for tool in ("ip", "iptables-legacy"):
+            for tool in ("ip", "iptables-legacy", "iptables-legacy-restore"):
                 stage("/usr/sbin/" + tool, "usr/sbin/" + tool)
             for p in libs:
                 tar.add(p, arcname="usr/lib/" + p.parent.name + "/" + p.name)
@@ -414,6 +421,12 @@ def container():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--worker"]:
         main()
+    elif sys.argv[1:] == ["--apply"]:
+        body = sys.stdin.buffer.read()
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.connect(str(CONTROL))
+            conn.sendall(b"apply\n" + struct.pack("!I",len(body)) + body)
+            print(conn.makefile("rb").readline().decode().strip())
     elif sys.argv[1:2] == ["--first"]:
         first_request()
     elif sys.argv[1:] in (["--dns"], ["--bypass"]):
