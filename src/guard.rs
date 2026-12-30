@@ -67,6 +67,10 @@ pub async fn run(opt: Options) -> Result<()> {
     );
     let opt = Arc::new(opt);
     let mut session = opt.connect().await?;
+    session.write_u8(1).await?;
+    let response = timeout(SETUP, session.read_u8()).await??;
+    ensure!((1..=2).contains(&response), "guard handshake failed");
+    let verify_uid = response == 2 || !opt.include.is_empty() || !opt.exclude.is_empty();
     let (tcp4, udp4) = sockets::listen(false)?;
     let port4 = tcp4.local_addr()?.port();
     let six = if opt.ipv4_only {
@@ -80,28 +84,44 @@ pub async fn run(opt: Options) -> Result<()> {
         .transpose()?;
     let lock = rules::prepare(&opt, port4, port6)?;
     let mut watchdog = Command::new(std::env::current_exe()?)
-        .args(["watch", &opt.uid.to_string()])
+        .args(["watch", &opt.uid.to_string(), &lock.tag().to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()?;
-    let result=async{
- rules::apply(&lock)?;
- session.write_u8(1).await?;
- let limit=Arc::new(Semaphore::new(256));
- let v6=async{
- if let Some((t,u))=six{tokio::select!{r=tcp_loop(t,opt.clone(),limit.clone())=>r,r=sockets::udp_loop(u,opt.clone(),limit.clone())=>r}}
- else{std::future::pending::<Result<()>>().await}
- };
- tokio::select!{
- _=crate::shutdown()=>Ok(()),
- _=session.read_u8()=>Ok(()),
- r=tcp_loop(tcp4,opt.clone(),limit.clone())=>r,
- r=sockets::udp_loop(udp4,opt.clone(),limit.clone())=>r,
- r=v6=>r,
- _=async{while watchdog.try_wait().ok().flatten().is_none()&&!rules::stopping(opt.uid){tokio::time::sleep(Duration::from_secs(2)).await;}}=>bail!("supervisor stopped")
- }
- }.await;
+    let result = async {
+        rules::apply(&lock)?;
+        session.write_u8(3).await?;
+        let limit = Arc::new(Semaphore::new(256));
+        let v6 = async {
+            let Some((tcp, udp)) = six else {
+                return std::future::pending::<Result<()>>().await;
+            };
+            tokio::select! {
+                r=tcp_loop(tcp,opt.clone(),limit.clone()) => r,
+                r=sockets::udp_loop(udp,opt.clone(),limit.clone(),verify_uid) => r,
+            }
+        };
+        let supervision = async {
+            while matches!(watchdog.try_wait(), Ok(None)) && !rules::stopping(opt.uid) {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        };
+        tokio::select! {
+            _=crate::shutdown()=>Ok(()),
+            _=session.read_u8()=>Ok(()),
+            r=tcp_loop(tcp4,opt.clone(),limit.clone())=>r,
+            r=sockets::udp_loop(udp4,opt.clone(),limit.clone(),verify_uid)=>r,
+            r=v6=>r,
+            _=supervision=>bail!("supervisor stopped"),
+        }
+    }
+    .await;
     let cleanup = rules::cleanup(&lock);
+    if cleanup.is_ok()
+        && let Some(channel) = watchdog.stdin.as_mut()
+    {
+        let _ = std::io::Write::write_all(channel, &[1]);
+    }
     drop(lock);
     drop(watchdog.stdin.take());
     let _ = watchdog.wait();
@@ -155,52 +175,76 @@ pub async fn serve(path: &str, state: State) -> Result<()> {
     let mut workers = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-        incoming=listener.0.accept()=>{
-        let (mut local,_)=incoming?;
-        if local.peer_cred()?.uid()!=0{continue}
-        let app=state.borrow().clone();
-        let Ok(slot)=app.limit.clone().try_acquire_owned()else{continue};
-        workers.spawn(async move{
-        let _slot=slot;
-        match timeout(SETUP,local.read_u8()).await??{
-        1=>{
-        if app.stats.transparent.swap(true,Relaxed){bail!("duplicate guard");}
-        let _=local.read_u8().await;
-        app.stats.transparent.store(false,Relaxed);
-        },
-        2=>{
-        let origin:Origin=timeout(SETUP,wire::get(&mut local)).await??;
-        let t=Target::new(origin.dest.ip().to_string(),origin.dest.port())?;
-        if origin.uid.is_none()&&app.cfg.rules.iter().any(|r|r.uid.is_some()||r.package.is_some()){bail!("UID unknown for application-specific policy");}
-        match (origin.udp,t.port){
-        (false,53)=>app.dns_tcp(Box::new(local)).await?,
-        (true,53)=>loop{
-        let q=timeout(IDLE,wire::read(&mut local,65535)).await??;
-        let answer=timeout(SETUP,app.dns.query_udp(&q)).await??;
-        wire::write(&mut local,&answer).await?;
-        },
-        (false,_)=>{
-        let (up,_live)=timeout(SETUP*2,app.tcp(t,"tproxy",origin.uid)).await??;
-        server::transfer(Box::new(local),up,&app.stats).await?;
-        },
-        (true,_)=>{
-        let (mut up,_live)=timeout(SETUP*2,app.udp(t,"tproxy",origin.uid)).await??;
-        let mut down=Packet::framed(Box::new(local));
-        let(mut a,mut b)=(vec![0;65535],vec![0;65535]);
-        loop{tokio::select!{
-        n=up.recv(&mut a)=>{let n=n?;down.send(&a[..n]).await?;app.stats.rx.fetch_add(n as u64,Relaxed);},
-        n=down.recv(&mut b)=>{let n=n?;up.send(&b[..n]).await?;app.stats.tx.fetch_add(n as u64,Relaxed);},
-        _=tokio::time::sleep(IDLE)=>break
-        }}
+            incoming = listener.0.accept() => {
+                let (local,_) = incoming?;
+                if local.peer_cred()?.uid()!=0 {continue}
+                let app=state.borrow().clone();
+                // One long-lived health channel in addition to the data streams.
+                if workers.len()>app.cfg.max_connections {continue}
+                workers.spawn(handle(local,app));
+            },
+            Some(result) = workers.join_next() => {
+                if !matches!(result,Ok(Ok(()))) {tracing::debug!("guard channel closed");}
+            }
         }
+    }
+}
+
+async fn handle(mut local: UnixStream, app: Arc<crate::client::App>) -> Result<()> {
+    match timeout(SETUP, local.read_u8()).await?? {
+        1 => {
+            local
+                .write_u8(if app.router.requires_uid() { 2 } else { 1 })
+                .await?;
+            ensure!(local.read_u8().await? == 3, "missing guard readiness");
+            ensure!(
+                !app.stats.transparent.swap(true, Relaxed),
+                "duplicate guard"
+            );
+            let _ = local.read_u8().await;
+            app.stats.transparent.store(false, Relaxed);
+            return Ok(());
         }
+        2 => {}
+        _ => bail!("guard protocol"),
+    }
+    let _slot = app.limit.clone().try_acquire_owned()?;
+    let origin: Origin = timeout(SETUP, wire::get(&mut local)).await??;
+    let t = Target::new(origin.dest.ip().to_string(), origin.dest.port())?;
+    ensure!(
+        origin.uid.is_some() || !app.router.requires_uid(),
+        "unknown app identity"
+    );
+    match (origin.udp, t.port) {
+        (false, 53) => app.dns_tcp(Box::new(local)).await,
+        (true, 53) => loop {
+            let q = timeout(IDLE, wire::read(&mut local, 4096)).await??;
+            let answer = timeout(SETUP * 2, app.dns.query_udp(&q)).await??;
+            wire::write(&mut local, &answer).await?;
         },
-        _=>bail!("guard protocol"),
+        (false, _) => {
+            let (up, live) = timeout(SETUP * 2, app.tcp(t, "tproxy", origin.uid)).await??;
+            server::transfer(Box::new(local), up, &live).await
         }
-        Ok::<(),anyhow::Error>(())
-        });
-        },
-        Some(_)=workers.join_next()=>{}
+        (true, _) => {
+            let (mut up, live) = timeout(SETUP * 2, app.udp(t, "tproxy", origin.uid)).await??;
+            let mut down = Packet::framed(Box::new(local));
+            let (mut a, mut b) = (vec![0; 65535], vec![0; 65535]);
+            loop {
+                tokio::select! {
+                    n=up.recv(&mut a) => {
+                        let n=n?;
+                        down.send(&a[..n]).await?;
+                        live.received(n);
+                    },
+                    n=down.recv(&mut b) => {
+                        let n=n?;
+                        up.send(&b[..n]).await?;
+                        live.sent(n);
+                    },
+                    _=tokio::time::sleep(IDLE) => return Ok(()),
+                }
+            }
         }
     }
 }

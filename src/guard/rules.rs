@@ -15,6 +15,7 @@ use std::{
 struct Plan {
     uid: u32,
     tag: u32,
+    boot: String,
     mark: u32,
     table: u32,
     priority: u32,
@@ -28,9 +29,16 @@ pub(super) struct Lease {
     _lock: File,
     plan: Plan,
 }
+impl Lease {
+    pub(super) fn tag(&self) -> u32 {
+        self.plan.tag
+    }
+}
 fn root() -> PathBuf {
     #[cfg(test)]
-    if let Some(dir)=std::env::var_os("LYRIS_TEST_STATE"){return PathBuf::from(dir);}
+    if let Some(dir) = std::env::var_os("LYRIS_TEST_STATE") {
+        return PathBuf::from(dir);
+    }
     #[cfg(target_os = "android")]
     {
         PathBuf::from("/data/adb/lyris")
@@ -48,6 +56,16 @@ fn stop(uid: u32) -> PathBuf {
 }
 pub(super) fn stopping(uid: u32) -> bool {
     stop(uid).exists()
+}
+// Different Android users share the mangle table and policy routing space.
+fn boot_id() -> Result<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let id = id.trim();
+    ensure!(
+        id.len() == 36 && id.bytes().all(|x| x.is_ascii_hexdigit() || x == b'-'),
+        "missing boot identifier"
+    );
+    Ok(id.to_owned())
 }
 fn lock(uid: u32) -> Result<File> {
     ensure!(
@@ -67,7 +85,7 @@ fn lock(uid: u32) -> Result<File> {
         .truncate(false)
         .write(true)
         .mode(0o600)
-        .open(root().join(format!("{uid}.lock")))?)
+        .open(root().join("guard.lock"))?)
 }
 fn tool(program: &str, args: &str) -> Result<String> {
     let dir = if cfg!(target_os = "android") {
@@ -157,6 +175,7 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
     let p = Plan {
         uid: opt.uid,
         tag: rand::random(),
+        boot: boot_id()?,
         mark,
         table,
         priority,
@@ -193,7 +212,7 @@ impl Plan {
         let mark = self.mark;
         [
             format!(
-                "{family} route {op} local default dev lo table {}",
+                "{family} route {op} local default dev lo proto 242 table {}",
                 self.table
             ),
             format!(
@@ -284,6 +303,12 @@ fn remove(uid: u32) -> Result<()> {
     }
     let p: Plan = serde_json::from_reader(File::open(path(uid))?)?;
     ensure!(p.uid == uid, "ownership mismatch");
+    if p.boot != boot_id()? {
+        // iptables and policy routes are ephemeral. Never target new-boot resources.
+        fs::remove_file(path(uid))?;
+        File::open(root())?.sync_all()?;
+        return Ok(());
+    }
     let (out, pre) = p.chains();
     let mut failed = false;
     for six in families(p.v6) {
@@ -338,64 +363,179 @@ pub fn recover(uid: u32) -> Result<()> {
     }
     remove(uid)
 }
-pub fn watch(uid: u32) -> Result<()> {
+pub fn watch(uid: u32, tag: u32) -> Result<()> {
     let mut input = [0];
-    let _ = std::io::stdin().read(&mut input);
+    if std::io::stdin().read_exact(&mut input).is_ok() && input[0] == 1 {
+        return Ok(());
+    }
     let f = lock(uid)?;
-    f.lock()?;
-    remove(uid)
+    for _ in 0..40 {
+        if f.try_lock().is_ok() {
+            if path(uid).exists() {
+                let plan: Plan = serde_json::from_reader(File::open(path(uid))?)?;
+                if plan.tag == tag {
+                    return remove(uid);
+                }
+            }
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The owner still holds the lock. It may already be a new generation.
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os="linux")]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires a new user and network namespace; run scripts/test-tproxy.sh"]
     async fn namespace_interception() -> Result<()> {
         use crate::guard::sockets;
         use std::net::SocketAddr;
         use std::time::Duration;
-        use tokio::{io::{AsyncReadExt,AsyncWriteExt,Interest},net::TcpSocket,time::timeout};
-        ensure!(std::env::var_os("LYRIS_TEST_STATE").is_some(),"isolated script required");
-        ensure!(fs::read_link("/proc/1/ns/net")?!=fs::read_link("/proc/self/ns/net")?,"refuse host network namespace");
-        let snapshot=tool(xt(false),"-w 2 -t mangle -S")?;
-        let opts=Options{uid:10123,path:root(),include:vec![],exclude:vec![],lan:false,ipv4_only:true};
-        let (listener,udp)=sockets::listen(false)?;
-        let port=listener.local_addr()?.port();
-        let mut lease=prepare(&opts,port,None)?;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt, Interest},
+            net::TcpSocket,
+            time::timeout,
+        };
+        ensure!(
+            std::env::var_os("LYRIS_TEST_STATE").is_some(),
+            "isolated script required"
+        );
+        ensure!(
+            std::path::Path::new(&std::env::var("LYRIS_PARENT_NET")?)
+                != fs::read_link("/proc/self/ns/net")?,
+            "refuse host network namespace"
+        );
+        let snapshot = tool(xt(false), "-w 2 -t mangle -S")?;
+        let opts = Options {
+            uid: 10123,
+            path: root(),
+            include: vec![],
+            exclude: vec![],
+            lan: false,
+            ipv4_only: true,
+        };
+        let (listener, udp) = sockets::listen(false)?;
+        let port = listener.local_addr()?.port();
+        let mut lease = prepare(&opts, port, None)?;
+        assert!(lock(10124)?.try_lock().is_err());
         // A rootless namespace maps only uid 0. The unmapped UID must fail closed.
-        if fs::read_to_string("/proc/self/uid_map")?.split_whitespace().last()==Some("1"){
+        if fs::read_to_string("/proc/self/uid_map")?
+            .split_whitespace()
+            .last()
+            == Some("1")
+        {
             assert!(apply(&lease).is_err());
             cleanup(&lease)?;
-            assert_eq!(snapshot,tool(xt(false),"-w 2 -t mangle -S")?);
-        }else{cleanup(&lease)?;}
+            assert_eq!(snapshot, tool(xt(false), "-w 2 -t mangle -S")?);
+        } else {
+            cleanup(&lease)?;
+        }
         // Use the sole mapped UID and SO_MARK to exercise the PREROUTING path.
-        lease.plan.uid=0;
-        crate::identity::private(&path(0),&lease.plan)?;
+        lease.plan.uid = 0;
+        crate::identity::private(&path(0), &lease.plan)?;
         apply(&lease)?;
-        let mark=lease.plan.mark;
-        let to:SocketAddr="192.0.2.42:24443".parse()?;
-        let src=TcpSocket::new_v4()?;
+        let mark = lease.plan.mark;
+        let to: SocketAddr = "192.0.2.42:24443".parse()?;
+        let src = TcpSocket::new_v4()?;
+        src.bind("192.0.2.1:0".parse()?)?;
         socket2::SockRef::from(&src).set_mark(mark)?;
-        let transfer=async {
-            let mut c=src.connect(to).await?;
+        let transfer = async {
+            let mut c = src.connect(to).await?;
             c.write_all(b"TCP").await?;
-            let (mut accepted,_)=listener.accept().await?;
-            assert_eq!(accepted.local_addr()?,to);
-            let mut data=[0;3];accepted.read_exact(&mut data).await?;
-            assert_eq!(&data,b"TCP");
-            let out=tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+            let (mut accepted, _) = listener.accept().await?;
+            assert_eq!(accepted.local_addr()?, to);
+            let mut data = [0; 3];
+            accepted.read_exact(&mut data).await?;
+            assert_eq!(&data, b"TCP");
+            let out = tokio::net::UdpSocket::bind("192.0.2.1:0").await?;
             socket2::SockRef::from(&out).set_mark(mark)?;
-            out.send_to(b"UDP",to).await?;
-            let mut bytes=[0;8];
-            let (_,original,len)=udp.async_io(Interest::READABLE,||sockets::receive(&udp,&mut bytes)).await?;
-            assert_eq!(original,to);assert_eq!(&bytes[..len],b"UDP");
-            Ok::<_,anyhow::Error>(())
+            let mut bytes = [0; 8];
+            let reply = sockets::socket(false, socket2::Type::DGRAM)?;
+            reply.bind(&to.into())?;
+            let reply = tokio::net::UdpSocket::from_std(reply.into())?;
+            for round in 0..3 {
+                out.send_to(&[round], to).await?;
+                let (source, original, len) = udp
+                    .async_io(Interest::READABLE, || sockets::receive(&udp, &mut bytes))
+                    .await?;
+                assert_eq!(original, to);
+                assert_eq!(&bytes[..len], &[round]);
+                reply.send_to(&[round], source).await?;
+                let (len, remote) = out.recv_from(&mut bytes).await?;
+                assert_eq!(remote, to);
+                assert_eq!(&bytes[..len], &[round]);
+            }
+            // Now exercise the actual guard TCP, UDP and Unix socket bridge end to end.
+            // FakeIP answers are synthesized entirely in this isolated namespace.
+            use std::sync::Arc;
+            use tokio::sync::Semaphore;
+            let ipc = root().join("bridge.sock");
+            let cfg: crate::config::Client =
+                serde_json::from_str(r#"{"mode":"direct","dns":{"fake_ip":{}}}"#)?;
+            let app = crate::client::App::new(cfg, crate::stats::Stats::new())?;
+            let (_sender, state) = tokio::sync::watch::channel(app.clone());
+            let path_str = ipc.to_str().unwrap().to_owned();
+            let service = tokio::spawn(async move { crate::guard::serve(&path_str, state).await });
+            while !ipc.exists() {
+                ensure!(!service.is_finished(), "guard socket failed to start");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let bridge = Arc::new(Options {
+                path: ipc,
+                uid: 0,
+                ..opts
+            });
+            let mut health = bridge.connect().await?;
+            health.write_u8(1).await?;
+            assert_eq!(health.read_u8().await?, 1);
+            health.write_u8(3).await?;
+            let limit = Arc::new(Semaphore::new(16));
+            let tcp_task = tokio::spawn(crate::guard::tcp_loop(
+                listener,
+                bridge.clone(),
+                limit.clone(),
+            ));
+            let udp_task = tokio::spawn(sockets::udp_loop(udp, bridge, limit, true));
+            let dns: SocketAddr = "192.0.2.53:53".parse()?;
+            let query=b"\x51\x32\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04echo\x04test\x00\x00\x01\x00\x01";
+            let tcp = TcpSocket::new_v4()?;
+            tcp.bind("192.0.2.1:0".parse()?)?;
+            socket2::SockRef::from(&tcp).set_mark(mark)?;
+            let mut stream = tcp.connect(dns).await?;
+            stream.write_u16(query.len() as u16).await?;
+            stream.write_all(query).await?;
+            let mut answer = vec![0; stream.read_u16().await? as usize];
+            stream.read_exact(&mut answer).await?;
+            assert_eq!(&answer[..2], &query[..2]);
+            assert_eq!(answer[7], 1);
+            assert_eq!(answer[answer.len() - 4], 198);
+            let mut buffer = [0; 512];
+            for _ in 0..3 {
+                out.send_to(query, dns).await?;
+                let (n, remote) = out.recv_from(&mut buffer).await?;
+                assert_eq!(remote, dns);
+                assert_eq!(&buffer[..2], &query[..2]);
+                assert_eq!(buffer[7], 1);
+                assert_eq!(&buffer[n - 4..n], &answer[answer.len() - 4..]);
+            }
+            assert!(app.stats.snapshot()["transparent"].as_bool().unwrap());
+            drop(health);
+            while app.stats.snapshot()["transparent"].as_bool().unwrap() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for worker in [tcp_task, udp_task, service] {
+                worker.abort();
+                let _ = worker.await;
+            }
+            Ok::<_, anyhow::Error>(())
         };
-        let result=timeout(Duration::from_secs(5),transfer).await;
+        let result = timeout(Duration::from_secs(5), transfer).await;
         cleanup(&lease)?;
         cleanup(&lease)?;
-        assert_eq!(snapshot,tool(xt(false),"-w 2 -t mangle -S")?);
+        assert_eq!(snapshot, tool(xt(false), "-w 2 -t mangle -S")?);
         result??;
         Ok(())
     }
@@ -404,6 +544,7 @@ mod tests {
         let plan = Plan {
             uid: 10101,
             tag: 5,
+            boot: "test".into(),
             priority: 9060,
             mark: 1 << 25,
             table: 28400,

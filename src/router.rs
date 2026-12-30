@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Rule {
     pub name: Option<String>,
@@ -38,7 +38,7 @@ pub struct Rule {
     pub outbound: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Port {
     Single(u16),
@@ -74,6 +74,7 @@ pub struct Decision {
 
 pub struct Router {
     requires_uid: bool,
+    requires_package: bool,
     forced: Option<&'static str>,
     rules: Vec<Predicate>,
 }
@@ -143,6 +144,7 @@ impl Sites {
 
 struct Compiler<'a> {
     requires_uid: bool,
+    requires_package: bool,
     dir: &'a Path,
     count: usize,
     byte_budget: u64,
@@ -176,6 +178,7 @@ impl Compiler<'_> {
     fn compile(&mut self, mut rule: Rule, depth: usize) -> Result<Predicate> {
         // This path is shared by every nested predicate, including predicates
         // loaded from rule files. Compute the policy requirement once per load.
+        self.requires_package |= rule.package.is_some();
         self.requires_uid |= rule.uid.is_some() || rule.package.is_some();
         self.count += 1;
         ensure!(depth <= 12 && self.count <= 32768, "routing tree too large");
@@ -348,6 +351,7 @@ impl Router {
         };
         let mut compiler = Compiler {
             requires_uid: false,
+            requires_package: false,
             dir,
             count: 0,
             byte_budget: 96 << 20,
@@ -359,6 +363,7 @@ impl Router {
         Ok(Self {
             forced,
             rules: compiler.group(rules, 0)?,
+            requires_package: forced.is_none() && compiler.requires_package,
             requires_uid: forced.is_none() && compiler.requires_uid,
         })
     }
@@ -380,6 +385,16 @@ impl Router {
     /// Protocol and previously selected outbound are explicit context. Inferring
     /// application protocols from a port can misroute encrypted traffic.
     pub fn explain_with(&self, flow: &Flow<'_>, protocol: &str, via: Option<&str>) -> Decision {
+        if flow.inbound == "tproxy"
+            && ((self.requires_uid && flow.uid.is_none())
+                || (self.requires_package && flow.package.is_none()))
+        {
+            return Decision {
+                outbound: "block".into(),
+                rule_index: None,
+                reason: "missing application identity".into(),
+            };
+        }
         if let Some(outbound) = self.forced {
             return Decision {
                 outbound: outbound.into(),
@@ -486,11 +501,14 @@ mod tests {
         f.network = "udp";
         assert_eq!(r.explain_with(&f, "tls", Some("relay")).outbound, "proxy");
         f.network = "tcp";
+        // A missing application identity is denied before a negated predicate
+        // or the default proxy route can accidentally authorize it.
         f.package = None;
-        assert_eq!(r.explain_with(&f, "tls", Some("relay")).outbound, "proxy");
+        assert_eq!(r.explain(&f).reason, "missing application identity");
+        assert_eq!(r.explain_with(&f, "tls", Some("relay")).outbound, "block");
         f.package = Some("org.example.app");
         f.uid = None;
-        assert_eq!(r.explain_with(&f, "tls", Some("relay")).outbound, "proxy");
+        assert_eq!(r.explain_with(&f, "tls", Some("relay")).outbound, "block");
     }
 
     #[test]

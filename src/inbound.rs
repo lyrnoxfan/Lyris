@@ -1,4 +1,5 @@
 //! Loopback-only mixed proxy. Never consume TLS application bytes while parsing CONNECT.
+use crate::tunnel::Queued;
 use crate::{
     client::App,
     server,
@@ -9,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::Arc,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -140,7 +141,7 @@ pub async fn mixed(mut sock: TcpStream, app: Arc<App>) -> Result<()> {
     match incoming {
         Incoming::Udp(port) => udp_associate(sock, app, port).await,
         Incoming::Tcp(t, header, kind) => {
-            let Ok(Ok((mut upstream, _live))) = timeout(SETUP * 2, app.tcp(t, kind, None)).await
+            let Ok(Ok((mut upstream, live))) = timeout(SETUP * 2, app.tcp(t, kind, None)).await
             else {
                 if kind == "socks5" {
                     sock.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?
@@ -156,9 +157,9 @@ pub async fn mixed(mut sock: TcpStream, app: Arc<App>) -> Result<()> {
                     .await?
             } else {
                 upstream.write_all(&header).await?;
-                app.stats.tx.fetch_add(header.len() as u64, Relaxed);
+                live.sent(header.len());
             }
-            server::transfer(Box::new(sock), upstream, &app.stats).await
+            server::transfer(Box::new(sock), upstream, &live).await
         }
     }
 }
@@ -169,7 +170,7 @@ async fn udp_associate(mut control: TcpStream, app: Arc<App>, port: u16) -> Resu
     control.write_all(&[5, 0, 0]).await?;
     control.write_all(&reply).await?;
     let mut buf = vec![0; 65535];
-    let mut targets: HashMap<Target, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut targets: HashMap<Target, mpsc::Sender<Queued>> = HashMap::new();
     let mut addr = if port == 0 {
         None
     } else {
@@ -188,21 +189,23 @@ async fn udp_associate(mut control: TcpStream, app: Arc<App>, port: u16) -> Resu
         if !targets.contains_key(&dest){
         if targets.len()>=64{continue}
         let Ok(slot)=app.limit.clone().try_acquire_owned()else{continue};
-        let (tx,mut rx)=mpsc::channel::<Vec<u8>>(16);
+        let (tx,mut rx)=mpsc::channel::<Queued>(16);
         targets.insert(dest.clone(),tx);
         let (a,s,t)=(app.clone(),socket.clone(),dest.clone());
         tasks.spawn(async move{
-        let _slot=slot;let(mut up,_live)=timeout(SETUP*2,a.udp(t.clone(),"socks5",None)).await??;
+        let _slot=slot;let(mut up,live)=timeout(SETUP*2,a.udp(t.clone(),"socks5",None)).await??;
         let mut prefix=vec![0;3];prefix.extend(t.binary());
         let mut msg=vec![0;65535];msg[..prefix.len()].copy_from_slice(&prefix);
         loop{tokio::select!{
-        data=rx.recv()=>{let Some(data)=data else{break};up.send(&data).await?;a.stats.tx.fetch_add(data.len() as u64,Relaxed);},
-        recv=up.recv(&mut msg[prefix.len()..])=>{let len=recv?;s.send_to(&msg[..prefix.len()+len],from).await?;a.stats.rx.fetch_add(len as u64,Relaxed);},
+        data=rx.recv()=>{let Some(data)=data else{break};up.send(&data).await?;live.sent(data.len());},
+        recv=up.recv(&mut msg[prefix.len()..])=>{let len=recv?;s.send_to(&msg[..prefix.len()+len],from).await?;live.received(len);},
         _=tokio::time::sleep(IDLE)=>break
         }}Ok::<_,anyhow::Error>(())
         });
         }
-        if let Some(sender)=targets.get(&dest){let _=sender.try_send(data.to_vec());}
+        if let Some(sender)=targets.get(&dest) && !Queued::offer(sender,bytes::Bytes::copy_from_slice(data)) {
+            app.stats.queue_drops.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        }
         }
         }
     }

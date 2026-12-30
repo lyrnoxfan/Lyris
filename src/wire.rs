@@ -21,10 +21,13 @@ impl Target {
         );
         if host.parse::<IpAddr>().is_err() {
             ensure!(
-                host.trim_end_matches('.').split('.').all(|l| !l.is_empty()
-                    && l.len() <= 63
-                    && l.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')),
+                host.strip_suffix('.')
+                    .unwrap_or(&host)
+                    .split('.')
+                    .all(|l| !l.is_empty()
+                        && l.len() <= 63
+                        && l.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')),
                 "invalid hostname"
             );
         }
@@ -89,7 +92,6 @@ pub enum Request {
 #[derive(Serialize, Deserialize)]
 pub struct Reply {
     pub code: u16,
-    #[serde(default)]
     pub datagram: bool,
 }
 pub async fn read(r: &mut (impl AsyncRead + Unpin), max: usize) -> Result<Vec<u8>> {
@@ -131,8 +133,52 @@ mod tests {
             let t = Target::new(host.into(), 443).unwrap();
             assert_eq!(Target::read(&mut t.binary().as_slice()).await.unwrap(), t);
         }
+        assert!(Target::new("example.org..".into(), 80).is_err());
         assert!(Target::new("a\r\nx:123".into(), 80).is_err());
         assert!(read(&mut &[255u8; 4][..], 100).await.is_err());
         assert!(read(&mut &[0u8, 0, 0, 3, 1][..], 3).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+    use rand::{Rng, RngCore, SeedableRng};
+
+    #[tokio::test]
+    async fn mutated_control_and_address_frames() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x4c59524953);
+        let seed = br#"{"op":"tcp","target":{"host":"example.org","port":443},"hops":0}"#;
+        let mut raw = vec![0; 1024];
+        for i in 0..8192 {
+            rng.fill_bytes(&mut raw);
+            let len = if i % 2 == 0 {
+                seed.len()
+            } else {
+                rng.random_range(0..raw.len() - 4)
+            };
+            if i % 2 == 0 {
+                raw[4..4 + len].copy_from_slice(seed);
+                let pos = rng.random_range(4..len + 4);
+                raw[pos] ^= 1 << (i % 8);
+            }
+            if i % 3 != 0 {
+                raw[..4].copy_from_slice(&(len as u32).to_be_bytes());
+            }
+            let mut framed = &raw[..len + 4];
+            if let Ok(req) = get::<Request>(&mut framed).await {
+                assert!(framed.is_empty());
+                let again = serde_json::to_vec(&req).unwrap();
+                assert!(serde_json::from_slice::<Request>(&again).is_ok());
+            }
+            raw[0] = [1, 3, 4, 5][i % 4];
+            if let Ok(target) = Target::read(&mut &raw[..len + 4]).await {
+                assert!(target.port > 0 && target.host.len() <= 253);
+                assert_eq!(
+                    Target::read(&mut target.binary().as_slice()).await.unwrap(),
+                    target
+                );
+            }
+        }
     }
 }

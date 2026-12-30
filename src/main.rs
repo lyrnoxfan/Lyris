@@ -35,11 +35,21 @@ enum Command {
         #[arg(long)]
         allow_private: bool,
     },
+    /// Write a fresh server certificate and key under the same trust anchor.
+    RenewServer {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Provision, rotate or revoke an individual identity.
     Users {
         #[arg(value_parser=["add","invite","rotate","revoke","list"])]
         action: String,
         user: Option<String>,
+        /// Only for invite. Write a private SVG instead of printing the token.
+        #[arg(long)]
+        qr: Option<PathBuf>,
         #[arg(long, default_value = ".")]
         dir: PathBuf,
     },
@@ -102,6 +112,7 @@ enum Command {
     #[command(hide = true)]
     Watch {
         uid: u32,
+        tag: u32,
     },
 }
 pub async fn shutdown() {
@@ -133,7 +144,14 @@ async fn main() -> Result<()> {
             server_name,
             allow_private,
         } => identity::init(&dir, listen, addr, server_name, allow_private)?,
-        Command::Users { action, user, dir } => {
+        Command::RenewServer { dir, out } => identity::renew(&dir, &out)?,
+        Command::Users {
+            action,
+            user,
+            dir,
+            qr,
+        } => {
+            ensure!(qr.is_none() || action == "invite", "--qr requires invite");
             if action == "list" {
                 let entries: identity::Users =
                     config::read(dir.join("users.json").to_str().context("path")?)?;
@@ -141,7 +159,12 @@ async fn main() -> Result<()> {
                     println!("{u}");
                 }
             } else {
-                identity::manage(&action, &user.context("user required")?, &dir)?;
+                identity::manage(
+                    &action,
+                    &user.context("user required")?,
+                    &dir,
+                    qr.as_deref(),
+                )?;
             }
         }
         Command::Node { file, qr } => {
@@ -152,16 +175,7 @@ async fn main() -> Result<()> {
                 identity::encode(serde_json::to_vec(&cfg.nodes[0])?)
             );
             if let Some(out) = qr {
-                use std::{io::Write, os::unix::fs::OpenOptionsExt};
-                let svg = qrcode::QrCode::with_error_correction_level(&uri, qrcode::EcLevel::L)?
-                    .render::<qrcode::render::svg::Color>()
-                    .build();
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(out)?
-                    .write_all(svg.as_bytes())?;
+                identity::qr(&uri, &out)?;
             } else {
                 println!("{uri}");
             }
@@ -218,7 +232,9 @@ async fn main() -> Result<()> {
                 network: &network,
                 inbound: &inbound,
                 uid,
-                package: package.as_deref(),
+                package: package
+                    .as_deref()
+                    .or_else(|| uid.and_then(|id| c.packages.get(&id).map(String::as_str))),
             };
             let d = r.explain(&flow);
             let app = client::App::new(c, stats::Stats::new())?;
@@ -235,7 +251,7 @@ async fn main() -> Result<()> {
         }
         Command::Guard(options) => guard::run(options).await?,
         Command::Recover { uid } => guard::recover(uid)?,
-        Command::Watch { uid } => guard::watch(uid)?,
+        Command::Watch { uid, tag } => guard::watch(uid, tag)?,
     }
     Ok(())
 }

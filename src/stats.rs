@@ -12,17 +12,54 @@ pub struct Stats {
     pub tx: AtomicU64,
     pub rx: AtomicU64,
     pub rtt_ms: AtomicU64,
+    pub send_drops: AtomicU64,
+    pub queue_drops: AtomicU64,
     pub lost_packets: AtomicU64,
     pub recovered: AtomicU64,
     pub transparent: std::sync::atomic::AtomicBool,
     seq: AtomicU64,
-    flows: Mutex<BTreeMap<u64, Value>>,
+    flows: Mutex<BTreeMap<u64, Arc<Flow>>>,
     start: std::sync::OnceLock<Instant>,
 }
-pub struct Live(Arc<Stats>, u64);
+struct Flow {
+    id: u64,
+    start: Instant,
+    target: String,
+    network: String,
+    outbound: String,
+    rule: Option<usize>,
+    inbound: String,
+    uid: Option<u32>,
+    peer: std::sync::OnceLock<String>,
+    tx: AtomicU64,
+    rx: AtomicU64,
+}
+impl Flow {
+    fn snapshot(&self) -> Value {
+        json!({
+            "id":self.id, "target":self.target, "network":self.network, "outbound":self.outbound,
+            "peer":self.peer.get(), "rule":self.rule, "uid":self.uid, "inbound":self.inbound,
+            "tx":self.tx.load(Relaxed), "rx":self.rx.load(Relaxed), "age_ms":self.start.elapsed().as_millis()
+        })
+    }
+}
+pub struct Live(Arc<Stats>, Arc<Flow>);
+impl Live {
+    pub fn peer(&self, name: &str) {
+        let _ = self.1.peer.set(name.to_owned());
+    }
+    pub fn sent(&self, n: usize) {
+        self.0.tx.fetch_add(n as u64, Relaxed);
+        self.1.tx.fetch_add(n as u64, Relaxed);
+    }
+    pub fn received(&self, n: usize) {
+        self.0.rx.fetch_add(n as u64, Relaxed);
+        self.1.rx.fetch_add(n as u64, Relaxed);
+    }
+}
 impl Drop for Live {
     fn drop(&mut self) {
-        self.0.flows.lock().unwrap().remove(&self.1);
+        self.0.flows.lock().unwrap().remove(&self.1.id);
     }
 }
 impl Stats {
@@ -37,16 +74,34 @@ impl Stats {
         network: &str,
         outbound: &str,
         rule: Option<usize>,
+        inbound: &str,
+        uid: Option<u32>,
     ) -> Live {
         let id = self.seq.fetch_add(1, Relaxed);
-        self.flows.lock().unwrap().insert(
+        let flow = Arc::new(Flow {
             id,
-            json!({"id":id,"target":target,"network":network,"outbound":outbound,"rule":rule}),
-        );
-        Live(self.clone(), id)
+            start: Instant::now(),
+            target,
+            network: network.into(),
+            outbound: outbound.into(),
+            rule,
+            inbound: inbound.into(),
+            uid,
+            peer: Default::default(),
+            tx: Default::default(),
+            rx: Default::default(),
+        });
+        self.flows.lock().unwrap().insert(id, flow.clone());
+        Live(self.clone(), flow)
     }
     pub fn snapshot(&self) -> Value {
-        let flows = self.flows.lock().unwrap();
+        let (active, flows) = {
+            let flows = self.flows.lock().unwrap();
+            (
+                flows.len(),
+                flows.values().take(512).cloned().collect::<Vec<_>>(),
+            )
+        };
         let rss = std::fs::read_to_string("/proc/self/status")
             .ok()
             .and_then(|s| {
@@ -67,6 +122,33 @@ impl Stats {
                 None
             }
         };
-        json!({"version":env!("CARGO_PKG_VERSION"),"rss_kib":rss,"cpu_ms":cpu,"uptime":self.start.get_or_init(Instant::now).elapsed().as_secs(),"tx":self.tx.load(Relaxed),"rx":self.rx.load(Relaxed),"active":flows.len(),"rtt_ms":self.rtt_ms.load(Relaxed),"lost_packets":self.lost_packets.load(Relaxed),"recovered":self.recovered.load(Relaxed),"transparent":self.transparent.load(Relaxed),"connections":flows.values().take(512).collect::<Vec<_>>()})
+        json!({"version":env!("CARGO_PKG_VERSION"),"rss_kib":rss,"cpu_ms":cpu,"uptime":self.start.get_or_init(Instant::now).elapsed().as_secs(),"tx":self.tx.load(Relaxed),"rx":self.rx.load(Relaxed),"active":active,"rtt_ms":self.rtt_ms.load(Relaxed),"send_drops":self.send_drops.load(Relaxed),"queue_drops":self.queue_drops.load(Relaxed),"lost_packets":self.lost_packets.load(Relaxed),"recovered":self.recovered.load(Relaxed),"transparent":self.transparent.load(Relaxed),"connections":flows.iter().map(|f|f.snapshot()).collect::<Vec<_>>()})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tracks_until_last_byte() {
+        let stats = Stats::new();
+        let flow = stats.track(
+            "localhost:443".into(),
+            "tcp",
+            "proxy",
+            Some(0),
+            "tproxy",
+            Some(10001),
+        );
+        flow.peer("relay");
+        flow.sent(105);
+        flow.received(42);
+        let data = stats.snapshot();
+        assert_eq!(data["connections"][0]["peer"], "relay");
+        assert_eq!(data["connections"][0]["rx"], 42);
+        assert_eq!(data["connections"][0]["uid"], 10001);
+        drop(flow);
+        assert_eq!(stats.snapshot()["active"], 0);
+        assert_eq!(stats.snapshot()["tx"], 105);
     }
 }

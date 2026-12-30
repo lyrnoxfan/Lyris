@@ -69,18 +69,26 @@ impl App {
         }
         let pool = Arc::new(Pool(peers));
         let mut dns_cfg = cfg.dns.clone().unwrap_or_else(|| {
-            if cfg.mode == "direct" {
+            if cfg.mode == "direct" || cfg.nodes.is_empty() {
                 DnsConfig::default()
             } else {
                 DnsConfig::tunnel()
             }
         });
-        if cfg.mode != "direct" && dns_cfg.servers.is_empty() {
-            dns_cfg.servers = DnsConfig::tunnel().servers;
+        if cfg.mode != "direct" && !cfg.nodes.is_empty() && dns_cfg.servers.is_empty() {
+            let via = DnsConfig::tunnel();
+            dns_cfg.servers = via.servers;
+            if dns_cfg.timeout_ms == DnsConfig::default().timeout_ms {
+                dns_cfg.timeout_ms = via.timeout_ms;
+            }
         }
         for upstream in &dns_cfg.servers {
-            if let Some(via)=upstream.address.strip_prefix("lyris://") {
-                ensure!((via=="proxy"&&!cfg.nodes.is_empty())||cfg.nodes.iter().any(|n|n.name==via), "unknown DNS outbound");
+            if let Some(via) = upstream.address.strip_prefix("lyris://") {
+                ensure!(
+                    (via == "proxy" && !cfg.nodes.is_empty())
+                        || cfg.nodes.iter().any(|n| n.name == via),
+                    "unknown DNS outbound"
+                );
             }
         }
         let dns = Dns::new(dns_cfg)?.with_relay(pool.clone());
@@ -125,9 +133,14 @@ impl App {
         });
         let out = decision.outbound;
         ensure!(out != "block", "blocked");
-        let live = self
-            .stats
-            .track(t.authority(), network, &out, decision.rule_index);
+        let live = self.stats.track(
+            t.authority(),
+            network,
+            &out,
+            decision.rule_index,
+            inbound,
+            uid,
+        );
         Ok((t, out, live))
     }
     async fn direct(&self, t: &Target) -> Result<Vec<SocketAddr>> {
@@ -156,6 +169,7 @@ impl App {
         }
         for p in self.pool.candidates(&via) {
             if let Ok(Ok(stream)) = timeout(SETUP, p.tcp(t.clone(), 0)).await {
+                live.peer(&p.node.name);
                 return Ok((stream, live));
             }
         }
@@ -171,6 +185,7 @@ impl App {
         }
         for p in self.pool.candidates(&via) {
             if let Ok(Ok(sock)) = timeout(SETUP, p.udp(t.clone(), 0)).await {
+                live.peer(&p.node.name);
                 return Ok((sock, live));
             }
         }
@@ -181,7 +196,7 @@ impl App {
             let n = timeout(IDLE, conn.read_u16()).await??;
             let mut packet = vec![0; n as usize];
             timeout(SETUP, conn.read_exact(&mut packet)).await??;
-            let answer = timeout(SETUP, self.dns.query(&packet)).await??;
+            let answer = timeout(SETUP * 2, self.dns.query(&packet)).await??;
             conn.write_u16(answer.len().try_into()?).await?;
             conn.write_all(&answer).await?;
         }
@@ -198,7 +213,7 @@ async fn dns_loop(addr: SocketAddr, state: State) -> Result<()> {
         tokio::spawn(async move{let _slot=slot;let _=app.dns_tcp(Box::new(s)).await;});},
         data=udp.recv_from(&mut buf)=>{let (n,src)=data?;
         let app=state.borrow().clone();let Ok(slot)=app.limit.clone().try_acquire_owned()else{continue};
-        let(s,q)=(udp.clone(),buf[..n].to_vec());tokio::spawn(async move{let _slot=slot;if let Ok(Ok(res))=timeout(SETUP,app.dns.query_udp(&q)).await{let _=s.send_to(&res,src).await;}});
+        let(s,q)=(udp.clone(),buf[..n].to_vec());tokio::spawn(async move{let _slot=slot;if let Ok(Ok(res))=timeout(SETUP*2,app.dns.query_udp(&q)).await{let _=s.send_to(&res,src).await;}});
         }
         }
     }
@@ -245,9 +260,24 @@ pub async fn control(path: &str, cmd: &str) -> Result<()> {
 pub async fn run(file: &str) -> Result<()> {
     let stats = Stats::new();
     let initial = App::new(config::read(file)?, stats.clone())?;
-    let listener = TcpListener::bind(&initial.cfg.listen).await?;
+    // In transparent mode the only data path is the authenticated guard socket.
+    let listener = if initial.cfg.transparent {
+        None
+    } else {
+        Some(TcpListener::bind(&initial.cfg.listen).await?)
+    };
+    let accept = || async {
+        match listener.as_ref() {
+            Some(l) => l.accept().await,
+            None => std::future::pending().await,
+        }
+    };
     let local = Local::bind(&initial.cfg.control).await?;
-    let dns_addr = initial.cfg.dns_listen.clone();
+    let dns_addr = initial
+        .cfg
+        .dns_listen
+        .clone()
+        .filter(|_| !initial.cfg.transparent);
     let guard_path = initial
         .cfg
         .guard
@@ -269,16 +299,16 @@ pub async fn run(file: &str) -> Result<()> {
         }
     };
     let stop = async {
-        #[cfg(target_os="android")]
-        if file=="-" {
+        #[cfg(target_os = "android")]
+        if file == "-" {
             // Watch the parent process rather than the short-lived thread spawning it.
-            let parent=unsafe{libc::getppid()};
-            let orphan=async {
-                while parent>1 && unsafe{libc::getppid()}==parent {
+            let parent = unsafe { libc::getppid() };
+            let orphan = async {
+                while parent > 1 && unsafe { libc::getppid() } == parent {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             };
-            tokio::select!{_=orphan=>{},_=crate::shutdown()=>{}}
+            tokio::select! {_=orphan=>{},_=crate::shutdown()=>{}}
             return;
         }
         crate::shutdown().await;
@@ -290,16 +320,18 @@ pub async fn run(file: &str) -> Result<()> {
         let mut app = App::new(config::read(file)?, stats.clone())?;
         {
             let current = state.borrow();
-            Arc::get_mut(&mut app)
-                .unwrap()
-                .dns
-                .inherit_leases(&current.dns);
+            let new = Arc::get_mut(&mut app).unwrap();
+            new.dns.inherit_leases(&current.dns);
+            new.limit = current.limit.clone();
             ensure!(
                 app.cfg.listen == current.cfg.listen
                     && app.cfg.control == current.cfg.control
                     && app.cfg.dns_listen == current.cfg.dns_listen
                     && app.cfg.guard == current.cfg.guard
-                    && app.cfg.transparent == current.cfg.transparent,
+                    && app.cfg.transparent == current.cfg.transparent
+                    && (!app.cfg.transparent
+                        || app.router.requires_uid() == current.router.requires_uid())
+                    && app.cfg.max_connections == current.cfg.max_connections,
                 "restart required"
             );
         }
@@ -330,7 +362,7 @@ pub async fn run(file: &str) -> Result<()> {
         let _=timeout(Duration::from_millis(500),sock.write_all(format!("{response}\n").as_bytes())).await;
         if buf.trim()=="stop"{break;}
         },
-        req=listener.accept()=>{
+        req=accept()=>{
         let (s,_)=req?;let app=state.borrow().clone();let Ok(slot)=app.limit.clone().try_acquire_owned()else{continue};
         workers.spawn(async move{let _slot=slot;if inbound::mixed(s,app).await.is_err(){tracing::debug!("inbound ended");}});
         }

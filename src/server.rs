@@ -10,12 +10,10 @@ use lyris::{dns::Dns, fec::Settings};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
-    },
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::Duration,
 };
+use tokio::sync::watch;
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -68,7 +66,7 @@ impl Budget {
 async fn pump(
     mut src: impl io::AsyncRead + Unpin,
     mut dst: impl io::AsyncWrite + Unpin,
-    total: &AtomicU64,
+    count: impl Fn(usize),
     budget: Option<&Budget>,
 ) -> Result<()> {
     let mut buf = vec![0; 16384];
@@ -82,25 +80,46 @@ async fn pump(
             b.take(n).await;
         }
         dst.write_all(&buf[..n]).await?;
-        total.fetch_add(n as u64, Relaxed);
+        count(n);
     }
 }
 async fn copy(a: Stream, b: Stream, stats: &Stats, budget: Option<&Budget>) -> Result<()> {
     let (ar, aw) = io::split(a);
     let (br, bw) = io::split(b);
     tokio::try_join!(
-        pump(ar, bw, &stats.tx, budget),
-        pump(br, aw, &stats.rx, budget)
+        pump(
+            ar,
+            bw,
+            |n| {
+                stats.tx.fetch_add(n as u64, Relaxed);
+            },
+            budget
+        ),
+        pump(
+            br,
+            aw,
+            |n| {
+                stats.rx.fetch_add(n as u64, Relaxed);
+            },
+            budget
+        )
     )?;
     Ok(())
 }
-pub async fn transfer(a: Stream, b: Stream, stats: &Stats) -> Result<()> {
-    copy(a, b, stats, None).await
+pub async fn transfer(a: Stream, b: Stream, live: &crate::stats::Live) -> Result<()> {
+    let (ar, aw) = io::split(a);
+    let (br, bw) = io::split(b);
+    tokio::try_join!(
+        pump(ar, bw, |n| live.sent(n), None),
+        pump(br, aw, |n| live.received(n), None)
+    )?;
+    Ok(())
 }
 
 struct Account {
+    name: String,
     stats: Arc<Stats>,
-    budget: Budget,
+    budget: Arc<Budget>,
     slots: Arc<Semaphore>,
 }
 struct Service {
@@ -114,6 +133,22 @@ struct Service {
 impl Service {
     fn load(cfg: Server) -> Result<Self> {
         ensure!((1..=65536).contains(&cfg.max_connections), "invalid limit");
+        let listen = cfg.listen.parse::<SocketAddr>()?;
+        ensure!(listen.port() != 0, "invalid server port");
+        if let Some(next) = &cfg.next {
+            let target = Target::parse(&next.addr)?;
+            ensure!(
+                next.addr != cfg.listen
+                    && !(listen.ip().is_unspecified()
+                        && target.port == listen.port()
+                        && (target
+                            .host
+                            .parse::<IpAddr>()
+                            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+                            || target.host == "localhost")),
+                "relay loop"
+            );
+        }
         let users: Users = config::read(&cfg.users)?;
         let settings = Settings::new(&cfg.preset, cfg.custom.clone())?;
         let next = cfg
@@ -122,7 +157,7 @@ impl Service {
             .map(|n| Peer::new(n, settings.clone(), Stats::new()))
             .transpose()?;
         let mut accounts = HashMap::new();
-        for (_, fingerprint) in users {
+        for (name, fingerprint) in users {
             ensure!(
                 identity::decode(&fingerprint)?.len() == 32,
                 "invalid fingerprint"
@@ -130,16 +165,25 @@ impl Service {
             accounts.insert(
                 fingerprint,
                 Arc::new(Account {
+                    name,
                     stats: Stats::new(),
-                    budget: Budget {
+                    budget: Arc::new(Budget {
                         rate: cfg.bytes_per_second,
                         next: Mutex::new(Instant::now()),
-                    },
+                    }),
                     slots: Arc::new(Semaphore::new(cfg.max_connections.min(128))),
                 }),
             );
         }
-        ensure!(cfg.dns.fake_ip.is_none() && cfg.dns.servers.iter().all(|up|!up.address.starts_with("lyris://")), "server requires real resolution");
+        ensure!(
+            cfg.dns.fake_ip.is_none()
+                && cfg
+                    .dns
+                    .servers
+                    .iter()
+                    .all(|up| !up.address.starts_with("lyris://")),
+            "server requires real resolution"
+        );
         let dns = Dns::new(cfg.dns.clone())?;
         Ok(Self {
             flows: Arc::new(Semaphore::new(cfg.max_connections)),
@@ -226,7 +270,7 @@ impl Service {
             }
             Request::Dns { hops } if hops < 8 => {
                 wire::send(&mut s, &ok).await?;
-                let data = timeout(SETUP, wire::read(&mut s, 65535)).await??;
+                let data = timeout(SETUP, wire::read(&mut s, 4096)).await??;
                 let response = timeout(SETUP, async {
                     if let Some(n) = &self.next {
                         n.dns(&data, hops + 1).await
@@ -248,10 +292,10 @@ impl Service {
                     )
                     .await;
                 };
-                wire::send(&mut s, &ok).await?;
                 let mut client = if let Some(m) = mux {
-                    m.associate(id, s)?
+                    m.accept(id, s, &ok).await?
                 } else {
+                    wire::send(&mut s, &ok).await?;
                     Packet::framed(s)
                 };
                 let (mut a, mut b) = (vec![0; 65535], vec![0; 65535]);
@@ -292,9 +336,14 @@ async fn handshake(s: &mut Stream, dg: bool) -> Result<()> {
     )
     .await
 }
-async fn quic_session(inc: quinn::Incoming, svc: Arc<Service>) -> Result<()> {
-    let (c, acct) = timeout(SETUP, async {
+async fn quic_session(
+    inc: quinn::Incoming,
+    generations: watch::Receiver<Arc<Service>>,
+) -> Result<()> {
+    let svc = generations.borrow().clone();
+    let (c, acct, fingerprint) = timeout(SETUP, async {
         let c = inc.await?;
+        crate::tunnel::check_protocol(&c)?;
         let certs = c
             .peer_identity()
             .context("identity")?
@@ -305,18 +354,21 @@ async fn quic_session(inc: quinn::Incoming, svc: Arc<Service>) -> Result<()> {
         let (w, r) = c.accept_bi().await?;
         let mut s: Stream = Box::new(io::join(r, w));
         handshake(&mut s, true).await?;
-        Ok::<_, anyhow::Error>((c, acct))
+        Ok::<_, anyhow::Error>((c, acct, identity::digest(&certs[0])))
     })
     .await??;
     let mux = Mux::new(c.clone(), svc.settings.clone(), acct.stats.clone(), None);
+    drop(svc);
     // A revoked connection cancels its streams too, including idle associations.
-    let mut streams=tokio::task::JoinSet::new();
+    let mut streams = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             Some(_)=streams.join_next()=>{},
             incoming=c.accept_bi()=>{
                 let Ok((w,r))=incoming else{break};
-                let (mux,svc,acct)=(mux.clone(),svc.clone(),acct.clone());
+                let svc=generations.borrow().clone();
+                let Some(acct)=svc.accounts.get(&fingerprint).cloned() else {break};
+                let mux=mux.clone();
                 streams.spawn(async move{
                     if svc.process(Box::new(io::join(r,w)),Some(mux),acct).await.is_err(){
                         tracing::debug!("stream closed");
@@ -405,6 +457,7 @@ pub async fn run(file: &str) -> Result<()> {
     let listener = TcpListener::bind(addr).await?;
     let ep = quinn::Endpoint::server(qc, addr)?;
     let limits = Arc::new(Semaphore::new(svc.cfg.max_connections));
+    let (generations, current) = watch::channel(svc.clone());
     let mut reload = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut report = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
     let mut tasks = tokio::task::JoinSet::new();
@@ -415,19 +468,40 @@ pub async fn run(file: &str) -> Result<()> {
         tokio::select! {
         _=&mut stop=>break,
         Some(_)=tasks.join_next()=>{},
-        _=report.recv()=>{for a in svc.accounts.values(){tracing::info!(stats=%a.stats.snapshot(),"account totals");}},
+        _=report.recv()=>{for a in svc.accounts.values(){tracing::info!(user=%a.name,stats=%a.stats.snapshot(),"account totals");}},
         _=reload.recv()=>{
-        let next=(||->Result<_>{let s=Service::load(config::read(file)?)?;ensure!(s.cfg.listen==svc.cfg.listen&&s.cfg.max_connections==svc.cfg.max_connections,"restart required");let c=tls_configs(&s)?;Ok((s,c))})();
-        match next{Ok((s,(q,m,e)))=>{
-        let revoked=svc.accounts.keys().any(|k|!s.accounts.contains_key(k));
-        ep.set_server_config(Some(q));main=m;enroll=e;svc=Arc::new(s);
-        if revoked{tasks.abort_all();}
-        tracing::info!("configuration replaced");
-        },Err(_)=>tracing::warn!("reload rejected")}
+            let next=(|| -> Result<_> {
+                let mut s=Service::load(config::read(file)?)?;
+                ensure!(s.cfg.listen==svc.cfg.listen && s.cfg.max_connections==svc.cfg.max_connections, "restart required");
+                s.flows=svc.flows.clone();
+                for (key,user) in &mut s.accounts{
+                    if let Some(old)=svc.accounts.get(key) {
+                        let fresh=Arc::get_mut(user).context("account already shared")?;
+                        if old.budget.rate==fresh.budget.rate{fresh.budget=old.budget.clone();}
+                        fresh.slots=old.slots.clone();
+                        fresh.stats=old.stats.clone();
+                    }
+                }
+                let tls=tls_configs(&s)?;
+                Ok((s,tls))
+            })();
+            match next {
+                Ok((s,(q,m,e)))=>{
+                    let revoked=svc.cfg.bytes_per_second!=s.cfg.bytes_per_second || svc.cfg.ca!=s.cfg.ca || svc.accounts.keys().any(|k|!s.accounts.contains_key(k));
+                    ep.set_server_config(Some(q));
+                    main=m;
+                    enroll=e;
+                    svc=Arc::new(s);
+                    generations.send_replace(svc.clone());
+                    if revoked{tasks.abort_all();}
+                    tracing::info!("configuration replaced");
+                }
+                Err(_)=>tracing::warn!("reload rejected")
+            }
         },
         incoming=ep.accept()=>{
         let Some(inc)=incoming else{bail!("listener closed")};let Ok(slot)=limits.clone().try_acquire_owned() else{inc.refuse();continue};
-        let service=svc.clone();tasks.spawn(async move{let _slot=slot;if quic_session(inc,service).await.is_err(){tracing::debug!("QUIC session ended");}});
+        let service=current.clone();tasks.spawn(async move{let _slot=slot;if quic_session(inc,service).await.is_err(){tracing::debug!("QUIC session ended");}});
         },
         accepted=listener.accept()=>{
         let (sock,_)=accepted?;let Ok(slot)=limits.clone().try_acquire_owned()else{continue};

@@ -69,7 +69,12 @@ pub fn init(
     server_name: String,
     allow_private: bool,
 ) -> Result<()> {
-    listen.parse::<std::net::SocketAddr>()?;
+    ensure!(
+        listen.parse::<std::net::SocketAddr>()?.port() != 0,
+        "missing listen port"
+    );
+    crate::wire::Target::parse(&addr)?;
+    rustls::pki_types::ServerName::try_from(server_name.as_str())?;
     let mut p = CertificateParams::new(Vec::<String>::new())?;
     p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     p.distinguished_name.push(
@@ -123,7 +128,35 @@ struct Grant {
     expires: i64,
     node: Node,
 }
-pub fn manage(action: &str, user: &str, dir: &Path) -> Result<()> {
+/// Stage a replacement without modifying the running server or the source files.
+pub fn renew(dir: &Path, out: &Path) -> Result<()> {
+    let ca: Authority = config::read(dir.join("issuer.json").to_str().context("issuer path")?)?;
+    let mut server: Server =
+        config::read(dir.join("server.json").to_str().context("server path")?)?;
+    ensure!(server.ca == ca.ca, "authority mismatch");
+    let issuer = Issuer::from_ca_cert_der(
+        &CertificateDer::from(decode(&ca.ca)?),
+        KeyPair::try_from(decode(&ca.key)?)?,
+    )?;
+    (server.cert, server.key) = leaf(&issuer, &ca.server_name, true)?;
+    server_tls(&server, false)?;
+    private(out, &server)
+}
+pub fn qr(uri: &str, out: &Path) -> Result<()> {
+    let svg = qrcode::QrCode::with_error_correction_level(uri, qrcode::EcLevel::L)?
+        .render::<qrcode::render::svg::Color>()
+        .build();
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)?;
+    file.write_all(svg.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub fn manage(action: &str, user: &str, dir: &Path, qr_path: Option<&Path>) -> Result<()> {
     ensure!(
         !user.is_empty()
             && user.len() <= 64
@@ -178,7 +211,15 @@ pub fn manage(action: &str, user: &str, dir: &Path) -> Result<()> {
                     node,
                 },
             )?;
-            println!("lyris://enroll/{}", encode(serde_json::to_vec(&invite)?));
+            let uri = format!("lyris://enroll/{}", encode(serde_json::to_vec(&invite)?));
+            if let Some(output) = qr_path {
+                if let Err(e) = qr(&uri, output) {
+                    let _ = fs::remove_file(dir.join("invites").join(digest(invite.token)));
+                    return Err(e);
+                }
+            } else {
+                println!("{uri}");
+            }
         } else {
             let cfg = serde_json::json!({"listen":"127.0.0.1:1080","dns_listen":"127.0.0.1:1053","nodes":[node]});
             let out = if action == "rotate" {
@@ -232,7 +273,11 @@ pub fn server_tls(c: &Server, enroll: bool) -> Result<rustls::ServerConfig> {
         b.with_no_client_auth()
     } else {
         b.with_client_cert_verifier(
-            rustls::server::WebPkiClientVerifier::builder_with_provider(roots(&c.ca)?.into(),lyris::crypto_provider()).build()?,
+            rustls::server::WebPkiClientVerifier::builder_with_provider(
+                roots(&c.ca)?.into(),
+                lyris::crypto_provider(),
+            )
+            .build()?,
         )
     }
     .with_single_cert(chain, key)?;

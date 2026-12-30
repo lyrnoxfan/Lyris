@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{Arc, Mutex as StdMutex, atomic::Ordering::Relaxed},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::AsyncReadExt,
@@ -25,9 +25,48 @@ use tokio::{
 pub const SETUP: Duration = Duration::from_secs(10);
 pub const IDLE: Duration = Duration::from_secs(120);
 
+pub fn check_protocol(c: &Connection) -> Result<()> {
+    let handshake = c
+        .handshake_data()
+        .context("missing QUIC handshake")?
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .map_err(|_| anyhow::anyhow!("unsupported TLS provider"))?;
+    ensure!(
+        handshake.protocol.as_deref() == Some(identity::ALPN),
+        "ALPN"
+    );
+    Ok(())
+}
+
+// Cap the aggregate payload retained in UDP queues, including simultaneous
+// associations. Datagrams don't wait for permits. TCP-framed input backpressures.
+static QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16 * 1024 * 1024);
+pub struct Queued {
+    bytes: Bytes,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+impl std::ops::Deref for Queued {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+impl Queued {
+    pub fn offer(tx: &mpsc::Sender<Self>, bytes: Bytes) -> bool {
+        let Ok(permit) = QUEUE.try_acquire_many(bytes.len().max(64) as u32) else {
+            return false;
+        };
+        tx.try_send(Self {
+            bytes,
+            _permit: permit,
+        })
+        .is_ok()
+    }
+}
 pub struct Mux {
+    stats: Arc<Stats>,
     pub conn: Connection,
-    channels: StdMutex<HashMap<u64, mpsc::Sender<Bytes>>>,
+    channels: StdMutex<HashMap<u64, mpsc::Sender<Queued>>>,
     tx: Mutex<Encoder>,
     _endpoint: Option<Endpoint>,
 }
@@ -45,6 +84,7 @@ impl Mux {
     ) -> Arc<Self> {
         let m = Arc::new(Self {
             conn: conn.clone(),
+            stats: stats.clone(),
             channels: Default::default(),
             tx: Mutex::new(Encoder::new(settings)),
             _endpoint: ep,
@@ -57,30 +97,36 @@ impl Mux {
             let mut last = conn.stats().path;
             loop {
                 tokio::select! {
-                p=conn.read_datagram()=>{
-                let Ok(p)=p else{break};
-                let before=decoder.recovered();
-                let Ok(payloads)=decoder.decode(&p)else{continue};
-                stats.recovered.fetch_add(decoder.recovered()-before,Relaxed);
-                let Some(m)=weak.upgrade()else{break};
-                let map=m.channels.lock().unwrap();
-                for data in payloads{if data.len()>=8{
-                let id=u64::from_be_bytes(data[..8].try_into().unwrap());
-                if let Some(sender)=map.get(&id){let _=sender.try_send(data.slice(8..));}
-                }}
-                },
-                _=sample.tick()=>{
-                let now=conn.stats().path;let total=now.sent_packets.saturating_sub(last.sent_packets);
-                let lost=now.lost_packets.saturating_sub(last.lost_packets);
-                stats.lost_packets.fetch_add(lost,Relaxed);
-                let ms=now.rtt.as_millis() as u64;stats.rtt_ms.store(ms,Relaxed);
-                if total>0{
-                let Some(m)=weak.upgrade() else{break};
-                let congested=now.rtt>now.min_rtt.saturating_mul(2)&&now.congestion_events>last.congestion_events;
-                m.tx.lock().await.feedback((lost as f64/total as f64).min(1.),ms,congested);
-                }
-                last=now;
-                }
+                    p = conn.read_datagram() => {
+                        let Ok(packet) = p else { break };
+                        let before = decoder.recovered();
+                        let Ok(payloads) = decoder.decode(&packet) else { continue };
+                        stats.recovered.fetch_add(decoder.recovered()-before, Relaxed);
+                        let Some(m) = weak.upgrade() else { break };
+                        let map = m.channels.lock().unwrap();
+                        for data in payloads {
+                            if data.len()<8 { continue }
+                            let id=u64::from_be_bytes(data[..8].try_into().unwrap());
+                            if let Some(tx)=map.get(&id) && !Queued::offer(tx,data.slice(8..)) {
+                                stats.queue_drops.fetch_add(1, Relaxed);
+                            }
+                        }
+                    }
+                    _ = sample.tick() => {
+                        let now=conn.stats().path;
+                        let total=now.sent_packets.saturating_sub(last.sent_packets);
+                        let lost=now.lost_packets.saturating_sub(last.lost_packets);
+                        stats.lost_packets.fetch_add(lost,Relaxed);
+                        let ms=now.rtt.as_millis() as u64;
+                        stats.rtt_ms.store(ms,Relaxed);
+                        if total>0 {
+                            let Some(m)=weak.upgrade() else {break};
+                            let congested=now.rtt>now.min_rtt.saturating_mul(2)
+                                && now.congestion_events>last.congestion_events;
+                            m.tx.lock().await.feedback((lost as f64/total as f64).min(1.),ms,congested);
+                        }
+                        last=now;
+                    }
                 }
             }
             if let Some(m) = weak.upgrade() {
@@ -92,6 +138,19 @@ impl Mux {
     async fn stream(&self) -> Result<Stream> {
         let (send, recv) = self.conn.open_bi().await?;
         Ok(Box::new(tokio::io::join(recv, send)))
+    }
+    // Register before acknowledging. The first source can arrive immediately.
+    pub async fn accept(
+        self: &Arc<Self>,
+        id: u64,
+        stream: Stream,
+        reply: &wire::Reply,
+    ) -> Result<Packet> {
+        let mut packet = self.associate(id, stream)?;
+        if let Packet::Quic(a) = &mut packet {
+            wire::send(&mut a.stream, reply).await?;
+        }
+        Ok(packet)
     }
     pub fn associate(self: &Arc<Self>, id: u64, stream: Stream) -> Result<Packet> {
         let (tx, rx) = mpsc::channel(32);
@@ -132,6 +191,7 @@ impl Mux {
             {
                 result?
             } else {
+                self.stats.send_drops.fetch_add(1, Relaxed);
                 break;
             }
         }
@@ -142,7 +202,7 @@ pub struct Association {
     mux: Arc<Mux>,
     stream: Stream,
     id: u64,
-    rx: mpsc::Receiver<Bytes>,
+    rx: mpsc::Receiver<Queued>,
 }
 impl Drop for Association {
     fn drop(&mut self) {
@@ -154,7 +214,7 @@ pub enum Packet {
     Direct(UdpSocket),
     Framed {
         out: tokio::io::WriteHalf<Stream>,
-        rx: mpsc::Receiver<Bytes>,
+        rx: mpsc::Receiver<Queued>,
         reader: tokio::task::JoinHandle<()>,
     },
     Socks {
@@ -176,7 +236,17 @@ impl Packet {
         let (tx, rx) = mpsc::channel(16);
         let reader = tokio::spawn(async move {
             while let Ok(data) = wire::read(&mut r, 65507).await {
-                if tx.send(data.into()).await.is_err() {
+                let Ok(permit) = QUEUE.acquire_many(data.len().max(64) as u32).await else {
+                    break;
+                };
+                if tx
+                    .send(Queued {
+                        bytes: data.into(),
+                        _permit: permit,
+                    })
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -259,23 +329,24 @@ impl Peer {
             .take(4)
             .collect::<Vec<_>>();
         for addr in addrs {
-            let mut ep = Endpoint::client(
+            let Ok(mut ep) = Endpoint::client(
                 if addr.is_ipv4() {
                     "0.0.0.0:0"
                 } else {
                     "[::]:0"
                 }
                 .parse()?,
-            )?;
+            ) else {
+                continue;
+            };
             let config = quinn::crypto::rustls::QuicClientConfig::try_from(self.tls.clone())?;
             let mut qc = quinn::ClientConfig::new(Arc::new(config));
             let mut t = quinn::TransportConfig::default();
             self.settings.apply(&mut t);
             qc.transport_config(Arc::new(t));
             ep.set_default_client_config(qc);
-            let start = Instant::now();
             let result = timeout(
-                Duration::from_secs(4),
+                Duration::from_secs(2),
                 ep.connect(addr, &self.node.server_name)?,
             )
             .await;
@@ -284,6 +355,7 @@ impl Peer {
                 Ok(Err(quinn::ConnectionError::TimedOut)) | Err(_) => continue,
                 Ok(Err(e)) => return Err(e.into()),
             };
+            check_protocol(&conn)?;
             let mux = Mux::new(conn, self.settings.clone(), self.stats.clone(), Some(ep));
             let mut h = mux.stream().await?;
             let hello = wire::request(
@@ -297,7 +369,7 @@ impl Peer {
             ensure!(hello.datagram, "missing datagram support");
             self.stats
                 .rtt_ms
-                .store(start.elapsed().as_millis() as u64, Relaxed);
+                .store(mux.conn.rtt().as_millis() as u64, Relaxed);
             *lock = Some(mux.clone());
             return Ok(mux);
         }
@@ -315,8 +387,7 @@ impl Peer {
                 && let Ok(socket) = std::net::UdpSocket::bind(addr)
                 && socket.set_nonblocking(true).is_ok()
                 && ep.rebind(socket).is_ok()
-            {
-                if matches!(
+                && matches!(
                     timeout(Duration::from_secs(3), async {
                         let mut s = c.stream().await?;
                         wire::request(
@@ -329,10 +400,10 @@ impl Peer {
                         .await
                     })
                     .await,
-                    Ok(Ok(_))
-                ) {
-                    return;
-                }
+                    Ok(Ok(wire::Reply { datagram: true, .. }))
+                )
+            {
+                return;
             }
             c.conn.close(0u32.into(), b"network change");
             *lock = None;
@@ -359,7 +430,7 @@ impl Peer {
             "ALPN"
         );
         let mut s: Stream = Box::new(tls);
-        wire::request(
+        let hello = wire::request(
             &mut s,
             Request::Hello {
                 version: 1,
@@ -367,6 +438,7 @@ impl Peer {
             },
         )
         .await?;
+        ensure!(!hello.datagram, "bad TCP HELLO");
         Ok((s, None))
     }
     pub async fn probe(&self) -> Result<()> {

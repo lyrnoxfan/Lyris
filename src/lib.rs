@@ -1,5 +1,5 @@
-pub mod fec;
 pub mod dns;
+pub mod fec;
 pub mod router;
 
 /// Explicitly select the same audited classical TLS provider on Linux and Android.

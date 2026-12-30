@@ -81,18 +81,49 @@ impl Client {
                 "local listeners must use loopback"
             );
         }
+        // A rule-only configuration without a proxy must deny all unmatched flows.
+        let local_only = matches!(self.mode.as_str(), "rule" | "rules")
+            && self
+                .rules
+                .iter()
+                .all(|r| matches!(r.outbound.as_str(), "direct" | "block"))
+            && self.rules.last().is_some_and(|last| {
+                *last
+                    == Rule {
+                        name: last.name.clone(),
+                        outbound: "block".into(),
+                        ..Rule::default()
+                    }
+            });
         ensure!(
-            self.mode == "direct" || !self.nodes.is_empty(),
+            self.mode == "direct" || !self.nodes.is_empty() || local_only,
             "missing proxy node"
         );
         ensure!(
             !self.transparent || self.guard.is_some(),
             "missing guard path"
         );
+        let listen = self.listen.parse::<std::net::SocketAddr>()?;
+        ensure!(
+            listen.port() != 0 && self.dns_listen.as_deref() != Some(self.listen.as_str()),
+            "conflicting listener"
+        );
+        ensure!(
+            !self.control.is_empty() && self.guard.as_ref() != Some(&self.control),
+            "conflicting IPC paths"
+        );
+        ensure!(
+            self.nodes.len() <= 512 && self.upstreams.len() <= 512,
+            "too many outbounds"
+        );
         let mut names = std::collections::HashSet::new();
         for n in &self.nodes {
+            let target = crate::wire::Target::parse(&n.addr)?;
+            ensure!(!loops(&target, listen), "node points at local proxy");
             ensure!(
                 !n.name.is_empty()
+                    && n.name.len() <= 256
+                    && !n.name.chars().any(char::is_control)
                     && !matches!(n.name.as_str(), "proxy" | "direct" | "block")
                     && names.insert(&n.name),
                 "bad or duplicate node name"
@@ -108,7 +139,11 @@ impl Client {
                 .map(|x| ("socks", x))
                 .or_else(|| url.strip_prefix("http://").map(|x| ("http", x)))
                 .ok_or_else(|| anyhow::anyhow!("invalid upstream scheme"))?;
-            addr.parse::<std::net::SocketAddr>()?;
+            let proxy = addr.parse::<std::net::SocketAddr>()?;
+            ensure!(
+                proxy.port() != 0 && !loops(&crate::wire::Target::parse(addr)?, listen),
+                "upstream points at local listener"
+            );
         }
         Ok((
             Router::new(&self.mode, self.rules.clone())?,
@@ -157,4 +192,44 @@ pub fn read<T: serde::de::DeserializeOwned>(path: &str) -> Result<T> {
     ensure!(v.len() <= 1048576, "config too large");
     serde_json::from_slice(&v)
         .map_err(|e| anyhow::anyhow!("invalid configuration at {}:{}", e.line(), e.column()))
+}
+
+fn loops(target: &crate::wire::Target, listen: std::net::SocketAddr) -> bool {
+    target.port == listen.port()
+        && (target
+            .host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("localhost")
+            || target.host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+                ip.to_canonical() == listen.ip().to_canonical() || ip.is_unspecified()
+            }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn closed_configuration() {
+        let local: Client = serde_json::from_str(
+            r#"{"mode":"rules","rules":[{"ip":"::1","outbound":"direct"},{"outbound":"block"}]}"#,
+        )
+        .unwrap();
+        assert!(local.validate().is_ok());
+        for text in [
+            r#"{"mode":"proxy","nodes":[]}"#,
+            r#"{"mode":"rules","rules":[{"outbound":"block","port":443}]}"#,
+            r#"{"mode":"rule","rules":[{"outbound":"proxy"},{"outbound":"block"}]}"#,
+            r#"{"mode":"direct","listen":"0.0.0.0:1080"}"#,
+            r#"{"mode":"direct","upstreams":{"recursive":"http://127.0.0.1:1080"}}"#,
+            r#"{"mode":"direct","upstreams":{"recursive":"socks5://[::ffff:127.0.0.1]:1080"}}"#,
+            r#"{"mode":"direct","upstreams":{"malformed":"http://x:1080/path"}}"#,
+            r#"{"mode":"direct","guard":"control.sock"}"#,
+        ] {
+            let c: Client = serde_json::from_str(text).unwrap();
+            assert!(c.validate().is_err());
+        }
+        assert!(
+            serde_json::from_str::<Client>(r#"{"mode":"direct","command":"ignored"}"#).is_err()
+        );
+    }
 }

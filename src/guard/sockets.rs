@@ -1,4 +1,5 @@
 use super::{IDLE, Options, Origin, Packet, SETUP, wire};
+use crate::tunnel::Queued;
 use anyhow::Result;
 use socket2::{Domain, Socket, Type};
 use std::{
@@ -16,7 +17,7 @@ use tokio::{
     time::timeout,
 };
 
-fn socket(v6: bool, kind: Type) -> io::Result<Socket> {
+pub(super) fn socket(v6: bool, kind: Type) -> io::Result<Socket> {
     let s = Socket::new(if v6 { Domain::IPV6 } else { Domain::IPV4 }, kind, None)?;
     s.set_nonblocking(true)?;
     s.set_reuse_address(true)?;
@@ -83,7 +84,10 @@ fn addr(raw: &libc::sockaddr_storage) -> io::Result<SocketAddr> {
         }
     }
 }
-pub(super) fn receive(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(SocketAddr, SocketAddr, usize)> {
+pub(super) fn receive(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(SocketAddr, SocketAddr, usize)> {
     // SAFETY: kernel writes to live, aligned buffers. Validate ancillary lengths before copying.
     unsafe {
         let mut src: libc::sockaddr_storage = zeroed();
@@ -134,7 +138,9 @@ fn proc_matches(s: &str, addr: SocketAddr, wild: bool) -> Option<bool> {
     }
     let bytes: Vec<u8> = hex
         .as_bytes()
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|p| {
             u32::from_str_radix(std::str::from_utf8(p).ok()?, 16)
                 .ok()
@@ -180,8 +186,9 @@ pub(super) async fn udp_loop(
     sock: UdpSocket,
     opt: Arc<Options>,
     limit: Arc<Semaphore>,
+    verify_uid: bool,
 ) -> Result<()> {
-    let mut map: HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut map: HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Queued>> = HashMap::new();
     let mut tasks = tokio::task::JoinSet::new();
     let mut buf = vec![0u8; 65535];
     loop {
@@ -193,26 +200,38 @@ pub(super) async fn udp_loop(
         let key=(src,dest);
         if let std::collections::hash_map::Entry::Vacant(slot)=map.entry(key){
         let Ok(permit)=limit.clone().try_acquire_owned()else{continue};
-        let(tx,mut rx)=mpsc::channel::<Vec<u8>>(16);slot.insert(tx);let opt=opt.clone();
+        let(tx,mut rx)=mpsc::channel::<Queued>(16);slot.insert(tx);let opt=opt.clone();
         tasks.spawn(async move{
         let _permit=permit;let mut stream=timeout(SETUP,opt.connect()).await??;
         stream.write_u8(2).await?;
-        wire::send(&mut stream,&Origin{dest,uid:owner(src,dest,true),udp:true}).await?;
+        let uid=owner(src,dest,true);
+        if verify_uid && uid.is_none(){return Ok(());}
+        wire::send(&mut stream,&Origin{dest,uid,udp:true}).await?;
         let mut app=Packet::framed(Box::new(stream));
         let reply=socket(dest.is_ipv6(),Type::DGRAM)?;
         reply.bind(&dest.into())?;
         let reply=UdpSocket::from_std(reply.into())?;
-        reply.connect(src).await?;
+        // Do not connect this transparent reply socket. A connected socket can
+        // intercept the next request before the marked listener sees it.
         let mut data=vec![0;65535];
         loop{tokio::select!{
-        d=rx.recv()=>{let Some(d)=d else{break};app.send(&d).await?;},
-        n=app.recv(&mut data)=>{let len=n?;reply.send(&data[..len]).await?;},
+        d=rx.recv()=>{
+            let Some(d)=d else{break};
+            // Drop old associations on source-port reuse. Never reassign a reply.
+            if verify_uid && owner(src,dest,true)!=uid{break}
+            app.send(&d).await?;
+        },
+        n=app.recv(&mut data)=>{
+            let len=n?;
+            if verify_uid && owner(src,dest,true)!=uid{break}
+            reply.send_to(&data[..len],src).await?;
+        },
         _=tokio::time::sleep(IDLE)=>break,
         }}
         Ok::<_,anyhow::Error>(())
         });
         }
-        if let Some(tx)=map.get(&key){let _=tx.try_send(buf[..n].to_vec());}
+        if let Some(tx)=map.get(&key){Queued::offer(tx,bytes::Bytes::copy_from_slice(&buf[..n]));}
         }
         }
     }
