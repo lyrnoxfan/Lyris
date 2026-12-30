@@ -448,7 +448,7 @@ async fn tcp_session(mut tcp: TcpStream, opt: Arc<Options>, token: Arc<[u8; 32]>
     tcp.set_nodelay(true)?;
     let hdr = timeout(SETUP, read_tcp_header(&mut tcp, &token[..])).await??;
     let mut remote = timeout(SETUP, channel(&opt, hdr.dst, false)).await??;
-    tokio::io::copy_bidirectional(&mut tcp, &mut remote).await?;
+    tokio::io::copy_bidirectional_with_sizes(&mut tcp, &mut remote, 32768, 32768).await?;
     Ok(())
 }
 

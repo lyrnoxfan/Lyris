@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.3.7：处理 Root 归属查询阻塞、切网 DNS 缓存和多地址 TCP 连接，优化 VPN UDP 转发及 Android 批量测速。
 - 0.3.6：修正 Root DNS 连接占用并添加端口轮换回归测试，优化 TUN 读写和节点延迟采样。
 - 0.3.5：调整全局 TPROXY DNS、VPN 调度和 Cloudflare 测速。手机实际连通性与吞吐待复测。
 - 0.3.4：参考 `AsteriskNG` / `asteriskd` 与 `bpf2socks` 源码重写 Root 双驱动——TPROXY 将 `occupied_marks` 改为忽略 Android/OEM 宽掩码（`>=8` 位，如 `0xffe00000`/`0xfff00000`/`0x3fffffff`）并剥离 `--comment`，候选位扩展至 `21..30` 且优先位 29/30（`0x20000000`/`0x40000000`）；`bpf2socks` 改用原生认证 `flowMetadataToken`（PROXY v2 + TLV `0xe0`、同端口回环 TCP/UDP、完整私有/保留网段 `bypassPrivateCidrsV4/V6` 与清零附加组），同时在 `tunnel.rs` 增加 `resolve_endpoint()` 直连 UDP:53 节点解析，根治 Android `netd` DNS 死锁；恢复 VPN 满速吞吐（`vpn.rs` 提高 `netstack-smoltcp` 收发缓冲至 512 KiB 并批量读取 TUN、`server.rs` `pump()` 改为按需刷新避免每块 flush 停顿、`web.rs` 加大 H2/H3 管道缓冲至 256 KiB）；`lyris.sh` 默认静态页升级为纯前端 GitHub 镜像/文件加速站 UI；移除 Android 设置切换 Root 时的确认弹窗。`scripts/verify.sh`（59 项常规 Rust 测试 + 全部 Python 端到端测试）与 33 项 Android 单元测试全量通过；真机实测仍待设备验证。

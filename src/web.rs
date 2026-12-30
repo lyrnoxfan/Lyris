@@ -13,7 +13,6 @@ use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
     sync::Mutex,
     time::timeout,
 };
@@ -224,7 +223,7 @@ fn public_tls(h3: bool) -> Result<rustls::ClientConfig> {
 }
 async fn h2_connect(addr: &str, host: &str) -> Result<Session> {
     let addrs = tunnel::resolve_endpoint(addr).await?;
-    let tcp = TcpStream::connect(addrs.as_slice()).await?;
+    let tcp = crate::tunnel::connect_tcp(&addrs).await?;
     tcp.set_nodelay(true)?;
     let tls = tokio_rustls::TlsConnector::from(Arc::new(public_tls(false)?))
         .connect(ServerName::try_from(host.to_owned())?, tcp)

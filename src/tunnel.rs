@@ -52,7 +52,8 @@ pub fn endpoint(
     )
 }
 
-type DnsCache = HashMap<String, (std::time::Instant, Vec<std::net::IpAddr>)>;
+type NodeAnswer = (std::time::Instant, Vec<std::net::IpAddr>);
+type DnsCache = HashMap<String, Arc<tokio::sync::OnceCell<NodeAnswer>>>;
 
 fn direct_dns_cache() -> &'static StdMutex<DnsCache> {
     static CACHE: std::sync::OnceLock<StdMutex<DnsCache>> = std::sync::OnceLock::new();
@@ -61,6 +62,66 @@ fn direct_dns_cache() -> &'static StdMutex<DnsCache> {
 
 pub(crate) fn clear_endpoint_cache() {
     direct_dns_cache().lock().unwrap().clear();
+}
+
+// Concurrent TCP flows share one lookup. Clearing the map on handoff
+// detaches in-flight cells, so a late reply never repopulates the new cache.
+async fn cached_node(
+    host: &str,
+    lookup: impl Future<Output = Option<(Vec<std::net::IpAddr>, u32)>>,
+) -> Option<Vec<std::net::IpAddr>> {
+    let cell = {
+        let mut cache = direct_dns_cache().lock().unwrap();
+        let entry = cache.entry(host.to_owned()).or_default();
+        if entry
+            .get()
+            .is_some_and(|(until, _)| *until <= std::time::Instant::now())
+        {
+            *entry = Arc::default();
+        }
+        entry.clone()
+    };
+    let (until, ips) = cell
+        .get_or_init(|| async {
+            let (ips, ttl) = lookup.await.unwrap_or_default();
+            (
+                std::time::Instant::now() + Duration::from_secs(u64::from(ttl)),
+                ips,
+            )
+        })
+        .await;
+    if *until <= std::time::Instant::now() {
+        let mut cache = direct_dns_cache().lock().unwrap();
+        if cache
+            .get(host)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &cell))
+        {
+            cache.remove(host);
+        }
+    }
+    (!ips.is_empty()).then(|| ips.clone())
+}
+
+#[tokio::test]
+async fn handoff_detaches_pending_dns() {
+    let host = "handoff.test";
+    let old = vec!["192.0.2.1".parse().unwrap()];
+    let new = vec!["192.0.2.2".parse().unwrap()];
+    let slow = cached_node(host, async {
+        clear_endpoint_cache();
+        assert_eq!(
+            cached_node(host, async { Some((new.clone(), 60)) }).await,
+            Some(new.clone())
+        );
+        Some((old.clone(), 60))
+    });
+    assert_eq!(slow.await, Some(old));
+    assert_eq!(
+        cached_node(host, async { panic!("unexpected lookup") }).await,
+        Some(new)
+    );
+    clear_endpoint_cache();
+    assert_eq!(cached_node(host, async { None }).await, None);
 }
 
 /// Resolves a proxy node address without deadlocking on Android netd when
@@ -78,45 +139,99 @@ pub(crate) async fn resolve_endpoint(addr: &str) -> Result<Vec<SocketAddr>> {
         || host_lower.ends_with(".example")
         || host_lower.ends_with(".test");
     if !is_local {
-        if let Some((expires, ips)) = direct_dns_cache().lock().unwrap().get(&host_lower).cloned()
-            && expires > std::time::Instant::now()
-        {
+        let lookup = async {
+            // Run direct bootstrap queries from our own process (bypassed by bpf2socks
+            // self_bypass_gid, TPROXY uid-owner, and VPN disallowed-application).
+            let resolvers: [SocketAddr; 3] = [
+                "223.5.5.5:53".parse().expect("static IP"),
+                "119.29.29.29:53".parse().expect("static IP"),
+                "1.1.1.1:53".parse().expect("static IP"),
+            ];
+            let mut set = tokio::task::JoinSet::new();
+            for server in resolvers {
+                let h = host_lower.clone();
+                set.spawn(async move { lyris::dns::bootstrap_node(server, &h).await.ok() });
+            }
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some(answer)) = res {
+                    return Some(answer);
+                }
+            }
+            None
+        };
+        if let Some(ips) = cached_node(&host_lower, lookup).await {
             return Ok(ips
                 .into_iter()
                 .map(|ip| SocketAddr::new(ip, target.port))
                 .collect());
         }
-        // Run direct bootstrap queries from our own process (bypassed by bpf2socks
-        // self_bypass_gid, TPROXY uid-owner, and VPN disallowed-application).
-        let resolvers: [SocketAddr; 3] = [
-            "223.5.5.5:53".parse().expect("static IP"),
-            "119.29.29.29:53".parse().expect("static IP"),
-            "1.1.1.1:53".parse().expect("static IP"),
-        ];
-        let mut set = tokio::task::JoinSet::new();
-        for server in resolvers {
-            let h = host_lower.clone();
-            set.spawn(async move { lyris::dns::bootstrap_node(server, &h).await.ok() });
-        }
-        while let Some(res) = set.join_next().await {
-            if let Ok(Some((ips, ttl))) = res {
-                direct_dns_cache().lock().unwrap().insert(
-                    host_lower,
-                    (
-                        std::time::Instant::now() + Duration::from_secs(u64::from(ttl)),
-                        ips.clone(),
-                    ),
-                );
-                return Ok(ips
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, target.port))
-                    .collect());
-            }
-        }
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.take(4).collect();
     ensure!(!addrs.is_empty(), "no address");
     Ok(addrs)
+}
+
+// Race only TCP handshakes, never authentication or application bytes.
+// The caller has already applied address policy and owns the overall timeout.
+pub(crate) async fn connect_tcp(addrs: &[SocketAddr]) -> Result<TcpStream> {
+    if let [only] = addrs {
+        return Ok(TcpStream::connect(*only).await?);
+    }
+    staggered(addrs, TcpStream::connect).await
+}
+
+async fn staggered<T, F: Future<Output = std::io::Result<T>>>(
+    addrs: &[SocketAddr],
+    dial: impl Fn(SocketAddr) -> F,
+) -> Result<T> {
+    use futures::{StreamExt, stream::FuturesUnordered};
+    let mut candidates = addrs.iter().copied().take(8);
+    let mut pending = FuturesUnordered::new();
+    pending.push(dial(candidates.next().context("no TCP destination")?));
+    loop {
+        let next = tokio::select! {
+            biased;
+            result = pending.next() => match result.context("no TCP attempt")? {
+                Ok(stream) => return Ok(stream),
+                Err(err) => match candidates.next() {
+                    Some(addr) => addr,
+                    None if pending.is_empty() => return Err(err.into()),
+                    None => continue,
+                }
+            },
+            _ = tokio::time::sleep(Duration::from_millis(250)), if candidates.len() > 0 => {
+                candidates.next().expect("remaining address")
+            }
+        };
+        pending.push(dial(next));
+    }
+}
+
+#[tokio::test]
+async fn tcp_fallback_skips_stalled_and_refused_addresses() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let ready = listener.local_addr()?;
+    let mut stalled = ready;
+    stalled.set_port(0);
+    let connected = timeout(
+        Duration::from_secs(2),
+        staggered(&[stalled, ready], |addr| async move {
+            if addr == stalled {
+                std::future::pending().await
+            } else {
+                TcpStream::connect(addr).await
+            }
+        }),
+    )
+    .await??;
+    assert_eq!(connected.peer_addr()?, ready);
+    assert!(connect_tcp(&[]).await.is_err());
+    let refused = tokio::net::TcpSocket::new_v4()?;
+    refused.bind(stalled)?;
+    let dead = refused.local_addr()?;
+    assert_eq!(connect_tcp(&[dead, ready]).await?.peer_addr()?, ready);
+    assert!(connect_tcp(&[dead, dead]).await.is_err());
+    Ok(())
 }
 
 pub fn check_protocol(c: &Connection) -> Result<()> {
@@ -323,6 +438,7 @@ pub enum Packet {
     Direct(UdpSocket),
     Framed {
         out: tokio::io::WriteHalf<Stream>,
+        scratch: Vec<u8>,
         rx: mpsc::Receiver<Queued>,
         reader: tokio::task::JoinHandle<()>,
     },
@@ -360,7 +476,12 @@ impl Packet {
                 }
             }
         });
-        Self::Framed { out, rx, reader }
+        Self::Framed {
+            out,
+            rx,
+            reader,
+            scratch: Vec::new(),
+        }
     }
     pub async fn direct(addr: SocketAddr) -> Result<Self> {
         let socket = UdpSocket::bind(if addr.is_ipv4() {
@@ -379,7 +500,7 @@ impl Packet {
                 s.send(b).await?;
             }
             Self::Quic(a) => a.mux.send(a.id, b).await?,
-            Self::Framed { out, .. } => wire::write(out, b).await?,
+            Self::Framed { out, scratch, .. } => wire::write_packet(out, b, scratch).await?,
             Self::Socks { socket, prefix, .. } => {
                 let mut d = prefix.clone();
                 d.extend(b);
@@ -388,17 +509,45 @@ impl Packet {
         }
         Ok(())
     }
+    async fn queued(&mut self) -> Result<Queued> {
+        match self {
+            Self::Quic(a) => tokio::select! {
+                v = a.rx.recv() => v,
+                _ = a.stream.read_u8() => bail!("association ended"),
+            },
+            Self::Framed { rx, .. } => rx.recv().await,
+            _ => bail!("expected queued transport"),
+        }
+        .context("association closed")
+    }
+    // The TUN writer consumes an owned vector. Reuse framed payloads and
+    // avoid a second copy for shared QUIC datagrams.
+    pub async fn recv_owned(&mut self, scratch: &mut Vec<u8>, limit: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::Quic(_) | Self::Framed { .. } => Ok(self.queued().await?.bytes.into()),
+            _ => {
+                scratch.resize(limit + 1, 0);
+                let n = self.recv(scratch).await?;
+                Ok(scratch[..n].to_vec())
+            }
+        }
+    }
     pub async fn recv(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let msg=match self{
- Self::Quic(a)=>tokio::select!{v=a.rx.recv()=>v,_=a.stream.read_u8()=>bail!("association ended")},
- Self::Framed{rx,..}=>rx.recv().await,
- Self::Direct(s)=>return Ok(s.recv(buf).await?),
- Self::Socks{socket,control,..}=>{
- let n=tokio::select!{n=socket.recv(buf)=>n?,_=control.read_u8()=>bail!("SOCKS closed")};
- ensure!(n>=4&&buf[..3]==[0,0,0],"invalid SOCKS datagram");
- let mut slice=&buf[3..n];let _=Target::read(&mut slice).await?;let size=slice.len();buf.copy_within(n-size..n,0);return Ok(size);
- }
- }.context("association closed")?;
+        let msg = match self {
+            Self::Direct(s) => return Ok(s.recv(buf).await?),
+            Self::Socks {
+                socket, control, ..
+            } => {
+                let n = tokio::select! {n=socket.recv(buf)=>n?,_=control.read_u8()=>bail!("SOCKS closed")};
+                ensure!(n >= 4 && buf[..3] == [0, 0, 0], "invalid SOCKS datagram");
+                let mut slice = &buf[3..n];
+                let _ = Target::read(&mut slice).await?;
+                let size = slice.len();
+                buf.copy_within(n - size..n, 0);
+                return Ok(size);
+            }
+            _ => self.queued().await?,
+        };
         ensure!(msg.len() <= buf.len(), "UDP overflow");
         buf[..msg.len()].copy_from_slice(&msg);
         Ok(msg.len())
@@ -598,7 +747,7 @@ impl Peer {
             self.stats.quic_fallbacks.fetch_add(1, Relaxed);
         }
         let addrs = resolve_endpoint(&self.node.addr).await?;
-        let tcp = TcpStream::connect(addrs.as_slice()).await?;
+        let tcp = crate::tunnel::connect_tcp(&addrs).await?;
         tcp.set_nodelay(true)?;
         Ok((self.wrap(Box::new(tcp), request).await?, None))
     }
@@ -693,7 +842,9 @@ async fn measure_204(
             io.flush().await?;
             let mut line = String::new();
             let mut headers = (&mut io).take(16384);
-            headers.read_line(&mut line).await?;
+            if headers.read_line(&mut line).await? == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
             let elapsed = start.elapsed();
             ensure!(
                 line.starts_with("HTTP/1.1 204 ") && line.ends_with("\r\n"),
@@ -723,7 +874,20 @@ async fn measure_204(
         } else {
             match timeout(Duration::from_secs(1), sample).await {
                 Ok(Ok(result)) => result,
-                _ => break,
+                Err(_) => break,
+                Ok(Err(err))
+                    if err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionReset
+                        )
+                    }) =>
+                {
+                    break;
+                }
+                Ok(Err(err)) => return Err(err),
             }
         };
         samples.push(elapsed);
@@ -762,6 +926,12 @@ async fn probe_reuses_connection_and_rejects_truncation() {
     };
     let (result, ()) = tokio::join!(measure_204(client, "test"), response);
     result.unwrap();
+    let (client, mut server) = tokio::io::duplex(512);
+    server
+        .write_all(b"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 302 Found\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(measure_204(client, "test").await.is_err());
     let (client, mut server) = tokio::io::duplex(512);
     server
         .write_all(b"HTTP/1.1 204 No Content\r\n")
@@ -901,7 +1071,7 @@ pub async fn enroll(uri: &str) -> Result<Node> {
         crate::web::registration(&addr, &host, &token).await?
     } else {
         let addrs = resolve_endpoint(&addr).await?;
-        let tcp = TcpStream::connect(addrs.as_slice()).await?;
+        let tcp = crate::tunnel::connect_tcp(&addrs).await?;
         tcp.set_nodelay(true)?;
         Box::new(tcp)
     };

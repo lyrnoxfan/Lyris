@@ -1,3 +1,18 @@
+# 0.3.7 验证记录
+
+Linux x86_64 本地发布构建，真实 TUN、零附加 RTT，v0.3.6 与 v0.3.7 交替测三轮，每轮五个样本，取轮中位数的中位数（Mbit/s）。
+
+| 回显 | 隧道 | 0.3.6 | 0.3.7 |
+|---|---|---:|---:|
+| TCP 16 MiB | TCP | 661.98 | 695.63 |
+| TCP 16 MiB | QUIC | 537.65 | 528.67 |
+| IPv4 UDP 1100 B | TCP | 63.25 | 70.43 |
+| IPv6 UDP 1100 B | TCP | 53.92 | 62.66 |
+| IPv4 UDP 1100 B | QUIC | 55.40 | 56.22 |
+| IPv6 UDP 1100 B | QUIC | 45.83 | 46.30 |
+
+运行 tests/vpn.py 时设置 LYRIS_VPN_BENCH=1、LYRIS_VPN_BENCH_MIB=16、LYRIS_VPN_UDP_BENCH=1、LYRIS_VPN_TRANSPORT=tcp 或 quic，LYRIS_BIN 指向发布构建。波动明显，不能推断手机公网速度。TPROXY 命名空间测试通过，IPv6 mangle 不可用。未验证 Android 真机或公网 Cloudflare。
+
 # 0.3.6 验证记录
 
 本地隔离命名空间验证了 TPROXY 两轮共 20 个 UDP DNS 来源端口在 16 个名额下的回收与 TCP 连接复用。IPv6 mangle 不可用。单元测试覆盖节点 UDP DNS 无响应时的 TCP 回退和 Cloudflare 模拟响应。Android 真机网络及公网测速未验证。

@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream},
+    net::{TcpListener, UdpSocket, UnixListener, UnixStream},
     sync::{Semaphore, watch},
     time::timeout,
 };
@@ -180,7 +180,7 @@ impl App {
         let (t, via, live) = self.route(t, "tcp", inbound, uid)?;
         if via == "direct" {
             let addrs = self.direct(&t).await?;
-            let sock = TcpStream::connect(addrs.as_slice()).await?;
+            let sock = crate::tunnel::connect_tcp(&addrs).await?;
             sock.set_nodelay(true)?;
             return Ok((Box::new(sock), live));
         }

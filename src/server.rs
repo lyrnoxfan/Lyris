@@ -264,7 +264,7 @@ impl Service {
             return n.tcp(t, hops + 1).await;
         }
         let addrs = self.resolve(&t).await?;
-        let s = TcpStream::connect(addrs.as_slice()).await?;
+        let s = crate::tunnel::connect_tcp(&addrs).await?;
         s.set_nodelay(true)?;
         Ok(Box::new(s))
     }

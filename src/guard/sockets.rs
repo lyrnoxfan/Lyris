@@ -363,6 +363,22 @@ fn diag_owner(src: SocketAddr, dest: SocketAddr, udp: bool) -> Option<Owner> {
     }
 }
 
+// /proc scans and SOCK_DIAG reads can block for seconds on busy devices.
+// Keep them off the runtime workers, without weakening UID enforcement.
+pub(super) async fn lookup_owner(
+    src: SocketAddr,
+    dest: SocketAddr,
+    udp: bool,
+) -> Result<Option<Owner>> {
+    static LOOKUPS: Semaphore = Semaphore::const_new(8);
+    let permit = LOOKUPS.acquire().await?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        owner(src, dest, udp)
+    })
+    .await?)
+}
+
 pub(super) fn owner(src: SocketAddr, dest: SocketAddr, udp: bool) -> Option<Owner> {
     #[cfg(target_os = "linux")]
     if let Some(found) = diag_owner(src, dest, udp) {
@@ -433,7 +449,7 @@ async fn udp_association(
             },
             n = app.recv(&mut data) => {
                 let len = n?;
-                if verify_uid && owner(src, dest, true) != expected {break}
+                if verify_uid && lookup_owner(src, dest, true).await? != expected {break}
                 reply.send_to(&data[..len], src).await?;
             },
             _ = tokio::time::sleep(IDLE) => break,
@@ -469,7 +485,7 @@ pub(super) async fn udp_loop(
         }
         let key = (src, dest);
         let current = if verify_uid {
-            owner(src, dest, true)
+            lookup_owner(src, dest, true).await?
         } else {
             None
         };
@@ -489,7 +505,7 @@ pub(super) async fn udp_loop(
             let expected = if verify_uid {
                 current
             } else {
-                owner(src, dest, true)
+                lookup_owner(src, dest, true).await?
             };
             if (verify_uid && expected.is_none())
                 || !opt.accepts(expected.map(|o| o.uid), dest.port())

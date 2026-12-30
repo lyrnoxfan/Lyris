@@ -216,7 +216,9 @@ async fn forward_tcp(
 ) -> Result<()> {
     sock.set_nodelay(true)?;
     let mut local = opt.connect().await?;
-    let uid = sockets::owner(src, dest, false).map(|owner| owner.uid);
+    let uid = sockets::lookup_owner(src, dest, false)
+        .await?
+        .map(|owner| owner.uid);
     ensure!(
         opt.accepts(uid, dest.port()),
         "unexpected TCP application identity"
@@ -231,7 +233,7 @@ async fn forward_tcp(
         },
     )
     .await?;
-    io::copy_bidirectional(&mut sock, &mut local).await?;
+    io::copy_bidirectional_with_sizes(&mut sock, &mut local, 32768, 32768).await?;
     Ok(())
 }
 pub async fn serve(path: &str, state: State) -> Result<()> {

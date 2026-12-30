@@ -203,6 +203,25 @@ def run(tmp, stack):
                 s.sendto(data, (fake, packet))
                 response, remote = s.recvfrom(2048)
                 assert response == data and remote[:2] == (fake, packet)
+            if os.getenv("LYRIS_VPN_UDP_BENCH") == "1":
+                # Small bursts keep the offered window bounded. Validate bytes,
+                # origin and sequence, allowing reordering but no duplicates.
+                import statistics
+
+                rates = []
+                payload = secrets.token_bytes(1096)
+                for trial in range(5):
+                    started = time.perf_counter()
+                    for batch in range(64):
+                        ids = set(range((trial * 64 + batch) * 16, (trial * 64 + batch + 1) * 16))
+                        for seq in ids:
+                            s.sendto(struct.pack("!I", seq) + payload, (fake, packet))
+                        while ids:
+                            data, remote = s.recvfrom(2048)
+                            assert remote[:2] == (fake, packet) and data[4:] == payload
+                            ids.remove(struct.unpack("!I", data[:4])[0])
+                    rates.append(1100 * 1024 * 8 / (time.perf_counter() - started) / 1e6)
+                print("UDP echo", node["transport"], host, "Mbit/s", round(statistics.median(rates), 2))
         cli("network", "control.sock", cwd=tmp)
     if os.getenv("LYRIS_VPN_BENCH") == "1":
         # Each sample uses the real TUN and an authenticated tunnel. Exclude
@@ -211,7 +230,9 @@ def run(tmp, stack):
 
         fake = resolve("10.77.0.1", False)
         first, rates = [], []
-        body = secrets.token_bytes(2 * 1024 * 1024)
+        mib = int(os.getenv("LYRIS_VPN_BENCH_MIB", "2"))
+        assert 1 <= mib <= 64
+        body = secrets.token_bytes(mib * 1024 * 1024)
         for _ in range(5):
             started = time.perf_counter()
             with socket.create_connection((fake, stream), timeout=15) as s:
@@ -220,8 +241,19 @@ def run(tmp, stack):
                 assert s.recv(1) == b"x"
                 first.append((time.perf_counter() - started) * 1000)
                 started = time.perf_counter()
-                s.sendall(body)
-                assert s.makefile("rb").read(len(body)) == body
+                if mib > 2:
+                    # Drain replies concurrently to avoid filling both windows.
+                    import concurrent.futures
+
+                    with concurrent.futures.ThreadPoolExecutor(1) as sender:
+                        sent = sender.submit(s.sendall, body)
+                        with s.makefile("rb") as reader:
+                            assert reader.read(len(body)) == body
+                        sent.result()
+                else:
+                    s.sendall(body)
+                    with s.makefile("rb") as reader:
+                        assert reader.read(len(body)) == body
                 rates.append(len(body) * 8 / (time.perf_counter() - started) / 1e6)
         print("TUN", node["transport"], "added payload RTT ms", delay, "first byte ms", round(statistics.median(first), 2),
               "echo Mbit/s", round(statistics.median(rates), 2), flush=True)

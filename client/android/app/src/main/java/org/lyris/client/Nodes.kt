@@ -278,10 +278,17 @@ private const val CHAINS = "\u0000"
         scope.launch {
             try {
                 val targets = if (check.isEmpty()) shown else p.nodes.filter { it.name in check }
-                targets.chunked(3).forEach { batch ->
-                    coroutineScope {
-                        batch.forEach { node ->
-                            launch {
+                val names = targets.map { it.name }.toSet()
+                model.probes.update { it - names }
+                // All three workers inherit the Compose main dispatcher. Claim
+                // the next node before suspending so slow nodes never hold a batch.
+                val pending = targets.iterator()
+                coroutineScope {
+                    repeat(minOf(3, targets.size)) {
+                        launch {
+                            while (pending.hasNext()) {
+                                ensureActive()
+                                val node = pending.next()
                                 val elapsed = runCatching { model.native.probe(node) }.getOrDefault(-1L)
                                 ensureActive()
                                 if (model.config.value?.nodes?.any { it.sameConfig(node) } == true) {

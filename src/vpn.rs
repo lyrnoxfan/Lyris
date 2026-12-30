@@ -258,14 +258,15 @@ async fn forward_udp(
 ) -> Result<()> {
     let target = Target::new(dest.ip().to_string(), dest.port())?;
     let (mut packet, live) = timeout(SETUP * 2, app.udp(target, "vpn", None)).await??;
-    let mut buf = vec![0; MTU + 1];
+    let mut buf = Vec::new();
     loop {
         tokio::select! {
             Some(bytes)=rx.recv()=>{packet.send(&bytes).await?;live.sent(bytes.len());}
-            n=packet.recv(&mut buf)=>{
-                let n=n?;
+            body=packet.recv_owned(&mut buf,MTU)=>{
+                let body=body?;
+                let n=body.len();
                 if n>payload_limit(dest){app.stats.queue_drops.fetch_add(1,Relaxed);continue}
-                tx.send((buf[..n].to_vec(),dest,source)).await?;
+                tx.send((body,dest,source)).await?;
                 live.received(n);
             }
             _=tokio::time::sleep(IDLE)=>return Ok(())
