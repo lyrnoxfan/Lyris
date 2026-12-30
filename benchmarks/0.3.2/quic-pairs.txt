@@ -1,0 +1,36 @@
+OLD 1
+Namespace(cc='auto', kib=768, rtt=280, loss=0.0) connect_ms 930 first_ms 1218 bulk_mbps 3.39 packets/dropped 638 0
+NEW 1
+Namespace(cc='auto', kib=768, rtt=280, loss=0.0) connect_ms 645 first_ms 938 bulk_mbps 5.03 packets/dropped 688 0
+OLD 1
+Namespace(cc='auto', kib=768, rtt=280, loss=1.0) connect_ms 1104 first_ms 1408 bulk_mbps 2.63 packets/dropped 682 6
+NEW 1
+Namespace(cc='auto', kib=768, rtt=280, loss=1.0) connect_ms 645 first_ms 942 bulk_mbps 3.81 packets/dropped 668 6
+OLD 1
+Namespace(cc='auto', kib=768, rtt=280, loss=3.0) connect_ms 966 first_ms 1273 bulk_mbps 0.33 packets/dropped 695 17
+NEW 1
+Namespace(cc='auto', kib=768, rtt=280, loss=3.0) connect_ms 615 first_ms 909 bulk_mbps 3.95 packets/dropped 704 17
+OLD 2
+Namespace(cc='auto', kib=768, rtt=280, loss=0.0) connect_ms 976 first_ms 1281 bulk_mbps 3.28 packets/dropped 656 0
+NEW 2
+Namespace(cc='auto', kib=768, rtt=280, loss=0.0) connect_ms 678 first_ms 978 bulk_mbps 4.99 packets/dropped 669 0
+OLD 2
+Namespace(cc='auto', kib=768, rtt=280, loss=1.0) connect_ms 889 first_ms 1191 bulk_mbps 2.59 packets/dropped 664 6
+NEW 2
+Namespace(cc='auto', kib=768, rtt=280, loss=1.0) connect_ms 588 first_ms 873 bulk_mbps 4.48 packets/dropped 679 6
+OLD 2
+Namespace(cc='auto', kib=768, rtt=280, loss=3.0) connect_ms 932 first_ms 1236 bulk_mbps 0.35 packets/dropped 711 17
+NEW 2
+Namespace(cc='auto', kib=768, rtt=280, loss=3.0) connect_ms 603 first_ms 891 bulk_mbps 6.02 packets/dropped 690 17
+OLD 3
+Namespace(cc='auto', kib=768, rtt=280, loss=0.0) connect_ms 876 first_ms 1181 bulk_mbps 3.38 packets/dropped 665 0
+NEW 3
+Namespace(cc='auto', kib=768, rtt=280, loss=0.0) connect_ms 581 first_ms 878 bulk_mbps 5.44 packets/dropped 714 0
+OLD 3
+Namespace(cc='auto', kib=768, rtt=280, loss=1.0) connect_ms 934 first_ms 1227 bulk_mbps 2.81 packets/dropped 717 6
+NEW 3
+Namespace(cc='auto', kib=768, rtt=280, loss=1.0) connect_ms 667 first_ms 949 bulk_mbps 4.56 packets/dropped 714 6
+OLD 3
+Namespace(cc='auto', kib=768, rtt=280, loss=3.0) connect_ms 903 first_ms 1200 bulk_mbps 0.3 packets/dropped 744 18
+NEW 3
+Namespace(cc='auto', kib=768, rtt=280, loss=3.0) connect_ms 600 first_ms 900 bulk_mbps 5.05 packets/dropped 710 17

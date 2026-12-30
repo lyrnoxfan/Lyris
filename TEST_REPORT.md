@@ -6,6 +6,26 @@
 - `tests/quic_path.py --rtt 280 --loss 3 --kib 768` 使用可复现的延迟和随机丢包中继，记录建连、首字节、首字节后吞吐及实际丢包数。在 v0.3.1 本地对照中，默认配置一次为 0.34 Mbps，同版手动 BBR 加大窗口一次为 3.14 Mbps。该实验同时改变拥塞控制和窗口，短传输包含慢启动，不能单独归因，也不能预测真实线路。
 - No handset, mobile carrier, public CA deployment or DPI resistance assessment. Tethering and bpf2socks remain experimental. Local tests cover isolated Linux interception, enrollment, real H2/H3 streams, DNS, TUN, key mismatches, revocation and recovery. Host UI rendering cannot validate a specific device.
 
+[60 组 FEC 与拥塞控制实验](benchmarks/0.3.2/results.md) · [QUIC 交替测试原始记录](benchmarks/0.3.2/quic-pairs.txt)
+
+独立回环实验覆盖 A–F 六种链路，含直连基线和三种拥塞控制与三种 FEC 模式的组合。已校验 60 行结果，另跑过纠删矩阵和编解码 CPU 测试。测试期间有并行构建，存在调度干扰。双跳回归测试还复现了 1 MiB 回显阻塞，修复转发时未排空嵌套 TLS 的问题。
+
+## Android 0.3.2
+
+33 项 JVM / Robolectric 测试通过，含 5 项界面测试。Release 构建、Lint、正式签名指纹、ARM64 ELF 与 16 KiB 对齐校验通过。Android 打包工具会把 gzip 资产还原为 tar。解出 APK 中的 `assets/bpf2socks-source.tar`，与构建输入解压后的内容逐字节匹配。真实 KernelSU 和 Android 网络共享还未验收。Both directions of the v0.3.1 / v0.3.2 compatibility check passed for TCP and UDP over both v1 transports.
+
+## QUIC 本地对照
+
+Linux AMD64 两端同时升级，原生 QUIC 自动预设，回环中继模拟 RTT 280 ms，前 24 个包后按固定随机种子丢包，传输 768 KiB 随机内容并校验。按版本交替测试，每格为三次中位数。建连计时包括本地 SOCKS 请求，吞吐从首字节起计。
+
+| 丢包 | 0.3.1 建连 ms | 0.3.2 建连 ms | 0.3.1 首字节 ms | 0.3.2 首字节 ms | 0.3.1 Mbps | 0.3.2 Mbps |
+|---|---:|---:|---:|---:|---:|---:|
+| 0% | 930 | 645 | 1218 | 938 | 3.38 | 5.03 |
+| 1% | 934 | 645 | 1227 | 942 | 2.63 | 4.48 |
+| 3% | 932 | 603 | 1236 | 900 | 0.33 | 5.05 |
+
+这是短传输模拟实验，受并发构建负载、调度、包数与丢包位置影响。新版同时调整了请求流水线、窗口、套接字缓冲区和拥塞控制。不能推断手机测速结果或判定运营商限速。复现脚本见 [tests/quic_path.py](https://github.com/lyrnoxfan/Lyris/blob/v0.3.2/tests/quic_path.py)。
+
 # 0.3.1 验证记录 · Verification record
 
 - 安装脚本在伪终端的本地 IPv4 样例中输出 113 字节的短链接。旧完整配置约 1950 字节。脚本支持刷新、更新和保留原凭据。验证错误签发者指纹、错误主机、重复兑换和撤销后认证失败。

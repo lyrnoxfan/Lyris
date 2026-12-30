@@ -15,7 +15,8 @@ manifest=$("$tools/aapt2" dump xmltree "$apk" --file AndroidManifest.xml)
 [[ $manifest != *android.permission.QUERY_ALL_PACKAGES* && $manifest != *'E: queries'* ]]
 unzip -p "$apk" lib/arm64-v8a/liblyris.so | cmp "$binary" -
 unzip -p "$apk" lib/arm64-v8a/libbpf2socks.so | cmp build/bridge/libbpf2socks.so -
-unzip -p "$apk" assets/bpf2socks-source.tar.gz | cmp build/bridge/bpf2socks-source.tar.gz -
+# AGP removes the .gz suffix and stores the decompressed asset in the APK.
+gzip -dc build/bridge/bpf2socks-source.tar.gz | cmp <(unzip -p "$apk" assets/bpf2socks-source.tar) -
 python3 - "$apk" <<'PY'
 import struct
 from pathlib import Path

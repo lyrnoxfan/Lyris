@@ -82,6 +82,10 @@ async fn pump(
             b.take(n).await;
         }
         dst.write_all(&buf[..n]).await?;
+        // A nested TLS stream may accept plaintext while its bounded
+        // transport is full. Drain ciphertext before waiting for the next
+        // application read, otherwise request/response peers can deadlock.
+        dst.flush().await?;
         count(n);
     }
 }

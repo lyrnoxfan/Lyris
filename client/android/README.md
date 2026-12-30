@@ -6,7 +6,7 @@
 
 bpf2socks 为实验性独立子进程，要求内核、cgroup、bpffs、SELinux 和 Root 策略均允许。它不支持共享，不会因探测失败自动改用另一个驱动。尚未验证 Realme / KernelSU。请先保留恢复脚本。独立构建前运行 `scripts/build-bridge.sh`，完整构建已包含此步。
 
-Fresh installs default to VPN. TPROXY can opt into already active and trusted tethering interfaces. Start tethering first, then start the daemon. Recheck after downstream changes. Experimental bpf2socks requires cgroups, BPF filesystem access and compatible device policy. It excludes tethering and fails closed on unsupported setup. The APK ships the standalone GPLv3 binary and source in `assets/bpf2socks-source.tar.gz`.
+Fresh installs default to VPN. TPROXY can opt into already active and trusted tethering interfaces. Start tethering first, then start the daemon. Recheck after downstream changes. Experimental bpf2socks requires cgroups, BPF filesystem access and compatible device policy. It excludes tethering and fails closed on unsupported setup. The APK ships the standalone GPLv3 binary and source in `assets/bpf2socks-source.tar`.
 
 [bpf2socks e95363c](https://github.com/Asterisk4Magisk/bpf2socks/tree/e95363ca969deee058742dfcd9bda5a88d2031c8) · [Pinned build and changes](scripts/build-bridge.sh)
 

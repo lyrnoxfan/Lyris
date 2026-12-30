@@ -11,8 +11,8 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from e2e import IP, cli, launch, load, port, save, stop, tcp, thread, udp, udp_fixture, wait
-from client_chain import bind
+from e2e import IP, cli, dns, launch, load, port, save, socks, stop, tcp, thread, udp, udp_fixture, wait
+from client_chain import bind, node_fixture
 
 
 def run(tmp, stack):
@@ -84,6 +84,38 @@ def run(tmp, stack):
     _, stream = bind(stack, socket.SOCK_STREAM)
     packets, packet = bind(stack)
     thread(udp_fixture, packets, [], False)
+    # Force the web peer to reauthenticate over the same local client after
+    # a policy change. Check DNS at the authenticated exit, not the entry.
+    for mode in ("h2", "h3"):
+        # Independent exit caches keep the 30 s DNS TTL from masking a test.
+        out, hits, _ = node_fixture(tmp, stack, "exit" + mode)
+        cp, dp = port(), port()
+        save(tmp / "client.json", dict(
+            listen=f"{IP}:{cp}", dns_listen=f"{IP}:{dp}",
+            nodes=[{**node, "transport": mode}, out], chain=[node["name"], out["name"]]))
+        client = launch(tmp, "client", "client.json")
+        stack.callback(stop, client)
+        wait(client, cp)
+        assert dns(dp) == IP and hits
+        assert dns(dp, True) == IP
+        tcp(cp, stream, size=2**20)
+        udp(cp, packet)
+        with socks(cp, stream)[0] as live:
+            live.settimeout(8)
+            live.sendall(b"?")
+            assert live.recv(1) == b"?"
+            save(conf, {**config, "registration": "off"})
+            proc.send_signal(signal.SIGHUP)
+            assert live.recv(1) == b""
+        time.sleep(0.4)
+        tcp(cp, stream)
+        save(conf, config)
+        proc.send_signal(signal.SIGHUP)
+        time.sleep(0.4)
+        tcp(cp, stream)
+        print("PASS", mode, "two hops, exit DNS and reauthentication after reload", flush=True)
+        stop(client)
+
     for transport in ("h2", "h3", "https"):
         cp = port()
         node.update(transport=transport)

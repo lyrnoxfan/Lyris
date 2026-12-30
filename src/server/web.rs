@@ -2,7 +2,7 @@
 //! never an IP address, client-supplied session ID, or shared upstream pool.
 use super::*;
 use crate::web::{EXPORT, h2_pipe, h3_server};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{fs, os::unix::fs::PermissionsExt, sync::OnceLock};
 
@@ -272,7 +272,21 @@ pub(super) async fn quic(inc: quinn::Incoming, state: State) -> Result<()> {
                     let(req,mut stream)=timeout(SETUP,resolver.resolve_request()).await??;
                     let action=s.route(&req);
                     stream.send_response(action.response()?).await?;
-                    if let Action::Page(_,body)=action{stream.send_data(body).await?;stream.finish().await?;return Ok(())}
+                    if let Action::Page(_,body)=action{
+                        stream.send_data(body).await?;
+                        stream.finish().await?;
+                        // Dropping QUIC's receive half immediately can race a
+                        // small POST body and cause an early STOP_SENDING.
+                        // Never buffer uploads or hold a stream indefinitely.
+                        let _ = timeout(Duration::from_secs(2), async {
+                            let mut left = 16384;
+                            while let Ok(Some(chunk)) = stream.recv_data().await {
+                                if chunk.remaining() >= left { break; }
+                                left -= chunk.remaining();
+                            }
+                        }).await;
+                        return Ok(())
+                    }
                     s.dispatch(action,h3_server(stream)).await
                 });
             }
