@@ -341,29 +341,31 @@ private const val CHAINS = "\u0000"
                     }
                 }
                 if (check.isEmpty()) Box {
-                    RoundAction(Ink.add, t("添加节点", "Add node")) { more = true }
-                    DropdownMenu(more, { more = false }) {
+                    RoundAction(Ink.add, t("添加节点", "Add node"), active = more) { more = true }
+                    LyrisMenu(more, { more = false }) {
                         val sources = listOf(
                             Triple("paste", Icons.Rounded.ContentPaste, t("从剪贴板导入", "Import from clipboard")),
                             Triple("file", Icons.Rounded.FolderOpen, t("从文件导入", "Import from file")),
                             Triple("qr", Icons.Rounded.QrCode, t("从图片识别二维码", "Read QR from image")),
                             Triple("import", Ink.edit, t("输入链接或 JSON", "Enter link or JSON")),
-                            Triple("subscription", Icons.Rounded.Refresh, if (p.subscription.isBlank())
-                                t("添加订阅", "Add subscription") else t("更新订阅", "Update subscription")),
                         )
                         for ((id, icon, text) in sources) {
-                            DropdownMenuItem(text = { Text(text) }, leadingIcon = {
-                                Icon(icon, null, Modifier.size(20.dp))
-                            }, onClick = { more = false; show(id) })
+                            LyrisMenuItem(icon, text) { more = false; show(id) }
                         }
+                        LyrisMenuDivider()
+                        LyrisMenuItem(
+                            Icons.Rounded.Refresh,
+                            if (p.subscription.isBlank()) t("添加订阅", "Add subscription") else t("更新订阅", "Update subscription"),
+                        ) { more = false; show("subscription") }
                         if (p.nodes.size >= 2) {
-                            HorizontalDivider()
-                            DropdownMenuItem(text = {
-                                Text(if (p.chains.isEmpty()) t("新建链路", "New chain") else t("链式代理", "Proxy chains"))
-                            }, leadingIcon = { Icon(Ink.link, null, Modifier.size(20.dp)) }, onClick = {
+                            LyrisMenuItem(
+                                Ink.link,
+                                if (p.chains.isEmpty()) t("新建链路", "New chain") else t("链式代理", "Proxy chains"),
+                                accent = true,
+                            ) {
                                 more = false
                                 if (p.chains.isEmpty()) buildChain(listOf("", "")) else show("chains")
-                            })
+                            }
                         }
                     }
                 }

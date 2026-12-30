@@ -41,11 +41,36 @@ def run(tmp, stack):
     wait(proc, sp)
     context = ssl.create_default_context(cafile=str(ca))
     context.set_alpn_protocols(["http/1.1"])
-    for path in ("/", "/stream", "/session", "/enroll"):
+    # Bare-IP and wrong-SNI probes must fail the TLS handshake without exposing the certificate.
+    for probe_sni in (None, "wrong.invalid"):
+        probe_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        probe_ctx.check_hostname = False
+        probe_ctx.verify_mode = ssl.CERT_NONE
+        failed = False
+        try:
+            with probe_ctx.wrap_socket(
+                socket.create_connection((IP, sp), timeout=5),
+                server_hostname=probe_sni,
+            ):
+                pass
+        except ssl.SSLError:
+            failed = True
+        assert failed, f"expected TLS rejection for SNI={probe_sni!r}"
+    for path in ("/", "/robots.txt", "/favicon.ico", "/stream", "/session", "/enroll"):
         with context.wrap_socket(socket.create_connection((IP, sp), timeout=8), server_hostname="localhost") as c:
             c.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
             response = c.makefile("rb").read()
-            assert (response.endswith(page) if path == "/" else b"404 Not Found" in response)
+            if path == "/":
+                assert response.endswith(page)
+            elif path == "/robots.txt":
+                assert b"200 OK" in response and b"User-agent: *" in response
+            elif path == "/favicon.ico":
+                assert b"204 No Content" in response
+            else:
+                assert b"404 Not Found" in response
+    with context.wrap_socket(socket.create_connection((IP, sp), timeout=8), server_hostname="localhost") as c:
+        c.sendall(b"GET / HTTP/1.1\r\nHost: wrong.invalid\r\n\r\n")
+        assert b"404 Not Found" in c.makefile("rb").read()
     # Cross-check ordinary site behavior using an independent HTTP stack.
     features = subprocess.check_output(["curl", "-q", "--version"]).split()
     for flag, version in (("--http2", "2"), ("--http3-only", "3")):

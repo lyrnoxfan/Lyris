@@ -3,11 +3,46 @@
 use super::*;
 use crate::web::{EXPORT, h2_pipe, h3_server};
 use bytes::{Buf, Bytes};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::{
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
+};
 use std::{fs, os::unix::fs::PermissionsExt, sync::OnceLock};
 
 type State = watch::Receiver<Arc<Service>>;
 type Tls = Arc<rustls::ServerConfig>;
+
+/// Serve the site certificate only when the TLS ClientHello SNI matches the
+/// configured domain. Bare-IP scans and wrong-SNI active probes fail the
+/// handshake without learning the domain or certificate.
+#[derive(Debug)]
+struct StrictSni {
+    domain: String,
+    cert: Arc<CertifiedKey>,
+}
+
+impl ResolvesServerCert for StrictSni {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let sni = client_hello.server_name()?;
+        if sni.eq_ignore_ascii_case(&self.domain) {
+            Some(self.cert.clone())
+        } else {
+            None
+        }
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 pub(super) fn configs(
     web: &config::Web,
@@ -31,10 +66,18 @@ pub(super) fn configs(
         &rustls::pki_types::ServerName::try_from(web.domain.as_str())?,
     )?;
     let key = PrivateKeyDer::from_pem_file(&web.private_key)?;
-    let mut tls = rustls::ServerConfig::builder_with_provider(lyris::crypto_provider())
+    let provider = lyris::crypto_provider();
+    let signing_key = provider.key_provider.load_private_key(key)?;
+    let certified = CertifiedKey::new(certs, signing_key);
+    certified.keys_match()?;
+    let resolver = Arc::new(StrictSni {
+        domain: web.domain.clone(),
+        cert: Arc::new(certified),
+    });
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        .with_cert_resolver(resolver);
     tls.max_early_data_size = 0;
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut qc = quinn::ServerConfig::with_crypto(Arc::new(
@@ -62,13 +105,15 @@ pub(super) fn index(web: &config::Web) -> Result<Bytes> {
     Ok(Bytes::from(html))
 }
 
+const ROBOTS_TXT: &[u8] = b"User-agent: *\nDisallow:\n";
+
 struct Session {
     state: State,
     binding: [u8; 32],
     account: OnceLock<String>,
 }
 enum Action {
-    Page(u16, Bytes),
+    Page(u16, &'static str, Bytes),
     Enroll(String),
     Auth(String),
     Flow(String),
@@ -76,7 +121,7 @@ enum Action {
 impl Session {
     fn route<T>(&self, req: &http::Request<T>) -> Action {
         let svc = self.state.borrow();
-        let missing = || Action::Page(404, Bytes::from_static(b"Not Found\n"));
+        let missing = || Action::Page(404, "text/plain", Bytes::from_static(b"Not Found\n"));
         let web = svc.cfg.web.as_ref().unwrap();
         if !req
             .uri()
@@ -85,11 +130,30 @@ impl Session {
         {
             return missing();
         }
-        if req.method() == http::Method::HEAD && req.uri().path() == "/" {
-            return Action::Page(200, Bytes::new());
-        }
-        if req.method() == http::Method::GET && req.uri().path() == "/" {
-            return Action::Page(200, svc.index.clone());
+        if matches!(req.method(), &http::Method::GET | &http::Method::HEAD) {
+            let head = req.method() == http::Method::HEAD;
+            return match req.uri().path() {
+                "/" => Action::Page(
+                    200,
+                    "text/html; charset=utf-8",
+                    if head {
+                        Bytes::new()
+                    } else {
+                        svc.index.clone()
+                    },
+                ),
+                "/robots.txt" => Action::Page(
+                    200,
+                    "text/plain; charset=utf-8",
+                    if head {
+                        Bytes::new()
+                    } else {
+                        Bytes::from_static(ROBOTS_TXT)
+                    },
+                ),
+                "/favicon.ico" => Action::Page(204, "image/x-icon", Bytes::new()),
+                _ => missing(),
+            };
         }
         if req.method() != http::Method::POST {
             return missing();
@@ -138,10 +202,13 @@ impl Session {
                     );
                     let certs = inner.get_ref().1.peer_certificates().context("identity")?;
                     svc.auth(certs)?;
-                    ensure!(identity::digest(&certs[0]) == id, "wrong identity");
+                    ensure!(
+                        ct_eq(identity::digest(&certs[0]).as_bytes(), id.as_bytes()),
+                        "wrong identity"
+                    );
                     let mut binding = [0; 32];
                     inner.read_exact(&mut binding).await?;
-                    ensure!(binding == self.binding, "channel mismatch");
+                    ensure!(ct_eq(&binding, &self.binding), "channel mismatch");
                     self.account
                         .set(id)
                         .map_err(|_| anyhow::anyhow!("duplicate auth"))?;
@@ -153,7 +220,10 @@ impl Session {
                         "enrollment protocol"
                     );
                     let token = wire::read(&mut inner, 64).await?;
-                    ensure!(identity::digest(&token) == hint, "wrong grant");
+                    ensure!(
+                        ct_eq(identity::digest(&token).as_bytes(), hint.as_bytes()),
+                        "wrong grant"
+                    );
                     let dir = identity::registration(&svc.cfg).context("closed")?;
                     let node = identity::redeem(dir, std::str::from_utf8(&token)?)?;
                     ensure!(
@@ -173,17 +243,37 @@ impl Session {
 }
 impl Action {
     fn response(&self) -> Result<http::Response<()>> {
-        let (code, mime) = match self {
-            Action::Page(200, _) => (200, "text/html; charset=utf-8"),
-            Action::Page(code, _) => (*code, "text/plain"),
-            _ => (200, "application/octet-stream"),
+        let (code, mime, cache) = match self {
+            Action::Page(200, mime, _) => (200, *mime, "public, max-age=300"),
+            Action::Page(code, mime, _) => (*code, *mime, "no-store"),
+            _ => (200, "application/octet-stream", "no-store"),
         };
-        Ok(http::Response::builder()
+        let mut builder = http::Response::builder()
             .status(code)
-            .header("content-type", mime)
-            .header("cache-control", "no-store")
-            .body(())?)
+            .header("cache-control", cache)
+            .header("x-content-type-options", "nosniff")
+            .header("referrer-policy", "no-referrer");
+        if code != 204 {
+            builder = builder.header("content-type", mime);
+        }
+        Ok(builder.body(())?)
     }
+}
+
+fn http1_host_matches(raw_headers: &[u8], domain: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(raw_headers) else {
+        return false;
+    };
+    for line in text.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("host")
+        {
+            let host = value.trim();
+            let host = host.split_once(':').map_or(host, |(h, _)| h);
+            return host.eq_ignore_ascii_case(domain);
+        }
+    }
+    false
 }
 
 pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
@@ -191,21 +281,73 @@ pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
     let mut io = timeout(SETUP, tokio_rustls::TlsAcceptor::from(tls).accept(sock)).await??;
     if io.get_ref().1.alpn_protocol() != Some(b"h2") {
         // Small static HTTP/1.1 site. No proxy operations on this path.
-        return timeout(SETUP,async{
-            let mut req=Vec::new();let mut buf=[0;1024];
-            while !req.windows(4).any(|x|x==b"\r\n\r\n"){
-                let n=io.read(&mut buf).await?;ensure!(n>0 && req.len()+n<=16384,"request length");
+        return timeout(SETUP, async {
+            let mut req = Vec::new();
+            let mut buf = [0; 1024];
+            while !req.windows(4).any(|x| x == b"\r\n\r\n") {
+                let n = io.read(&mut buf).await?;
+                ensure!(n > 0 && req.len() + n <= 16384, "request length");
                 req.extend(&buf[..n]);
             }
-            let line=req.split(|b|*b==13).next().unwrap_or_default();
-            let (status,body)=if matches!(line,b"GET / HTTP/1.1"|b"HEAD / HTTP/1.1"){
-                ("200 OK",state.borrow().index.clone())
-            }else{("404 Not Found",Bytes::from_static(b"Not Found\n"))};
-            io.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n",body.len()).as_bytes()).await?;
-            if !line.starts_with(b"HEAD "){io.write_all(&body).await?;}
+            let line = req.split(|b| *b == 13).next().unwrap_or_default();
+            let svc = state.borrow().clone();
+            let domain = &svc.cfg.web.as_ref().unwrap().domain;
+            let valid_host = http1_host_matches(&req, domain);
+            let head = line.starts_with(b"HEAD ");
+            let (status, mime, cache, body) = if valid_host
+                && matches!(line, b"GET / HTTP/1.1" | b"HEAD / HTTP/1.1")
+            {
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "public, max-age=300",
+                    svc.index.clone(),
+                )
+            } else if valid_host
+                && matches!(
+                    line,
+                    b"GET /robots.txt HTTP/1.1" | b"HEAD /robots.txt HTTP/1.1"
+                )
+            {
+                (
+                    "200 OK",
+                    "text/plain; charset=utf-8",
+                    "public, max-age=300",
+                    Bytes::from_static(ROBOTS_TXT),
+                )
+            } else if valid_host
+                && matches!(
+                    line,
+                    b"GET /favicon.ico HTTP/1.1" | b"HEAD /favicon.ico HTTP/1.1"
+                )
+            {
+                ("204 No Content", "", "public, max-age=300", Bytes::new())
+            } else {
+                (
+                    "404 Not Found",
+                    "text/plain",
+                    "no-store",
+                    Bytes::from_static(b"Not Found\n"),
+                )
+            };
+            let mut hdr = format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nCache-Control: {cache}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+            );
+            if !mime.is_empty() {
+                hdr.push_str(&format!(
+                    "Content-Type: {mime}\r\nContent-Length: {}\r\n",
+                    body.len()
+                ));
+            }
+            hdr.push_str("\r\n");
+            io.write_all(hdr.as_bytes()).await?;
+            if !head && !body.is_empty() {
+                io.write_all(&body).await?;
+            }
             io.shutdown().await?;
             Ok(())
-        }).await?;
+        })
+        .await?;
     }
     let binding = io
         .get_ref()
@@ -236,8 +378,17 @@ pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
                 let s=session.clone();
                 tasks.spawn(async move{
                     let action=s.route(&req);
-                    let mut tx=respond.send_response(action.response()?,false)?;
-                    if let Action::Page(_,body)=action{tx.send_data(body,true)?;return Ok(())}
+                    let response=action.response()?;
+                    if let Action::Page(_,_,body)=action{
+                        if body.is_empty(){
+                            respond.send_response(response,true)?;
+                        }else{
+                            let mut tx=respond.send_response(response,false)?;
+                            tx.send_data(body,true)?;
+                        }
+                        return Ok(())
+                    }
+                    let tx=respond.send_response(response,false)?;
                     s.dispatch(action,h2_pipe(tx,req.into_body())).await
                 });
             }
@@ -272,8 +423,10 @@ pub(super) async fn quic(inc: quinn::Incoming, state: State) -> Result<()> {
                     let(req,mut stream)=timeout(SETUP,resolver.resolve_request()).await??;
                     let action=s.route(&req);
                     stream.send_response(action.response()?).await?;
-                    if let Action::Page(_,body)=action{
-                        stream.send_data(body).await?;
+                    if let Action::Page(_,_,body)=action{
+                        if !body.is_empty(){
+                            stream.send_data(body).await?;
+                        }
                         stream.finish().await?;
                         // Dropping QUIC's receive half immediately can race a
                         // small POST body and cause an early STOP_SENDING.

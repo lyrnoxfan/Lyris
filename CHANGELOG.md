@@ -1,3 +1,12 @@
+# Unreleased
+
+- 修复 Root TPROXY 在 Android `iptables -t mangle -S` 下因全字默认掩码误报 `guard_mark` 的问题，改为精确词元解析策略路由表与优先级。
+- 修复 Root `bpf2socks` 启动后无网络的问题：子进程保持 `euid=0` 同时 `setresgid(app_uid)` 防止自身循环和系统 `netd` DNS 误绕过；新增 `fd7a:7374:6572:6973::/64` IPv6 局部策略路由与回滚清理；接入 `NETLINK_SOCK_DIAG` O(1) 套接字属主查询并保留 `/proc/net/*` 回退；修正双栈端口预检与 UDP ASSOCIATE 非致命并发处理。
+- 强化 HTTPS V2 隐私与抗主动探测：新增严格 SNI 证书解析器（裸 IP 与错误域名探测直接拒绝 TLS 握手、不暴露域名证书）、HTTP/1.1 严格 `Host` 校验、恒定时间 RFC 9266 通道绑定与凭据摘要比对、显式关闭 TLS early data，并补充常见静态路径 `/robots.txt` 与 `/favicon.ico`。
+- `lyris.sh` 完善 HTTPS V2 一键搭建：无参交互运行可选经典模式或 HTTPS V2，支持 `lyris.sh https <域名>` 自动发现既有证书或通过 Certbot 申请 Let's Encrypt 证书并安装自动续签钩子，未提供首页时自动生成静态伪装页。
+- 美化 Android 节点页 `+` 下拉菜单（`LyrisMenu` / `LyrisMenuItem`），统一 `22.dp` 圆角卡片、细边框、柔和图标徽章与分组分隔线，重写中英文 README。
+- Fixed Android Root TPROXY false-positive `guard_mark` conflicts and Root `bpf2socks` zero-network issues (GID self-bypass isolation, IPv6 local token route, `NETLINK_SOCK_DIAG` owner lookup, dual-stack bridge port probe). Hardened HTTPS V2 with strict SNI enforcement, HTTP/1.1 `Host` checks, constant-time channel binding, disabled TLS 0-RTT, and one-click `lyris.sh https` provisioning. Harmonized the Android add-node dropdown menu and reorganized both READMEs.
+
 # 0.3.2
 
 - 增加自有域名的 HTTPS 入口、网页、HTTP/2 和 HTTP/3 复用、独立的网站和设备验证、注册策略及证书更新。旧节点沿用 v1。

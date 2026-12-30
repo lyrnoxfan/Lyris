@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 当前 main（0.3.2 后续完善）：修复 Android Root TPROXY 误报 `guard_mark`（排除 iptables 全字默认掩码及精确解析策略路由表/优先级）、修复 Root `bpf2socks` 断网（`setresgid` 避免自身回环与系统 DNS 绕过冲突、补齐 IPv6 `fd7a:7374:6572:6973::/64` 局部路由与 `NETLINK_SOCK_DIAG` 属主查询、非致命 UDP 信号量）；强化 HTTPS V2 抗主动探测（严格 SNI 证书解析拒绝裸 IP/错域名握手、HTTP/1.1 严格 `Host` 校验、恒定时间通道绑定比对、禁用 TLS 0-RTT、补充 `/robots.txt` 与 `/favicon.ico`）；`lyris.sh` 支持 HTTPS V2 真正一键部署（交互模式选择、自动复用或 Certbot 申请 Let's Encrypt 证书与续签钩子、自动生成静态首页）；美化 Android 节点页 `+` 下拉菜单以统一圆角卡片与图标徽章风格，重写中英文 README。真机（KernelSU / TPROXY / bpf2socks）验证仍待设备实测。
 - 0.3.2 支持可选自有域名 HTTPS、HTTP/2 和 HTTP/3、VPN 首选、Root 错误细分、实验性 bpf2socks 与 TPROXY 共享。参见 docs/https.md 和 TEST_REPORT.md。真机验证尚未完成。
 - 0.3.1 增加短链接与 TCP 默认值，保留每节点传输选择。Root 启动有明确就绪反馈，兼容配置走私有套接字热更新。设备实测仍需 RMX8899 与 KernelSU，请勿将隔离容器或 Linux TUN 成绩视为手机实测。
 - v0.3.0 将正式 APK、对应的 Android 内核、双架构 Linux 安装包、在线与单文件安装器一起发布。首次安装默认在终端显示 phone 节点，支持 node、invite、revoke。下次发版同步调整 Cargo 版本、Android 版本、lyris.sh 的固定标签与 README 的 APK 链接。

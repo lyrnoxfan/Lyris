@@ -1,59 +1,134 @@
 # Lyris
 
-Host a proxy on your Linux server and connect from Android with a single APK. Use VPN without Root or choose TPROXY or experimental bpf2socks on a rooted phone.
+A self-hosted proxy tuned for mainland China network conditions. The server runs as a single binary with TLS 1.3 mutual authentication and HTTPS V2 (443 co-hosted static site + HTTP/2 & HTTP/3), paired with a single Android APK supporting rootless VPN as well as Root TPROXY and bpf2socks.
 
-**[Download Android](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.2/Lyris-v0.3.2-arm64-v8a.apk)** · **[Download the Linux installer](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh)** · [Release notes](https://github.com/lyrnoxfan/Lyris/releases/latest) · [中文](README.md)
+[Download Android APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.2/Lyris-v0.3.2-arm64-v8a.apk) · [Offline Linux Installer](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh) · [Release Notes](https://github.com/lyrnoxfan/Lyris/releases/latest) · [中文](README.md)
 
-Already have a `lyris://` link? Skip to [Connect your phone](#connect-your-phone).
+---
 
-**Official releases upgrade in place.** The android-latest test build uses a different signature. Back up before switching.
+## Highlights
 
-## Run this on the server
+- **Strong Encryption & Probe Resistance**: End-to-end TLS 1.3. HTTPS V2 serves a real static site alongside HTTP/2 and HTTP/3 proxy traffic on port 443, enforcing strict SNI verification (bare-IP and mismatched-SNI probes fail handshake without exposing the server certificate), strict `Host` validation, constant-time RFC 9266 channel binding, and zero credential logging.
+- **Flexible Transports & Multi-Hop Chains**: Classic mode (TCP / QUIC) and HTTPS V2 (HTTP/2 / HTTP/3) with automatic fallback, plus native 2–4 hop proxy chains in the Android client.
+- **Mainland China Routing & Encrypted DNS**: Built-in offline **Mainland China** direct ruleset with DoH, DoT, and proxied DNS support to prevent DNS leaks and unnecessary proxying.
+- **Versatile Android Interception**: Rootless Android 10+ VPN out of the box, or Root dual-stack TPROXY and standalone `bpf2socks` for persistent background interception.
+
+<p align="center">
+  <img src="docs/screens/main/nodes.png" width="31%" alt="Node list and connection switch">
+  <img src="docs/screens/main/chain-editor.png" width="31%" alt="Multi-hop chain editor">
+  <img src="docs/screens/main/routing.png" width="31%" alt="Mainland China routing and rules">
+</p>
+
+---
+
+## Quick Start
+
+> Already have a `lyris://` import link? Jump straight to [Step 2: Connect from Android](#step-2-connect-from-android).
+
+### Step 1: Deploy the Server (Choose One)
+
+Requires a Linux server with `systemd` (Debian or Ubuntu recommended; AMD64 and ARM64 detected automatically), run as `root` or via `sudo`.
+
+#### Option A: HTTPS V2 (Recommended — with a Domain)
+
+Shares **port 443** with a real HTTPS static page plus HTTP/2 and HTTP/3 proxy support. The script reuses existing Certbot/`acme.sh` certificates or obtains a Let's Encrypt certificate automatically with a renewal hook, and generates a clean default landing page when no HTML file is specified:
+
+```bash
+bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) https your.domain.com
+```
+
+- **Requirements**: Point `your.domain.com` to your server's public IP and allow **TCP 443** and **UDP 443** in your firewall / security group (plus **TCP 80** temporarily for automatic certificate issuance).
+- **Custom options**: Pass `--email you@example.com`, or supply existing certificates and a custom page with `lyris.sh https your.domain.com fullchain.pem privkey.pem [index.html]`. See [HTTPS V2 Guide](docs/https.en.md).
+
+#### Option B: Classic Mode (Quick IP Deployment — No Domain Needed)
+
+Auto-detects your public IP and configures TLS 1.3 mTLS without requiring a domain or public CA certificate:
 
 ```bash
 bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh)
 ```
 
-Use root or sudo on Debian or Ubuntu with systemd. The installer selects the AMD64 or ARM64 build, detects your public IP and starts the service at boot.
+- When run interactively on a fresh host, the bare command also prompts you to choose between **1) Classic mode** and **2) HTTPS V2**.
+- **Firewall ports**: Allow **TCP 4433** (and **UDP 4433** if using QUIC).
+- **Offline install**: If the server cannot reach GitHub directly, upload the [single-file offline installer](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh) and run `bash lyris-offline.sh`.
 
-**Copy the entire line starting with `lyris://s/`** and redeem it once within ten minutes. Your imported node remains usable afterwards. Keep the link private.
+> Copy the full short link printed at the end (`lyris://w/...` or `lyris://s/...`). It is valid for **10 minutes and one redemption**; once imported, the node stays usable long-term. Keep the link private.
 
-Allow **TCP 4433** in the cloud security group and host firewall. For QUIC, also allow **UDP 4433**. To install without downloading the binaries on the server, copy the single-file installer above to it and run `bash lyris-offline.sh`.
+---
 
-[Custom host or port](docs/deploy.en.md#quick-install) · [Manage devices](docs/deploy.en.md#manage-devices) · [Inspect the script](lyris.sh)
+### Step 2: Connect from Android
 
-**Have a domain and certificate?** [Install a fresh HTTPS endpoint on port 443](docs/https.en.md) to serve a page and use HTTP/2 or HTTP/3. Import its `lyris://w/` link with the new APK. HTTP/2 is the default. Upgrades preserve v1.
+1. **Install the app**: Download and install the [Android APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.2/Lyris-v0.3.2-arm64-v8a.apk) (Android 10+, ARM64).
+2. **Import the node**: Copy the link, open **Nodes → ＋ → Import from clipboard**, and confirm the server address.
+3. **Connect**: Select the node, tap the power button, and approve the Android VPN prompt (fresh installs default to rootless **VPN** mode).
+4. **Customize**:
+   - **Split routing**: Choose **Mainland China** under **Routing** to bypass domestic traffic while proxying everything else.
+   - **Switch transport**: Tap edit on any node to choose **HTTP/2 / HTTP/3 / Auto** (HTTPS V2) or **TCP / QUIC / Auto** (Classic).
+   - **Proxy chains**: Long-press the entry node, select 2–4 nodes in order, and tap the chain icon to save.
 
-## Connect your phone
+---
 
-1. Install the APK above on an ARM64 phone running Android 10 or later.
-2. Copy the link and choose **Nodes → ＋ → Import from clipboard**. Confirm the server address.
-3. Fresh installs default to VPN. Change it in **Settings → Network mode**. Return to **Nodes**, select your node, tap the power button and approve the Android VPN prompt.
+## Android Interception Modes
 
-**Choose the transport per node.** Edit the node and select **TCP**, **UDP · QUIC** or **Auto**. New short links default to TCP. Saved nodes keep their selection. Auto tries QUIC first and falls back to TCP on a connection timeout.
+Switch modes anytime in **Settings → Network mode**:
 
-For direct access to mainland China and a proxy everywhere else, choose **Mainland China** in Routing. To chain two to four saved nodes, long-press the first, select the rest in order, tap the chain icon and save.
+| Mode | Requirement | Persistent Daemon | Notes |
+| :--- | :--- | :---: | :--- |
+| **VPN** (default) | Rootless | Foreground service | Best compatibility; requires no system changes |
+| **Root · TPROXY** | Root | Yes | Dual-stack transparent proxy with tethering support |
+| **Root · bpf2socks** | Root (eBPF) | Yes | Standalone GPLv3 `bpf2socks` cgroup bridge (experimental) |
+| **Local** | None | Foreground service | Exposes local SOCKS5 / HTTP ports without altering system routing |
 
-<p>
-  <img src="docs/screens/main/nodes.png" width="32%" alt="Select a node and connect">
-  <img src="docs/screens/main/chain-editor.png" width="32%" alt="Reorder saved nodes in a chain">
-  <img src="docs/screens/main/routing.png" width="32%" alt="Routing options">
-</p>
+> Before using Root interception, save the [Android recovery script](client/android/scripts/recover-android.sh). KernelSU and sleep recovery on Android 17 still need additional on-device verification.
 
-## Common questions
+---
 
-**Expired link?** Repeat the installer command for a fresh link. Existing imports stay authorized. [Create a separate node](docs/deploy.en.md#manage-devices) for each additional device.
+## Common Server Commands
 
-**Upgrading a server?** Keep your existing nodes. To update QUIC on both ends, update the APK and run the following command on the server. The service briefly restarts and keeps existing credentials.
+| Task | Command |
+| :--- | :--- |
+| Install / reissue short link | `bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh)` |
+| One-click HTTPS V2 deploy | `bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) https your.domain.com` |
+| Upgrade in place (keeps credentials) | `bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) update` |
+| Manage devices / revoke / renew | See [Server & Docker Guide](docs/deploy.en.md#manage-devices) and [HTTPS V2 Guide](docs/https.en.md) |
 
-```bash
-bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) update
-```
+---
 
-**Switching from the test build?** The `android-latest` signing certificate differs from the release certificate. Stop the proxy and export an encrypted backup before uninstalling the test build. Install the release and restore your backup. Previous official builds can upgrade in place.
+## FAQ
 
-**Want to close the app while staying connected?** Rooted phones can use the [TPROXY daemon](client/android/README.md). Save the [recovery script](client/android/scripts/recover-android.sh) first. KernelSU and sleep recovery still need Android 17 device tests.
+<details>
+<summary><b>Short link expired, or adding a second device?</b></summary>
 
-Lyris source is public, with all rights reserved for original work. The APK includes a separate GPLv3 bpf2socks executable and its corresponding source.
+- **Expired link**: Re-run the installer command to mint a fresh 10-minute link; existing imported devices remain authorized.
+- **Additional devices**: [Create a dedicated node credential](docs/deploy.en.md#manage-devices) per device so each one can be revoked independently.
+</details>
 
-[Server and Docker](docs/deploy.en.md) · [Troubleshooting](docs/operations.md) · [Build](docs/development.md) · [Protocol](docs/protocol.en.md) · [Tests](TEST_REPORT.md) · [Security](SECURITY.md) · [License](LICENSE)
+<details>
+<summary><b>Do I need to re-import nodes after upgrading the server?</b></summary>
+
+No. Running `lyris.sh update` briefly restarts the service while preserving existing credentials and protocol configuration (upgrades never switch Classic v1 to HTTPS V2 automatically).
+</details>
+
+<details>
+<summary><b>Switching between the android-latest test build and official releases?</b></summary>
+
+Official releases upgrade in place. Because `android-latest` uses a different signing key, stop the proxy, export an encrypted backup, uninstall the test build, install the official APK, and restore your backup.
+</details>
+
+---
+
+## Documentation
+
+| Guide | Topics |
+| :--- | :--- |
+| [HTTPS V2 Guide](docs/https.en.md) | Port 443 deployment, auto/manual renewal, strict SNI & probe resistance |
+| [Server & Docker](docs/deploy.en.md) | Custom hosts/ports, device management, Docker & systemd |
+| [Android Manual](client/android/README.md) | VPN / Root TPROXY / bpf2socks, tethering & recovery |
+| [Protocol](docs/protocol.en.md) | Lyris wire protocol, authentication & security boundaries |
+| [Operations](docs/operations.md) | Troubleshooting, diagnostics & logs |
+| [Development](docs/development.md) | Building the Rust core and Android APK locally |
+| [Test Report](TEST_REPORT.md) · [Security](SECURITY.md) | Verified test scope & vulnerability disclosure |
+
+---
+
+Lyris source is public with all rights reserved for original work (see [LICENSE](LICENSE)). The Android APK bundles a separate GPLv3 `bpf2socks` executable and its corresponding source; the Lyris core remains independent of full proxy programs.

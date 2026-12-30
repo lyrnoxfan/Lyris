@@ -260,7 +260,7 @@ fn tethering() -> Result<Vec<String>> {
 }
 
 fn mark_value(v: &str) -> Option<u32> {
-    if let Some(hex) = v.strip_prefix("0x") {
+    if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
         u32::from_str_radix(hex, 16).ok()
     } else {
         v.parse().ok()
@@ -268,8 +268,10 @@ fn mark_value(v: &str) -> Option<u32> {
 }
 fn occupied_marks(inventory: &str) -> Result<u32> {
     let mut occupied = 0;
-    // A netd --and-mark is a keep mask. Counting preserved bits as
-    // allocated, or treating every hex constant as a mark, exhausts the pool.
+    // Android netd and OEM mangle chains commonly emit full-word masks such as
+    // CONNMARK --nfmask 0xffffffff, MARK --set-xmark <val>/0xffffffff (the
+    // canonical iptables -S format for --set-mark), or --and-mark 0x0.
+    // Counting those full-word defaults as claiming all 32 bits exhausts the pool.
     for line in inventory.lines() {
         let mut words = line.split_ascii_whitespace();
         while let Some(op) = words.next() {
@@ -292,14 +294,60 @@ fn occupied_marks(inventory: &str) -> Result<u32> {
                 .split_once('/')
                 .map_or((spec, None), |(v, m)| (v, Some(m)));
             let value = mark_value(value).context("unknown mark")?;
+            let mask = match mask {
+                Some(m) => Some(mark_value(m).context("unknown mask")?),
+                None => None,
+            };
             occupied |= match (op, mask) {
-                ("--and-mark", None) => !value,
-                (_, Some(mask)) => value | mark_value(mask).context("unknown mask")?,
+                ("--and-mark", None) => {
+                    if value == 0 {
+                        0
+                    } else {
+                        !value
+                    }
+                }
+                ("--nfmask", None) => {
+                    if value == u32::MAX {
+                        0
+                    } else {
+                        value
+                    }
+                }
+                (_, Some(u32::MAX)) => value,
+                (_, Some(mask)) => value | mask,
                 _ => value,
             };
         }
     }
     Ok(occupied)
+}
+
+fn used_tables(inventory: &str) -> std::collections::HashSet<u32> {
+    let mut out = std::collections::HashSet::new();
+    for line in inventory.lines() {
+        let words: Vec<_> = line.split_ascii_whitespace().collect();
+        for pair in words.windows(2) {
+            if matches!(pair[0], "lookup" | "table")
+                && let Ok(n) = pair[1].parse::<u32>()
+            {
+                out.insert(n);
+            }
+        }
+    }
+    out
+}
+
+fn used_priorities(inventory: &str) -> std::collections::HashSet<u32> {
+    let mut out = std::collections::HashSet::new();
+    for line in inventory.lines() {
+        if let Some(first) = line.split_ascii_whitespace().next()
+            && let Some(num) = first.strip_suffix(':')
+            && let Ok(n) = num.parse::<u32>()
+        {
+            out.insert(n);
+        }
+    }
+    out
 }
 
 pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> {
@@ -332,7 +380,12 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
         );
     }
     let mut used = String::new();
-    if !opt.bpf2socks {
+    if opt.bpf2socks {
+        stage(b'I')?;
+        used.push_str(&tool("ip", "-6 -N rule show")?);
+        stage(b'T')?;
+        used.push_str(&tool("ip", "-6 -N route show table all")?);
+    } else {
         for six in families(v6) {
             let family = if six { "-6" } else { "-4" };
             stage(if six { b'6' } else { b'4' })?;
@@ -357,11 +410,13 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
         .find(|m| m & occupied == 0)
         .context("no unclaimed fwmark bit")?;
     stage(b'T')?;
+    let tables = used_tables(&used);
     let table = (28000..29000)
-        .find(|i| !used.contains(&i.to_string()))
+        .find(|i| !tables.contains(i))
         .context("routing tables in use")?;
+    let priorities = used_priorities(&used);
     let priority = (9050..9100)
-        .find(|i| !used.contains(&format!("{i}:")))
+        .find(|i| !priorities.contains(i))
         .context("routing priority in use")?;
     stage(b'J')?;
     let p = Plan {
@@ -440,6 +495,54 @@ impl Plan {
             ) && fields.windows(2).any(|v| v == ["table", &*table])
                 && fields.windows(2).any(|v| v == ["proto", "242"])
         })
+    }
+
+    // bpf2socks rewrites IPv6 traffic to its /64 ULA token prefix. Unlike
+    // 127.128.0.0/9, Linux does not have a built-in local route for it.
+    const BPF_TOKEN_V6: &str = "fd7a:7374:6572:6973::/64";
+
+    fn bpf_policy_present(&self, rules: &str) -> bool {
+        let priority = format!("{}:", self.priority);
+        let table = self.table.to_string();
+        rules.lines().any(|line| {
+            line.split_ascii_whitespace().eq([
+                &*priority,
+                "from",
+                "all",
+                "to",
+                Self::BPF_TOKEN_V6,
+                "lookup",
+                &*table,
+            ])
+        })
+    }
+
+    fn bpf_route_present(&self, routes: &str) -> bool {
+        let table = self.table.to_string();
+        routes.lines().any(|line| {
+            let fields: Vec<_> = line.split_ascii_whitespace().collect();
+            matches!(
+                &*fields,
+                ["2" | "local", Self::BPF_TOKEN_V6, "dev", "lo", ..]
+            ) && fields.windows(2).any(|v| v == ["table", &*table])
+                && fields.windows(2).any(|v| v == ["proto", "242"])
+        })
+    }
+
+    fn bpf_route(&self, op: &str) -> [String; 2] {
+        [
+            format!(
+                "-6 route {op} local {} dev lo proto 242 table {}",
+                Self::BPF_TOKEN_V6,
+                self.table
+            ),
+            format!(
+                "-6 rule {op} priority {} to {} lookup {}",
+                self.priority,
+                Self::BPF_TOKEN_V6,
+                self.table
+            ),
+        ]
     }
 
     fn chains(&self) -> (String, String) {
@@ -561,6 +664,21 @@ impl Plan {
         rules
     }
 }
+pub(super) fn apply_bpf(l: &Lease) -> Result<()> {
+    let p = &l.plan;
+    ensure!(p.bpf, "expected bridge");
+    for route in p.bpf_route("add") {
+        tool("ip", &route)?;
+    }
+    super::daemon::stage(b'Y')?;
+    ensure!(
+        p.bpf_policy_present(&tool("ip", "-6 -N rule show")?)
+            && p.bpf_route_present(&tool("ip", "-6 -N route show table all")?),
+        "bpf IPv6 token routing verification failed"
+    );
+    super::daemon::stage(b'A')?;
+    Ok(())
+}
 pub(super) fn apply(l: &Lease) -> Result<()> {
     let p = &l.plan;
     ensure!(!p.bpf, "unexpected bridge");
@@ -605,7 +723,20 @@ fn remove(uid: u32) -> Result<()> {
         return Ok(());
     }
     if p.bpf {
-        super::bridge::cleanup(uid, p.tag)?;
+        let bridge_res = super::bridge::cleanup(uid, p.tag);
+        let rules = || tool("ip", "-6 -N rule show");
+        let routes = || tool("ip", "-6 -N route show table all");
+        let [route, rule] = p.bpf_route("del");
+        if rules().is_ok_and(|s| p.bpf_policy_present(&s)) {
+            let _ = tool("ip", &rule);
+        }
+        if routes().is_ok_and(|s| p.bpf_route_present(&s)) {
+            let _ = tool("ip", &route);
+        }
+        let failed = rules().map_or(true, |s| p.bpf_policy_present(&s))
+            || routes().map_or(true, |s| p.bpf_route_present(&s));
+        bridge_res?;
+        ensure!(!failed, "bpf route cleanup incomplete, journal retained");
         fs::remove_file(path(uid))?;
         File::open(root())?.sync_all()?;
         return Ok(());
@@ -1024,5 +1155,59 @@ mod tests {
                 plan.route(v6, "del")
             );
         }
+        assert!(
+            plan.bpf_policy_present("9060:\tfrom all to fd7a:7374:6572:6973::/64 lookup 28400")
+        );
+        assert!(
+            !plan.bpf_policy_present("9060:\tfrom all to fd7a:7374:6572:6973::/64 lookup 284001")
+        );
+        assert!(plan.bpf_route_present(
+            "2 fd7a:7374:6572:6973::/64 dev lo table 28400 proto 242 metric 1024 pref medium"
+        ));
+        assert!(!plan.bpf_route_present(
+            "2 fd7a:7374:6572:6973::/64 dev lo table 28400 proto 241 metric 1024 pref medium"
+        ));
+        assert_eq!(
+            plan.bpf_route("add").map(|a| a.replace(" add ", " del ")),
+            plan.bpf_route("del")
+        );
+    }
+
+    #[test]
+    fn android_mangle_full_masks_do_not_exhaust_pool() {
+        let inventory = "\
+-A oem_mangle_out -j CONNMARK --restore-mark --nfmask 0xffffffff --ctmask 0xffffffff
+-A oem_mangle_post -j CONNMARK --save-mark --nfmask 0xffffffff --ctmask 0xffffffff
+-A qcom_qos -j MARK --set-xmark 0x100/0xffffffff
+-A qcom_clear -j MARK --set-xmark 0x0/0xffffffff
+-A legacy_clear -j MARK --and-mark 0x0
+-A partial_connmark -j CONNMARK --restore-mark --nfmask 0x00400000 --ctmask 0x00400000
+10500: from all fwmark 0x0/0xffff lookup 100
+13000: from all fwmark 0x10064/0x1ffff lookup 1024
+14000: from all fwmark 0xc0000/0xd0000 lookup 1025
+15000: from all fwmark 0x0/0x20000 lookup 1026
+16000: from all fwmark 0x0/0x100000 lookup 1027";
+        let occupied = occupied_marks(inventory).unwrap();
+        // Bits 0..20 and bit 22 are occupied, while bit 28 (0x10000000) remains free.
+        assert_eq!(occupied & (1 << 22), 1 << 22);
+        assert_eq!(occupied & (1 << 28), 0);
+        let mark = (21..29)
+            .rev()
+            .map(|bit| 1u32 << bit)
+            .find(|m| m & occupied == 0);
+        assert_eq!(mark, Some(1 << 28));
+
+        let tables = used_tables(
+            "100: from all lookup 28000\nlocal 10.0.0.1 dev lo table 28001\n# comment 28002",
+        );
+        assert!(tables.contains(&28000));
+        assert!(tables.contains(&28001));
+        assert!(!tables.contains(&28002));
+
+        let prios = used_priorities(
+            "9050: from all lookup 100\n32766: from all to 2001:db8:9051::/48 lookup main",
+        );
+        assert!(prios.contains(&9050));
+        assert!(!prios.contains(&9051));
     }
 }

@@ -120,6 +120,7 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     let result = async {
         daemon::stage(b'A')?;
         let helper = if opt.bpf2socks {
+            rules::apply_bpf(&lock)?;
             Some(bridge::start(&opt, lock.tag(), port4).await?)
         } else {
             rules::apply(&lock)?;

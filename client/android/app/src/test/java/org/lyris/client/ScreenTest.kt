@@ -2,6 +2,7 @@ package org.lyris.client
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.view.inspector.WindowInspector
 import androidx.compose.ui.test.*
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.SemanticsActions
@@ -35,7 +36,21 @@ class ScreenTest {
         val bitmap = ui.runOnIdle {
             val decor = ui.activity.window.decorView
             val image = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
-            decor.draw(Canvas(image))
+            val canvas = Canvas(image)
+            val baseLoc = IntArray(2).also { decor.getLocationOnScreen(it) }
+            val views = runCatching { WindowInspector.getGlobalWindowViews() }.getOrDefault(listOf(decor))
+            if (views.isEmpty()) {
+                decor.draw(canvas)
+            } else {
+                for (view in views) {
+                    if (view.width <= 0 || view.height <= 0) continue
+                    val loc = IntArray(2).also { view.getLocationOnScreen(it) }
+                    canvas.save()
+                    canvas.translate((loc[0] - baseLoc[0]).toFloat(), (loc[1] - baseLoc[1]).toFloat())
+                    view.draw(canvas)
+                    canvas.restore()
+                }
+            }
             image
         }
         val dir = File("build/reports/lyris-ui").apply { mkdirs() }
@@ -175,6 +190,7 @@ class ScreenTest {
         ui.onNodeWithContentDescription("返回").performClick()
         ui.onNodeWithText("代理节点").assertExists()
         ui.onNodeWithContentDescription("添加节点").performClick()
+        capture("nodes-menu")
         ui.onNodeWithText("链式代理").performClick()
         ui.onNodeWithText("停用链路").assertExists()
         capture("chains")

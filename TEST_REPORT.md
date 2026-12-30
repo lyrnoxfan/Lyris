@@ -1,3 +1,11 @@
+# 0.3.2 后续验证记录 · Post-0.3.2 checks
+
+- `scripts/verify.sh` 全量通过：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 59 项常规 Rust 测试通过（3 项 opt-in 测试维持忽略）。新增测试覆盖：Android `iptables -t mangle -S` 全字掩码不误耗路由标记池（`android_mangle_full_masks_do_not_exhaust_pool`）、`NETLINK_SOCK_DIAG` 真实回环 TCP/UDP 属主查询（`loopback_owner_lookup`）、`bpf2socks` 流水线 SOCKS5 TCP + UDP 桥接端到端转发（`pipelined_socks5_tcp_and_udp_bridge`）以及 `bpf2socks` IPv6 局部策略路由钩子校验。
+- `tests/web.py` 新增实流探测断言并通过：裸 IP（无 SNI）与错域名 SNI（`wrong.invalid`）在 TLS 1.3 握手阶段即被 `StrictSni` 拒绝且不返回网站证书；HTTP/1.1 错 `Host` 返回 404；`/robots.txt` 返回 200；`/favicon.ico` 返回 204；HTTP/2、HTTP/3 与自动模式均完成真实并发 TCP 与 UDP 转发。
+- `tests/quick_install.py` 通过：覆盖经典短链接、离线安装包、HTTPS V2 省略首页自动生成静态 HTML、证书域名/私钥不匹配拒绝、注册开关、续签重载与保留凭据重装。
+- Android `:app:testDebugUnitTest` 33/33 通过，新增[节点添加菜单渲染图](docs/screens/main/nodes-menu.png)（通过 `WindowInspector` 合成弹窗与页面图层校验）。本机内核未加载 `iptable_mangle` 模块，未能在当前 VM 复跑 `scripts/test-tproxy.sh`；真实 Android 设备的 KernelSU、TPROXY、bpf2socks 与移动运营商网络仍需真机验收。
+- Full `scripts/verify.sh` (59 regular Rust tests + fmt + strict clippy + Python e2e/web/chain/dns/schema/quick_install) and 33/33 Android JVM/Robolectric tests passed. On-device Android Root (KernelSU, TPROXY, bpf2socks) and carrier-network tests remain pending physical handset validation.
+
 # 0.3.2 验证记录 · Verification record
 
 - `cargo test --locked` 常规套件 56 项通过，3 项隔离或专项测试默认跳过。另用 `scripts/test-tproxy.sh` 在独立网络命名空间通过透明接管测试。Rustfmt、Clippy 严格检查通过。Cargo audit 本次锁文件无已知漏洞报告，不覆盖 Android 平台与独立 C 程序。

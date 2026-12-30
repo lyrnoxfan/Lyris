@@ -174,7 +174,9 @@ struct Session {
 }
 impl Session {
     async fn request(&self, path: &str, key: Option<&str>) -> Result<Stream> {
-        let mut builder = http::Request::post(format!("https://{}{path}", self.origin));
+        let mut builder = http::Request::post(format!("https://{}{path}", self.origin))
+            .header(http::header::CONTENT_TYPE, "application/octet-stream")
+            .header(http::header::ACCEPT, "*/*");
         if let Some(key) = key {
             let mut value = http::HeaderValue::from_str(&format!("Bearer {key}"))?;
             value.set_sensitive(true);
@@ -216,6 +218,7 @@ fn public_tls(h3: bool) -> Result<rustls::ClientConfig> {
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    tls.enable_early_data = false;
     tls.alpn_protocols = vec![if h3 { b"h3".to_vec() } else { b"h2".to_vec() }];
     Ok(tls)
 }

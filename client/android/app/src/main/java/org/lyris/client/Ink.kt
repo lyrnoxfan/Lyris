@@ -56,16 +56,18 @@ internal object Ink {
 internal fun Modifier.lift(height: Int = 6) = shadow(height.dp, CircleShape, clip = true,
     ambientColor = Color(0x361B2A4A), spotColor = Color(0x2A1B2A4A))
 
-@Composable internal fun RoundAction(icon: ImageVector, title: String, onClick: () -> Unit) {
+@Composable internal fun RoundAction(
+    icon: ImageVector, title: String, active: Boolean = false, onClick: () -> Unit,
+) {
     IconButton(onClick = onClick, modifier = Modifier.size(46.dp)) {
         Surface(
             modifier = Modifier.size(40.dp).lift(4),
             shape = CircleShape,
-            color = colors.surfaceContainerLow,
-            border = cardBorder(),
+            color = if (active) colors.primaryContainer else colors.surfaceContainerLow,
+            border = cardBorder(active),
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(icon, title, Modifier.size(20.dp), tint = colors.onSurface)
+                Icon(icon, title, Modifier.size(20.dp), tint = if (active) colors.primary else colors.onSurface)
             }
         }
     }

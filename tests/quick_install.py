@@ -187,7 +187,15 @@ def test_kit(tmp, binary):
     run("install")
     assert "CapabilityBoundingSet=CAP_NET_BIND_SERVICE" in unit.read_text()
     assert key.read_bytes() == (config / "site.key").read_bytes()
-    print("PASS HTTPS kit, name and key validation, registration, renewal and reinstall")
+
+    # Also verify one-click HTTPS without a pre-existing HTML homepage (auto-generated).
+    stage_auto = tmp / "web_auto"
+    stage_auto.mkdir(mode=0o700)
+    env["DESTDIR"] = str(stage_auto)
+    run("https", "www.example.org", cert, key)
+    auto_html = (stage_auto / "etc/lyris/index.html").read_text()
+    assert auto_html.lstrip().startswith("<") and "www.example.org" in auto_html
+    print("PASS HTTPS kit, auto HTML, name and key validation, registration, renewal and reinstall")
 
 
 if __name__ == "__main__":

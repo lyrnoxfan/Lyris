@@ -10,25 +10,56 @@ action=${1:-install}
 fail() { printf 'Lyris · %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-bash lyris.sh                          自动安装并在终端显示手机节点
-sudo bash lyris.sh install HOST [PORT] 安装，默认 TCP + UDP 4433
-sudo bash lyris.sh https DOMAIN [CHAIN KEY HTML] 新装 HTTPS，TCP + UDP 443
-sudo bash lyris.sh renew [CHAIN KEY]  更新 HTTPS 证书
+bash lyris.sh                                  交互式一键安装（可选标准模式或 HTTPS V2）
+sudo bash lyris.sh install HOST [PORT]         标准模式安装，默认 TCP + UDP 4433
+sudo bash lyris.sh https DOMAIN [CHAIN KEY [HTML]]
+                                               HTTPS V2 一键安装（TCP + UDP 443；
+                                               省略证书时自动检测或通过 Certbot 申请，
+                                               省略首页时自动生成静态主页）
+sudo bash lyris.sh renew [CHAIN KEY]           更新 HTTPS 证书并热重载
 sudo bash lyris.sh registration off|window|open  关闭、按邀请开放、常开注册
-sudo bash lyris.sh node NAME           新建设备或重新生成短链接
-sudo bash lyris.sh invite NAME         给新设备签发一次性邀请
-sudo bash lyris.sh list                查看已授权的设备名
-sudo bash lyris.sh revoke NAME         撤销设备授权
-sudo bash lyris.sh status              查看服务状态
-sudo bash lyris.sh update              使用新安装包更新程序
-sudo bash lyris.sh uninstall           停用并卸载程序，保留配置与证书
+sudo bash lyris.sh node NAME                   新建设备或重新生成短链接
+sudo bash lyris.sh invite NAME                 给新设备签发一次性邀请
+sudo bash lyris.sh list                        查看已授权的设备名
+sudo bash lyris.sh revoke NAME                 撤销设备授权
+sudo bash lyris.sh status                      查看服务状态
+sudo bash lyris.sh update                      使用新安装包更新程序
+sudo bash lyris.sh uninstall                   停用并卸载程序，保留配置与证书
 HELP
 }
+# When run interactively with no arguments on a fresh host, let the user choose
+# between standard v1 (no domain required) and HTTPS V2 (domain + auto TLS).
+if [[ $# == 0 && -z $root && -z ${SERVER_IP:-} && ! -d /var/lib/lyris/authority && -t 0 && -t 1 ]]; then
+    printf '\n请选择 Lyris 安装模式：\n' >&2
+    printf '  1) 标准模式（TCP + UDP 4433，无需域名，开箱即用）[默认]\n' >&2
+    printf '  2) HTTPS V2（自有域名 443，HTTP/2 + HTTP/3，自动签发证书与静态主页）\n' >&2
+    printf '请输入选项 [1/2]: ' >&2
+    read -r _choice || _choice=1
+    if [[ ${_choice:-1} == 2 ]]; then
+        printf '请输入已解析到本机公网 IP 的域名（例如 node.example.org）: ' >&2
+        read -r _domain
+        [[ -n $_domain ]] || fail '域名不能为空'
+        printf '可选：输入 Let'\''s Encrypt 通知邮箱（直接回车跳过）: ' >&2
+        read -r _email || _email=
+        if [[ -n $_email ]]; then
+            export ACME_EMAIL="$_email"
+        fi
+        action=https
+        set -- https "$_domain"
+    else
+        set -- install
+    fi
+fi
+acme_email=${ACME_EMAIL:-}
+if [[ $action == https && $# -eq 4 && $3 == --email ]]; then
+    acme_email=$4
+    set -- "$1" "$2"
+fi
 case "$action" in
     help|-h|--help) usage; exit 0;;
     install) (( $# <= 3 )) || fail '用法见 bash lyris.sh help';;
     https)
-        [[ ( $# == 2 || $# == 5 ) && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+[.][a-zA-Z]+$ ]] || fail '请指定自己的域名和可选的证书链、私钥及首页绝对路径'
+        [[ ( $# == 2 || $# == 4 || $# == 5 ) && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+[.][a-zA-Z]+$ ]] || fail '用法：https DOMAIN [CHAIN KEY [HTML]]（可省略证书或首页自动准备）'
         ;;
     renew) [[ $# == 1 || $# == 3 ]] || fail '请同时指定证书链和私钥';;
     registration) [[ $# == 2 && $2 =~ ^(off|window|open)$ ]] || fail '请选择 off、window 或 open';;
@@ -73,10 +104,10 @@ if [[ -z $root && -z ${LYRIS_BIN:-} && ! -e $base/kit.sha256 &&
     [[ -f lyris/kit.sha256 && -f lyris/lyris-linux-$arch ]] || fail '缺少安装文件'
     (cd lyris && sha256sum --quiet -c kit.sha256)
     if (( EUID == 0 )); then
-        bash lyris/lyris.sh "$@"
+        ACME_EMAIL="$acme_email" bash lyris/lyris.sh "$@"
     else
         command -v sudo >/dev/null || fail '请以 root 账号执行安装命令'
-        sudo env "SERVER_IP=${SERVER_IP:-}" "PORT=${PORT:-}" bash lyris/lyris.sh "$@"
+        sudo env "SERVER_IP=${SERVER_IP:-}" "PORT=${PORT:-}" "ACME_EMAIL=$acme_email" bash lyris/lyris.sh "$@"
     fi
     exit 0
 fi
@@ -88,7 +119,7 @@ if [[ -n $root ]]; then
 else
     if (( EUID != 0 )); then
         command -v sudo >/dev/null || fail '请以 root 账号执行安装命令'
-        exec sudo env "SERVER_IP=${SERVER_IP:-}" "PORT=${PORT:-}" bash "$base/lyris.sh" "$@"
+        exec sudo env "SERVER_IP=${SERVER_IP:-}" "PORT=${PORT:-}" "ACME_EMAIL=$acme_email" bash "$base/lyris.sh" "$@"
     fi
     [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null || fail '需要正在运行的 systemd'
 fi
@@ -110,15 +141,133 @@ if [[ $action == uninstall ]]; then
     [[ -d $admin ]] || fail '没有一键脚本管理的实例'
     exec bash "$helpers/uninstall.sh"
 fi
+
+generate_default_html() {
+    local target_domain=$1 target_file=$2
+    cat >"$target_file" <<HTML
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${target_domain}</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0;min-height:100vh;display:grid;place-items:center;font:15px/1.6 system-ui,-apple-system,sans-serif;background:#f7f8fa;color:#1f2937}
+@media(prefers-color-scheme:dark){body{background:#111318;color:#e5e7eb}main{background:#181b22;border-color:#2a2f3a}}
+main{max-width:420px;padding:28px 32px;border-radius:16px;background:#fff;border:1px solid #e5e7eb;box-shadow:0 8px 30px rgba(0,0,0,.04)}
+h1{margin:0 0 8px;font-size:18px;font-weight:600}
+p{margin:0;opacity:.72;font-size:14px}
+</style>
+</head>
+<body>
+<main>
+<h1>${target_domain}</h1>
+<p>Static node online. Nothing public is hosted on this endpoint.</p>
+</main>
+</body>
+</html>
+HTML
+}
+
+install_certbot_if_missing() {
+    command -v certbot >/dev/null && return 0
+    printf '未检测到 certbot，正在自动安装…\n' >&2
+    if command -v apt-get >/dev/null; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq certbot
+    elif command -v dnf >/dev/null; then
+        dnf install -y -q certbot
+    elif command -v yum >/dev/null; then
+        yum install -y -q certbot
+    elif command -v pacman >/dev/null; then
+        pacman -Sy --noconfirm certbot
+    elif command -v apk >/dev/null; then
+        apk add --no-cache certbot
+    else
+        fail '未找到 certbot 且无法自动安装，请手动安装 certbot 或直接传入已有证书路径'
+    fi
+}
+
+install_certbot_renew_hook() {
+    local hook_dir=/etc/letsencrypt/renewal-hooks/deploy
+    local hook=$hook_dir/lyris-renew.sh
+    [[ -z $root && -d $hook_dir && ! -L $hook ]] || return 0
+    cat >"$hook" <<'HOOK'
+#!/usr/bin/env bash
+set -euo pipefail
+domain_file=/var/lib/lyris/authority/https-domain
+[[ -f $domain_file ]] || exit 0
+domain=$(<"$domain_file")
+live="/etc/letsencrypt/live/$domain"
+[[ -f "$live/fullchain.pem" && -f "$live/privkey.pem" ]] || exit 0
+work=$(mktemp -d /var/lib/lyris/.renew.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+for f in server.json users.json index.html; do
+    cp -- "/etc/lyris/$f" "$work/$f"
+done
+mkdir -p "$work/invites"
+install -m 0600 -- "$live/fullchain.pem" "$work/site.pem"
+install -m 0600 -- "$live/privkey.pem" "$work/site.key"
+(cd "$work" && /usr/local/bin/lyris check server.json --server)
+for f in site.pem site.key; do
+    tmp=$(mktemp /etc/lyris/.new.XXXXXXXX)
+    install -m 0600 -o lyris -g lyris -- "$work/$f" "$tmp"
+    mv -fT -- "$tmp" "/etc/lyris/$f"
+    install -m 0600 -- "$work/$f" "/var/lib/lyris/authority/$f"
+done
+systemctl reload lyris.service
+HOOK
+    chmod 0755 "$hook"
+}
+
 domain=
+auto_html=false
+auto_certbot=false
 if [[ $action == https ]]; then
     [[ ! -e $admin ]] || fail 'https 用于全新安装。拒绝更换已有节点的协议和身份'
     domain=$2
-    chain=${3:-$root/etc/letsencrypt/live/$domain/fullchain.pem}
-    key=${4:-$root/etc/letsencrypt/live/$domain/privkey.pem}
-    html=${5:-$root/var/www/html/index.html}
-    for file in "$chain" "$key" "$html"; do
-        [[ $file == /* && -f $file ]] || fail '请准备好证书链、私钥和 HTML 首页，使用绝对路径'
+    if [[ $# -ge 4 ]]; then
+        chain=$3
+        key=$4
+    else
+        if [[ -f "$root/etc/letsencrypt/live/$domain/fullchain.pem" && -f "$root/etc/letsencrypt/live/$domain/privkey.pem" ]]; then
+            chain="$root/etc/letsencrypt/live/$domain/fullchain.pem"
+            key="$root/etc/letsencrypt/live/$domain/privkey.pem"
+            auto_certbot=true
+        elif [[ -f "$root/root/.acme.sh/${domain}_ecc/fullchain.cer" && -f "$root/root/.acme.sh/${domain}_ecc/$domain.key" ]]; then
+            chain="$root/root/.acme.sh/${domain}_ecc/fullchain.cer"
+            key="$root/root/.acme.sh/${domain}_ecc/$domain.key"
+        elif [[ -f "$root/root/.acme.sh/$domain/fullchain.cer" && -f "$root/root/.acme.sh/$domain/$domain.key" ]]; then
+            chain="$root/root/.acme.sh/$domain/fullchain.cer"
+            key="$root/root/.acme.sh/$domain/$domain.key"
+        elif [[ -z $root ]]; then
+            printf '未找到 %s 的现有证书，正在通过 Let'\''s Encrypt (HTTP-01 / 80 端口) 自动申请…\n' "$domain" >&2
+            install_certbot_if_missing
+            certbot_args=(certonly --standalone --non-interactive --agree-tos --key-type ecdsa -d "$domain")
+            if [[ -n $acme_email ]]; then
+                certbot_args+=(--email "$acme_email")
+            else
+                certbot_args+=(--register-unsafely-without-email)
+            fi
+            certbot "${certbot_args[@]}" || fail '自动申请证书失败：请确认域名 A 记录已指向本机公网 IP 且 TCP 80 端口空闲并已放行'
+            chain="/etc/letsencrypt/live/$domain/fullchain.pem"
+            key="/etc/letsencrypt/live/$domain/privkey.pem"
+            auto_certbot=true
+        else
+            fail '请准备好证书链和私钥，或传入绝对路径'
+        fi
+    fi
+    if [[ $# == 5 ]]; then
+        html=$5
+        [[ $html == /* && -f $html ]] || fail '指定的 HTML 首页不存在，请使用绝对路径'
+    elif [[ -f "$root/var/www/html/index.html" ]]; then
+        html="$root/var/www/html/index.html"
+    else
+        html=
+        auto_html=true
+    fi
+    for file in "$chain" "$key"; do
+        [[ $file == /* && -f $file ]] || fail '证书链和私钥必须为已存在的绝对路径'
     done
     action=install
     set -- install "$domain" 443
@@ -186,7 +335,12 @@ if [[ ! -d $admin ]]; then
         done
         install -m600 -- "$chain" "$work/new/site.pem"
         install -m600 -- "$key" "$work/new/site.key"
-        install -m600 -- "$html" "$work/new/index.html"
+        if $auto_html; then
+            generate_default_html "$domain" "$work/default-index.html"
+            install -m600 -- "$work/default-index.html" "$work/new/index.html"
+        else
+            install -m600 -- "$html" "$work/new/index.html"
+        fi
         printf '%s\n' "$domain" > "$work/new/https-domain"
         python3 -I - "$work/new/server.json" "$domain" <<'WEB'
 import json, sys
@@ -196,6 +350,9 @@ config = json.loads(path.read_bytes())
 config["web"] = dict(domain=sys.argv[2], chain="site.pem", private_key="site.key", index="index.html")
 path.write_text(json.dumps(config, indent=2))
 WEB
+        if $auto_certbot; then
+            install_certbot_renew_hook
+        fi
     fi
     (cd "$work/new" && "$source_bin" check server.json --server)
     printf '%s\n' "$addr" >"$work/new/endpoint"

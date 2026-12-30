@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -369,3 +370,79 @@ val warnColor: Color @Composable get() = if (isDarkSurface) Color(0xfffbbf24) el
         }
     }
 }
+
+@Composable internal fun LyrisMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        offset = DpOffset(0.dp, 8.dp),
+        shape = RoundedCornerShape(22.dp),
+        containerColor = colors.surfaceContainerLow,
+        tonalElevation = 0.dp,
+        shadowElevation = if (isDarkSurface) 14.dp else 10.dp,
+        border = cardBorder(),
+        modifier = Modifier.widthIn(min = 228.dp, max = 280.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 4.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable internal fun LyrisMenuItem(
+    icon: ImageVector,
+    title: String,
+    accent: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .background(
+                    if (accent) colors.primaryContainer else colors.surfaceContainerHigh,
+                    RoundedCornerShape(10.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = if (accent) colors.primary else colors.onSurfaceVariant,
+            )
+        }
+        Text(
+            title,
+            modifier = Modifier.weight(1f),
+            color = colors.onSurface,
+            fontSize = 14.5.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable internal fun LyrisMenuDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp),
+        color = colors.outlineVariant.copy(alpha = if (isDarkSurface) 0.75f else 0.7f),
+    )
+}
+

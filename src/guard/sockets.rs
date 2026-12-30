@@ -223,7 +223,151 @@ fn scan(
     None
 }
 
+#[cfg(target_os = "linux")]
+fn diag_query(
+    family: u8,
+    proto: u8,
+    src: [u8; 16],
+    sport: u16,
+    dst: [u8; 16],
+    dport: u16,
+) -> Option<Owner> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    const NETLINK_SOCK_DIAG: libc::c_int = 4;
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const NLM_F_REQUEST: u16 = 0x01;
+    const NLMSG_ERROR: u16 = 2;
+
+    // SAFETY: standard Linux NETLINK_SOCK_DIAG request/response using fixed-size stack buffers.
+    let fd = unsafe {
+        let raw = libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            NETLINK_SOCK_DIAG,
+        );
+        if raw < 0 {
+            return None;
+        }
+        OwnedFd::from_raw_fd(raw)
+    };
+    let tv = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
+    // SAFETY: tv is a live libc::timeval owned on the stack.
+    unsafe {
+        let _ = libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            std::ptr::from_ref(&tv).cast(),
+            size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+
+    let mut req = [0u8; 16 + 56];
+    let req_len = req.len() as u32;
+    req[0..4].copy_from_slice(&req_len.to_ne_bytes());
+    req[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    req[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    let body = &mut req[16..];
+    body[0] = family;
+    body[1] = proto;
+    body[4..8].copy_from_slice(&u32::MAX.to_ne_bytes());
+    body[8..10].copy_from_slice(&sport.to_be_bytes());
+    body[10..12].copy_from_slice(&dport.to_be_bytes());
+    body[12..28].copy_from_slice(&src);
+    body[28..44].copy_from_slice(&dst);
+    body[48..56].copy_from_slice(&[0xffu8; 8]); // INET_DIAG_NOCOOKIE
+
+    let mut kernel: libc::sockaddr_nl = unsafe { zeroed() };
+    kernel.nl_family = libc::AF_NETLINK as _;
+    // SAFETY: buffers and kernel sockaddr are valid for the duration of sendto/recvfrom.
+    let sent = unsafe {
+        libc::sendto(
+            fd.as_raw_fd(),
+            req.as_ptr().cast(),
+            req.len(),
+            0,
+            std::ptr::from_ref(&kernel).cast(),
+            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if sent != req.len() as isize {
+        return None;
+    }
+
+    let mut resp = [0u8; 512];
+    let mut peer: libc::sockaddr_nl = unsafe { zeroed() };
+    let mut peer_len = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+    let n = unsafe {
+        libc::recvfrom(
+            fd.as_raw_fd(),
+            resp.as_mut_ptr().cast(),
+            resp.len(),
+            0,
+            std::ptr::from_mut(&mut peer).cast(),
+            &mut peer_len,
+        )
+    };
+    if n < (16 + 72) as isize || peer.nl_pid != 0 {
+        return None;
+    }
+    let msg_len = u32::from_ne_bytes(resp[0..4].try_into().ok()?) as usize;
+    let msg_type = u16::from_ne_bytes(resp[4..6].try_into().ok()?);
+    if msg_type == NLMSG_ERROR
+        || msg_type != SOCK_DIAG_BY_FAMILY
+        || msg_len < 16 + 72
+        || msg_len > n as usize
+    {
+        return None;
+    }
+    let payload = &resp[16..16 + 72];
+    let uid = u32::from_ne_bytes(payload[64..68].try_into().ok()?);
+    let inode = u64::from(u32::from_ne_bytes(payload[68..72].try_into().ok()?));
+    if inode == 0 {
+        return None;
+    }
+    Some(Owner { uid, inode })
+}
+
+#[cfg(target_os = "linux")]
+fn diag_owner(src: SocketAddr, dest: SocketAddr, udp: bool) -> Option<Owner> {
+    let proto = if udp {
+        libc::IPPROTO_UDP as u8
+    } else {
+        libc::IPPROTO_TCP as u8
+    };
+    match (src.ip().to_canonical(), dest.ip().to_canonical()) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            let mut sb = [0u8; 16];
+            let mut db = [0u8; 16];
+            sb[..4].copy_from_slice(&s.octets());
+            db[..4].copy_from_slice(&d.octets());
+            diag_query(libc::AF_INET as u8, proto, sb, src.port(), db, dest.port()).or_else(|| {
+                let s6 = s.to_ipv6_mapped().octets();
+                let d6 = d.to_ipv6_mapped().octets();
+                diag_query(libc::AF_INET6 as u8, proto, s6, src.port(), d6, dest.port())
+            })
+        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => diag_query(
+            libc::AF_INET6 as u8,
+            proto,
+            s.octets(),
+            src.port(),
+            d.octets(),
+            dest.port(),
+        ),
+        _ => None,
+    }
+}
+
 pub(super) fn owner(src: SocketAddr, dest: SocketAddr, udp: bool) -> Option<Owner> {
+    #[cfg(target_os = "linux")]
+    if let Some(found) = diag_owner(src, dest, udp) {
+        return Some(found);
+    }
     let mut found = None;
     for suffix in ["", "6"] {
         if src.is_ipv6() && suffix.is_empty() {
@@ -232,7 +376,15 @@ pub(super) fn owner(src: SocketAddr, dest: SocketAddr, udp: bool) -> Option<Owne
         let name = if udp { "udp" } else { "tcp" };
         let file = match std::fs::File::open(format!("/proc/net/{name}{suffix}")) {
             Ok(f) => f,
-            Err(e) if suffix == "6" && e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e)
+                if suffix == "6"
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                continue;
+            }
             Err(_) => return None,
         };
         scan(io::BufReader::new(file), src, dest, udp, &mut found)?;
@@ -409,5 +561,33 @@ mod tests {
         );
         assert!(scan(row(10124, 5).as_bytes(), src, dst, true, &mut found).is_none());
         assert!(scan(row(10123, 5).as_bytes(), src, dst, true, &mut found).is_none());
+    }
+
+    #[tokio::test]
+    async fn loopback_owner_lookup() {
+        let me = unsafe { libc::geteuid() };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, peer) = listener.accept().await.unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
+        let tcp_owner = owner(peer, server.local_addr().unwrap(), false).unwrap();
+        assert_eq!(tcp_owner.uid, me);
+        assert!(tcp_owner.inode > 0);
+
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp_cli
+            .connect(udp_srv.local_addr().unwrap())
+            .await
+            .unwrap();
+        let udp_owner = owner(
+            udp_cli.local_addr().unwrap(),
+            udp_srv.local_addr().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(udp_owner.uid, me);
+        assert!(udp_owner.inode > 0);
     }
 }
