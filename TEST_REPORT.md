@@ -2,6 +2,13 @@
 
 [使用说明 / Usage](docs/0.2.md) · [网络数据 / Network data](benchmarks/v020/README.md) · [上版记录 / Previous version](TEST_REPORT_0.1.md)
 
+## 当前 main · Android workflow checks
+
+- 基于 db7925c，执行 Gradle 9.4.1 离线构建和 Robolectric API 37 原生渲染。首轮 23/23。检查首轮图像后恢复窄屏底栏文字，断开时隐藏实时连接入口。第二轮 26/26 通过，包含 15 项配置、7 项会话策略、4 项界面测试。保留 0.2.0 原图，新增[当前 14 张渲染图](docs/screens/main/)，其中有[大陆直连例外](docs/screens/main/routing-zh.png)和[窄屏节点](docs/screens/main/nodes-narrow.png)。
+- 验证四个主入口、加号导入、选择顺序建链、返回与取消、从直连切换的确认、保留分组、凭据替换时测速失效、规则模式保留、编辑顺序、复杂规则保护、删除确认、DNS 自动模式和 VPN 下隐藏本地端口。测试注入运行阶段以检查入口显隐，未伪造流量或启动 Android 接管。会话重启判断通过配置对照验证，尚未实测运行中 Root 会话的连续性。
+- `scripts/verify.sh` 通过，常规 Rust 测试 54 项通过，3 项独立任务维持忽略。新增 6 次离线 CLI 判定，分别检查四个模式下的端口拦截、全局绕过与大陆规则回退。回环 TCP、UDP、DNS、客户端多跳、切网恢复和安装卸载通过。构建 `:app:assembleDebug` 并执行 `client/android/scripts/verify-apk.sh`，测试签名、内核比对、离线资源、64 位 ARM 与 16 KiB 对齐均通过。
+- The second host run passed 26 of 26 Android tests. Two rounds covered 340 and 411 dp layouts, direct-mode confirmation, ordered chain drafts, editing an exception in place and preserving local groups. The lifecycle signal in one test is injected. Screenshots use no generated traffic. The local verification suite passed 54 Rust tests, six additional offline route decisions and the loopback and deployment checks. APK checks used a debug signature. No attached Android device was available for KernelSU, VPN or live-session continuity testing.
+
 ## 结论 · Decision
 
 本版可在授权环境内测试。RMX8899、Android 17、KernelSU 设备兼容性、长期耗电和极端弱网交付尚未达到 1.0 验收要求。没有使用客户凭据或修改宿主机网络。真实 Linux 转发测试与 Android 设备验证分开记录。

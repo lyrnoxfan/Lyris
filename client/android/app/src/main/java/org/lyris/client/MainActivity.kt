@@ -66,7 +66,7 @@ internal fun retainProbes(
         for (node in updated) {
             val old = byName[node.name] ?: continue
             val value = probes[node.name] ?: continue
-            if (old.address == node.address && old.transport == node.transport && old.serverName == node.serverName) {
+            if (old.sameConfig(node)) {
                 put(node.name, value)
             }
         }
@@ -118,8 +118,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun commit(profile: Profile, network: Boolean) {
+        val previous = checkNotNull(config.value)
+        if (previous == profile) return
         if (network) check(!Engine.state.value.busy)
-        withContext(Dispatchers.IO) {
+        val restart = withContext(Dispatchers.IO) {
             if (network) {
                 val check = when {
                     profile.nodes.isEmpty() && profile.mode != "direct" -> profile.copy(mode = "direct")
@@ -127,14 +129,16 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 }
                 native.checkConfig(check)
             }
+            val changed = network && previous.needsRestart(profile)
             Vault.save(ctx, profile)
+            changed
         }
-        val previousNodes = config.value?.nodes.orEmpty()
+        val previousNodes = previous.nodes
         if (previousNodes != profile.nodes) {
             probes.value = retainProbes(previousNodes, profile.nodes, probes.value)
         }
         config.value = profile
-        if (network && Engine.state.value.running) {
+        if (restart && Engine.state.value.running) {
             Engine.action(ctx, if (profile.mode != "direct" && profile.nodes.isEmpty()) "stop" else "restart")
         }
     }

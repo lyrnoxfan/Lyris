@@ -31,37 +31,35 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 
-@Composable fun ActivityPage(state: EngineState, show: (String) -> Unit) {
+@Composable internal fun Connections(state: EngineState, back: () -> Unit) {
     var filter by remember { mutableStateOf("") }
     val data = state.stats
+    val matches = data.links.filter { link ->
+        link.target.contains(filter, true) || link.outbound.contains(filter, true) ||
+            link.peer?.contains(filter, true) == true
+    }
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            Heading(t("连接", "Activity")) {
-                RoundAction(Ink.log, t("事件日志", "Session log")) { show("logs") }
-            }
-            Subhead(t("本次会话", "This session"))
-            SectionCard {
-                Column(Modifier.padding(16.dp)) {
-                    Row(Modifier.fillMaxWidth()) {
-                        Metric(t("下载", "Download"), if (state.running) bytes(data.rx) else "—", colors.primary)
-                        Metric(t("上传", "Upload"), if (state.running) bytes(data.tx) else "—", uploadColor)
-                        Metric(t("活动连接", "Active"), if (state.running) data.active.toString() else "—")
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Graph(data.history)
+            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = back) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, t("返回", "Back"))
                 }
+                Text(t("实时连接", "Live connections"), fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             }
-            Spacer(Modifier.height(12.dp))
-            SectionCard {
-                Option(Ink.activity, t("内核与诊断", "Core and diagnostics"),
-                    if (state.running) "FEC · ${data.recovered}" else label(state.phase.name),
-                    selected = state.running, inCard = true) { show("diagnostics") }
+            if (state.running) {
+                SectionCard {
+                    Row(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Metric(t("下载", "Download"), bytes(data.rx), colors.primary)
+                        Metric(t("上传", "Upload"), bytes(data.tx), uploadColor)
+                        Metric(t("活动连接", "Active"), data.active.toString())
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
             }
-            Subhead(t("实时连接", "Live connections"))
             if (data.active > data.links.size) {
                 Box(Modifier.padding(start = 6.dp, bottom = 6.dp)) {
                     Hint(t("仅展示前 ${data.links.size} 个连接", "Showing the first ${data.links.size} connections"))
@@ -71,7 +69,7 @@ import androidx.compose.ui.unit.sp
                 SearchLine(filter, t("筛选目标或出站", "Filter target or outbound")) { filter = it }
                 Spacer(Modifier.height(6.dp))
             }
-            if (data.links.isEmpty()) {
+            if (matches.isEmpty()) {
                 SectionCard {
                     Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -82,17 +80,15 @@ import androidx.compose.ui.unit.sp
                             Icon(Ink.activity, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
                         }
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Hint(if (state.running) t("当前没有活动连接。", "No active connections.")
+                            Hint(if (data.links.isNotEmpty()) t("没有匹配的连接。", "No matching connections.")
+                            else if (state.running) t("当前没有活动连接。", "No active connections.")
                             else t("启动代理后可在这里查看目标、协议与出站。", "Start the proxy to see live destinations, protocols and outbounds."))
                         }
                     }
                 }
             }
         }
-        items(data.links.filter { link ->
-            link.target.contains(filter, true) || link.outbound.contains(filter, true) ||
-                link.peer?.contains(filter, true) == true
-        }) { link ->
+        items(matches) { link ->
             val targetOut = link.peer ?: link.outbound
             val outColor = when (link.outbound) {
                 "direct" -> goodColor

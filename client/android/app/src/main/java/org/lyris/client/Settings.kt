@@ -60,13 +60,9 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 26.dp)) {
-        Heading(t("设置", "Settings")) {
-            RoundAction(Icons.Rounded.Palette, t("切换外观", "Change theme")) { show("appearance") }
-        }
+        Heading(t("设置", "Settings"))
         Subhead(t("连接", "Connection"))
         SectionCard {
-            Option(Ink.speed, t("性能预设", "Performance profile"), label(p.preset), inCard = true) { show("preset") }
-            InsetDivider(start = 15.dp)
             Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(t("接管方式", "Network mode"), fontWeight = FontWeight.Medium, fontSize = 15.5.sp)
@@ -109,17 +105,15 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                 })
             }
             InsetDivider(start = 15.dp)
-            Option(Icons.Rounded.Tune, t("端口与连接上限", "Ports and connection limits"),
-                if (p.root || p.vpn) t("已关闭本地入口", "Local listeners are off")
-                else "127.0.0.1:${p.localPort}  ·  DNS ${p.dnsPort}", inCard = true) { show("limits") }
+            Option(Ink.speed, t("性能预设", "Performance profile"), label(p.preset), inCard = true) { show("preset") }
             InsetDivider()
-            Option(Ink.activity, t("内核与诊断", "Core and diagnostics"), label(state.phase.name),
-                selected = state.running, inCard = true) { show("diagnostics") }
-            InsetDivider()
-            Option(Ink.log, t("事件日志", "Session log"), inCard = true) { show("logs") }
-            InsetDivider()
-            Option(Icons.Rounded.HealthAndSafety, t("紧急恢复", "Emergency recovery"),
-                t("停止后清理 Lyris 规则", "Clean up Lyris rules after stopping"), inCard = true) { show("recover") }
+            if (p.root || p.vpn) {
+                Option(Icons.Rounded.Tune, t("连接上限", "Connection limit"), p.limits.toString(),
+                    inCard = true) { show("limits") }
+            } else {
+                Option(Icons.Rounded.Tune, t("端口与连接上限", "Ports and connection limits"),
+                    "127.0.0.1:${p.localPort}  ·  DNS ${p.dnsPort}", inCard = true) { show("limits") }
+            }
         }
         Subhead(t("应用", "Application"))
         SectionCard {
@@ -155,6 +149,10 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
         }
         Subhead(t("安全与备份", "Security and backup"))
         SectionCard {
+            Option(Icons.Rounded.HealthAndSafety, t("紧急恢复", "Emergency recovery"),
+                t("停止后清理 Lyris 的 Root 接管规则", "Clean up Lyris root rules after stopping"),
+                inCard = true) { show("recover") }
+            InsetDivider()
             Option(Icons.Rounded.Lock, t("导出加密备份", "Encrypted backup"), inCard = true) { show("backup") }
             InsetDivider()
             Option(Icons.Rounded.Restore, t("从备份恢复", "Restore backup"), inCard = true) { show("restore") }
@@ -260,16 +258,20 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                 Hint(t("FEC 仅适用于 QUIC 数据报。", "FEC applies only to QUIC datagrams."))
             }
             "limits" -> {
-                OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5) }, Modifier.fillMaxWidth(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    label = { Text("SOCKS5 · HTTP") }, singleLine = true)
-                OutlinedTextField(dnsPort, { dnsPort = it.filter(Char::isDigit).take(5) }, Modifier.fillMaxWidth(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    label = { Text("DNS") }, singleLine = true)
+                if (!p.root && !p.vpn) {
+                    OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5) }, Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        label = { Text("SOCKS5 · HTTP") }, singleLine = true)
+                    OutlinedTextField(dnsPort, { dnsPort = it.filter(Char::isDigit).take(5) }, Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        label = { Text("DNS") }, singleLine = true)
+                }
                 OutlinedTextField(limit, { limit = it.filter(Char::isDigit).take(5) }, Modifier.fillMaxWidth(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     label = { Text(t("连接上限", "Connection limit")) }, singleLine = true)
-                if (!valid) {
+                if (p.root || p.vpn) {
+                    Hint(t("同时连接数范围为 1–65536。", "Choose a connection limit from 1 to 65536."), !valid)
+                } else if (!valid) {
                     Hint(t("端口须为 1024–65535 之间两个不同整数，连接上限为 1–65536。",
                         "Ports must be two distinct numbers in 1024–65535; connection limit 1–65536."), true)
                 } else {
@@ -283,6 +285,7 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                 if (!valid) Hint(t("请输入有效的 JSON 对象。", "Enter a valid JSON object."), true)
             }
             else -> {
+                Hint(rulePriority(p.mode))
                 Hint(t("按数组顺序匹配。支持 all、any、not 及指定节点名的 outbound。", "Ordered array. Use all, any, not and named outbounds."))
                 JsonField(text, { text = it }, "JSON")
                 if (!valid) Hint(t("请输入有效的规则 JSON 数组，且每项须含非空 outbound。",

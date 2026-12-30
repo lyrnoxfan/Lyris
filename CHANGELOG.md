@@ -1,3 +1,11 @@
+# main · Android
+
+- 将概览和连接集中到状态页，按需读取连接明细。设置保留接管方式和紧急恢复，端口仅在本地模式展示。
+- 加号统一导入和订阅。长按后按顺序选 2 至 4 个节点可直接创建链路草稿。更新订阅时留空分组保留本地分组，替换认证材料会清除相应测速结果。
+- 新增例外保留大陆直连等当前模式。自定义规则按需展开，常用单条件支持原位编辑，组合规则和端口范围保留 JSON。删除前确认。自动 DNS 跟随路由模式。
+- 仅修改节点分组、未使用的链路、链路名称或全局模式下暂停的规则时，保留当前会话。
+- Nodes now groups imports and supports building a chain in selection order. Status contains live connections, logs and diagnostics. Routing keeps the selected policy when saving an exception. Local organization edits and paused rule changes avoid unnecessary session restarts.
+
 # 0.2.0
 
 - 美化 Android 全界面视觉层次：统一卡片、描边与图标徽章、渐变面积流量图、分段接管切换与高对比 AMOLED 面板。补充路由规则上下排序、切换节点保留测速、编辑器实时校验及剪贴板反馈，消除 Gradle 弃用警告。

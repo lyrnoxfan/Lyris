@@ -2,6 +2,7 @@ package org.lyris.client
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,6 +18,7 @@ import androidx.compose.material.icons.automirrored.rounded.*
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -84,16 +86,15 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
 
 @Composable fun Routes(p: Profile, model: AppModel, show: (String) -> Unit) {
     val rules = remember(p.rules) { JSONArray(p.rules) }
+    var expanded by rememberSaveable(p.mode) { mutableStateOf(p.mode == "rules") }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-        Heading(t("路由", "Routing")) {
-            RoundAction(Ink.search, t("诊断", "Diagnostics")) { show("route") }
-        }
+        Heading(t("路由", "Routing"))
         Subhead(t("流量处理", "Traffic mode"))
         TrafficModes(p.mode) { mode -> model.save { it.copy(mode = mode) } }
         Spacer(Modifier.height(6.dp))
         Box(Modifier.padding(horizontal = 6.dp)) {
             Hint(when (p.mode) {
-                "mainland" -> t("中国大陆直连，其他流量走代理。默认 DNS 经代理查询。", "Mainland China goes direct. Other traffic and default DNS use the proxy.")
+                "mainland" -> t("中国大陆直连，其他流量走代理。", "Mainland China goes direct. Other traffic uses the proxy.")
                 "rules" -> t("自上而下首次匹配。未命中时使用代理。", "First match wins. Unmatched traffic uses the proxy.")
                 "direct" -> t("访问目标时不经过代理节点。", "Connect to destinations without a proxy node.")
                 else -> if (p.chain == null) t("默认通过首选节点转发。", "Send traffic through the preferred node.")
@@ -113,103 +114,194 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
                 InsetDivider()
             }
             Option(Ink.globe, "DNS", if (p.dns.isBlank()) {
-                if (p.mode == "direct") label("system") else t("通过代理查询", "Via proxy")
+                if (p.mode == "direct") t("自动 · 系统", "Auto · System") else t("自动 · 通过代理查询", "Auto · Via proxy")
             } else label("custom"), selected = p.dns.isNotBlank(), inCard = true) { show("dns") }
             InsetDivider()
-            Option(Ink.routes, t("其他出站", "Other outbounds"),
-                "HTTP CONNECT · SOCKS5", inCard = true) { show("upstreams") }
-        }
-        Subhead(t("路由规则", "Routing rules") + " · ${rules.length()}")
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton(onClick = { show("rule") }, shape = CircleShape) {
-                Icon(Ink.add, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(t("添加规则", "Add rule"))
-            }
-            OutlinedButton(
-                onClick = { show("rules") }, shape = CircleShape, border = cardBorder(),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.primary),
-            ) {
-                Text(t("编辑 JSON", "Edit JSON"))
-            }
-        }
-        if (rules.length() > 0) {
-            Spacer(Modifier.height(10.dp))
-            SectionCard {
-                val previewCount = rules.length().coerceAtMost(30)
-                repeat(previewCount) { i ->
-                    val r = rules.getJSONObject(i)
-                    val out = r.getString("outbound")
-                    val outColor = when (out) {
-                        "direct" -> goodColor
-                        "block" -> colors.error
-                        else -> colors.primary
-                    }
-                    Row(Modifier.fillMaxWidth().padding(start = 15.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                BadgePill("#${i + 1}", colors.onSurfaceVariant, colors.surfaceContainerHigh)
-                                BadgePill(label(out), outColor, outColor.copy(alpha = if (isDarkSurface) 0.18f else 0.11f))
-                            }
-                            Hint(r.optString("name").ifBlank { r.toString().take(86) })
-                        }
-                        if (rules.length() > 1) {
-                            IconButton(onClick = {
-                                model.save { it.copy(rules = reorderRulesJson(it.rules, i, i - 1)) }
-                            }, enabled = i > 0, modifier = Modifier.size(36.dp)) {
-                                Icon(Ink.up, t("上移规则 ${i + 1}", "Move rule ${i + 1} up"), Modifier.size(17.dp))
-                            }
-                            IconButton(onClick = {
-                                model.save { it.copy(rules = reorderRulesJson(it.rules, i, i + 1)) }
-                            }, enabled = i < rules.length() - 1, modifier = Modifier.size(36.dp)) {
-                                Icon(Ink.down, t("下移规则 ${i + 1}", "Move rule ${i + 1} down"), Modifier.size(17.dp))
-                            }
-                        }
-                        IconButton(onClick = {
-                            model.save { it.copy(rules = JSONArray(it.rules).apply { remove(i) }.toString()) }
-                        }, modifier = Modifier.size(36.dp)) {
-                            Icon(Ink.delete, t("删除规则", "Remove rule"), Modifier.size(17.dp), tint = colors.onSurfaceVariant)
-                        }
-                    }
-                    if (i < previewCount - 1) InsetDivider(start = 15.dp)
-                }
-            }
-        }
-        if (rules.length() > 30) {
-            Spacer(Modifier.height(6.dp))
-            Box(Modifier.padding(horizontal = 6.dp)) {
-                Hint(t("仅预览前 30 条。完整列表请打开 JSON。", "Previewing 30 rules. Open JSON for the full list."))
-            }
+            Option(Ink.search, t("路由与 DNS 诊断", "Route and DNS diagnostics"),
+                inCard = true) { show("route") }
         }
         Spacer(Modifier.height(14.dp))
         SectionCard {
-            Option(Ink.search, t("路由与 DNS 诊断", "Route and DNS diagnostics"),
-                t("检查实际命中顺序与解析路径", "Check rule selection and resolver path"), inCard = true) { show("route") }
+            Option(Ink.routes, t("自定义规则", "Custom rules") + " · ${rules.length()}",
+                rulePriority(p.mode), inCard = true, trailing = {
+                    Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        t(if (expanded) "收起规则" else "展开规则", if (expanded) "Collapse rules" else "Expand rules"),
+                        tint = colors.onSurfaceVariant)
+                }) { expanded = !expanded }
+            if (expanded) {
+                InsetDivider()
+                Option(Icons.AutoMirrored.Rounded.AltRoute, t("其他出站", "Other outbounds"),
+                    "HTTP CONNECT · SOCKS5", inCard = true) { show("upstreams") }
+            }
+        }
+        if (expanded) RuleList(p, rules, model, show)
+    }
+}
+
+@Composable internal fun rulePriority(mode: String): String = when (mode) {
+    "mainland" -> t("优先匹配，未命中时按大陆直连处理", "Checked before the mainland policy")
+    "rules" -> t("从上到下匹配，未命中时走代理", "First match wins. Otherwise use the proxy.")
+    else -> t("全局模式下暂停，编辑后仍保留当前模式", "Paused in global modes. Edits keep this mode.")
+}
+
+private val kinds = listOf("suffix", "domain", "keyword", "ip", "cidr", "port", "network")
+private val destinations = listOf("proxy", "direct", "block")
+
+// Refuse lossy form conversion. Ranges, groups, multiple conditions and
+// unknown fields stay available in the full JSON editor.
+internal fun JSONObject.simpleKind(): String? {
+    val kind = keys().asSequence().filter { it != "name" && it != "outbound" }.singleOrNull() ?: return null
+    return when (kind) {
+        "port" -> kind.takeIf { get(kind) is Int }
+        "network" -> kind.takeIf { optString(kind) in listOf("tcp", "udp") }
+        else -> kind.takeIf { it in kinds && get(it) is String }
+    }
+}
+
+@Composable private fun outboundLabel(out: String) = when (out) {
+    "proxy" -> t("代理", "Proxy")
+    "direct" -> t("直连", "Direct")
+    "block" -> t("拦截", "Block")
+    else -> out
+}
+
+@Composable private fun ruleText(r: JSONObject): String {
+    val kind = r.simpleKind()
+    val condition = if (kind == null) {
+        val conditions = r.keys().asSequence().filter { it != "name" && it != "outbound" }.toList()
+        if (conditions.isEmpty()) t("其余所有流量", "All remaining traffic")
+        else t("高级规则", "Advanced rule") + " · " + conditions.joinToString(" + ")
+    } else {
+        val value = if (kind == "network") label(r.getString(kind)) else r.get(kind).toString()
+        label(kind) + " · " + value
+    }
+    return listOf(r.optString("name"), condition).filter { it.isNotBlank() }.joinToString(" · ")
+}
+
+@Composable private fun RuleList(p: Profile, rules: JSONArray, model: AppModel, show: (String) -> Unit) {
+    var deleting by remember(rules) { mutableStateOf<Int?>(null) }
+    var editing by remember(rules) { mutableStateOf<Int?>(null) }
+    editing?.let { RulePanel(p, model, { editing = null }, it) }
+    deleting?.let { index ->
+        Panel(t("删除规则", "Remove rule"), { deleting = null }, t("删除", "Delete"), {
+            model.save(completed = { deleting = null }) { current ->
+                require(current.rules == p.rules)
+                current.copy(rules = JSONArray(current.rules).apply { remove(index) }.toString())
+            }
+        }) {
+            val rule = rules.getJSONObject(index)
+            Text(ruleText(rule) + " → " + outboundLabel(rule.getString("outbound")))
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilledTonalButton(onClick = { show("rule") }, shape = CircleShape) {
+            Icon(Ink.add, null, Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(t("添加规则", "Add rule"))
+        }
+        OutlinedButton(
+            onClick = { show("rules") }, shape = CircleShape, border = cardBorder(),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.primary),
+        ) {
+            Text(t("编辑 JSON", "Edit JSON"))
+        }
+    }
+    if (rules.length() > 0) {
+        Spacer(Modifier.height(10.dp))
+        SectionCard {
+            val previewCount = rules.length().coerceAtMost(30)
+            repeat(previewCount) { i ->
+                val r = rules.getJSONObject(i)
+                val out = r.getString("outbound")
+                val outColor = when (out) {
+                    "direct" -> goodColor
+                    "block" -> colors.error
+                    else -> colors.primary
+                }
+                Row(Modifier.fillMaxWidth().padding(start = 15.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    val simple = r.simpleKind() != null
+                    val action = if (simple) t("编辑规则 ${i + 1}", "Edit rule ${i + 1}") else t("编辑 JSON", "Edit JSON")
+                    Column(Modifier.weight(1f).clickable(role = Role.Button, onClickLabel = action) {
+                        if (simple) editing = i else show("rules")
+                    }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            BadgePill("#${i + 1}", colors.onSurfaceVariant, colors.surfaceContainerHigh)
+                            BadgePill(outboundLabel(out), outColor, outColor.copy(alpha = if (isDarkSurface) 0.18f else 0.11f))
+                        }
+                        Hint(ruleText(r))
+                    }
+                    if (rules.length() > 1) {
+                        IconButton(onClick = {
+                            model.save { it.copy(rules = reorderRulesJson(it.rules, i, i - 1)) }
+                        }, enabled = i > 0, modifier = Modifier.size(36.dp)) {
+                            Icon(Ink.up, t("上移规则 ${i + 1}", "Move rule ${i + 1} up"), Modifier.size(17.dp))
+                        }
+                        IconButton(onClick = {
+                            model.save { it.copy(rules = reorderRulesJson(it.rules, i, i + 1)) }
+                        }, enabled = i < rules.length() - 1, modifier = Modifier.size(36.dp)) {
+                            Icon(Ink.down, t("下移规则 ${i + 1}", "Move rule ${i + 1} down"), Modifier.size(17.dp))
+                        }
+                    }
+                    IconButton(onClick = { deleting = i }, modifier = Modifier.size(36.dp)) {
+                        Icon(Ink.delete, t("删除规则 ${i + 1}", "Remove rule ${i + 1}"), Modifier.size(17.dp),
+                            tint = colors.onSurfaceVariant)
+                    }
+                }
+                if (i < previewCount - 1) InsetDivider(start = 15.dp)
+            }
+        }
+    }
+    if (rules.length() > 30) {
+        Spacer(Modifier.height(6.dp))
+        Box(Modifier.padding(horizontal = 6.dp)) {
+            Hint(t("仅预览前 30 条。完整列表请打开 JSON。", "Previewing 30 rules. Open JSON for the full list."))
         }
     }
 }
 
-@Composable fun RulePanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
-    var kind by remember { mutableStateOf("suffix") }
-    var value by remember { mutableStateOf("") }
-    var target by remember { mutableStateOf("proxy") }
+internal fun Profile.saveRule(kind: String, value: String, target: String, index: Int? = null): Profile {
+    require(kind in kinds)
+    val list = JSONArray(rules)
+    val test: Any = if (kind == "port") value.toInt() else value.trim()
+    val rule = JSONObject().put(kind, test).put("outbound", target)
+    if (index == null) list.put(rule) else {
+        val prior = list.getJSONObject(index)
+        require(prior.simpleKind() != null)
+        if (prior.has("name")) rule.put("name", prior.get("name"))
+        list.put(index, rule)
+    }
+    return copy(rules = list.toString())
+}
+
+@Composable fun RulePanel(p: Profile, model: AppModel, dismiss: () -> Unit, index: Int? = null) {
+    val original = remember { index?.let { JSONArray(p.rules).getJSONObject(it) } }
+    var kind by remember { mutableStateOf(original?.simpleKind() ?: "suffix") }
+    var value by remember { mutableStateOf(original?.get(kind)?.toString().orEmpty()) }
+    var target by remember { mutableStateOf(original?.getString("outbound") ?: "proxy") }
+    val named = remember(p.nodes, p.upstreams) {
+        p.nodes.map { it.name } + JSONObject(p.upstreams).keys().asSequence().toList()
+    }
+    var expanded by remember { mutableStateOf(false) }
     val valid = when (kind) {
         "port" -> value.toIntOrNull() in 1..65535
         "network" -> value in listOf("tcp", "udp")
         else -> value.isNotBlank()
     }
-    Panel(t("添加路由规则", "Add routing rule"), dismiss, onApply = {
+    val title = if (index == null) t("添加路由规则", "Add routing rule") else t("编辑路由规则", "Edit routing rule")
+    Panel(title, dismiss, onApply = {
         model.save(completed = dismiss) {
-            val test: Any = if (kind == "port") value.toInt() else value.trim()
-            val rule = JSONObject().put(kind, test).put("outbound", target)
-            it.copy(mode = "rules", rules = JSONArray(it.rules).put(rule).toString())
+            require(it.rules == p.rules)
+            it.saveRule(kind, value, target, index)
         }
     }, enabled = valid) {
-        Hint(t("追加到末尾，并切换到规则分流。", "Append to the list and switch to rules mode."))
-        Choices(listOf("suffix", "domain", "keyword", "ip", "cidr", "port", "network"), kind) {
-            kind = it
-            value = if (it == "network") "tcp" else ""
+        Hint(rulePriority(p.mode))
+        Choices(kinds, kind) {
+            if (it != kind) {
+                kind = it
+                value = if (it == "network") "tcp" else ""
+            }
         }
         if (kind == "network") {
             Choices(listOf("tcp", "udp"), value.ifBlank { "tcp" }) { value = it }
@@ -239,8 +331,26 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
             }
         }
         Subhead(t("出站", "Outbound"))
-        Choices(listOf("proxy", "direct", "block") + p.nodes.map { it.name } +
-            JSONObject(p.upstreams).keys().asSequence().toList(), target) { target = it }
+        Choices(destinations, target, caption = { outboundLabel(it) }) {
+            target = it
+            expanded = false
+        }
+        if (named.isNotEmpty()) {
+            val selection = if (target in destinations) t("指定节点或其他出站", "Use a named outbound") else target
+            Option(Ink.nodes, selection, trailing = {
+                Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
+            }) { expanded = !expanded }
+            if (expanded) {
+                var search by remember { mutableStateOf("") }
+                if (named.size > 6) SearchLine(search, t("搜索出站", "Find outbound")) { search = it }
+                val matches = named.filter { it.contains(search, ignoreCase = true) }
+                if (matches.isEmpty()) Hint(t("没有匹配的出站", "No matching outbounds"))
+                Choices(matches, target, caption = { it }) {
+                    target = it
+                    expanded = false
+                }
+            }
+        }
     }
 }
 
@@ -283,6 +393,7 @@ internal fun dnsForm(
         (initial.optJSONObject("fake_ip")?.length() ?: 0) == 0
     var resolver by remember {
         mutableStateOf(when {
+            p.dns.isBlank() -> "dns_auto"
             !simple -> "custom"
             address == "system" -> "dns_system"
             address == "lyris://proxy" -> "dns_proxy"
@@ -297,15 +408,16 @@ internal fun dnsForm(
     var fake by remember { mutableStateOf(initial.optJSONObject("fake_ip") != null) }
     var edit by remember { mutableStateOf(JSONObject(initial.toString()).apply { remove("strategy") }.toString(2)) }
     val prepared = remember(resolver, host, bootstrap, mode, fake, edit) {
-        runCatching { dnsForm(resolver, host, bootstrap, mode, fake, edit) }.getOrNull()
+        if (resolver == "dns_auto") ""
+        else runCatching { dnsForm(resolver, host, bootstrap, mode, fake, edit) }.getOrNull()
     }
     Panel(t("DNS 配置", "DNS settings"), dismiss, onApply = {
         model.save(completed = dismiss) { it.copy(dns = requireNotNull(prepared)) }
     }, enabled = prepared != null) {
         Subhead(t("解析服务", "Resolver"))
-        Choices(listOf("dns_proxy", "dns_system", "doh", "dot", "custom"), resolver) { next ->
+        Choices(listOf("dns_auto", "dns_proxy", "dns_system", "doh", "dot", "custom"), resolver) { next ->
             if (next != resolver) {
-                if (next == "custom" && prepared != null && simple) {
+                if (next == "custom" && !prepared.isNullOrEmpty() && simple) {
                     edit = JSONObject(prepared).apply { remove("strategy") }.toString(2)
                 }
                 if (next != "custom") {
@@ -316,6 +428,8 @@ internal fun dnsForm(
             }
         }
         when (resolver) {
+            "dns_auto" -> Hint(t("跟随路由模式。全局直连使用系统 DNS，其余模式通过代理解析。",
+                "Use system DNS in Direct mode and proxy DNS in all other modes."))
             "dns_proxy" -> Hint(p.chain?.path ?: t("使用代理出站解析", "Resolve through the proxy"))
             "dns_system" -> Hint(t("系统解析可能暴露查询域名。", "The system resolver may see your queries."))
             "doh", "dot" -> {
@@ -335,13 +449,12 @@ internal fun dnsForm(
         if (!simple && resolver != "custom") {
             Hint(t("保存将替换原有的自定义解析规则。", "Saving replaces your custom resolver rules."), true)
         }
-        Subhead(t("地址策略", "Address policy"))
-        Choices(listOf("auto", "ipv4_first", "ipv6_first", "ipv4_only", "ipv6_only"), mode) { mode = it }
-        Toggle(Icons.Rounded.Link, "FakeIP", t("仅对内核接管的 DNS 生效。", "Only for DNS handled by Lyris."), fake) { fake = it }
-        if (p.root || p.vpn) Hint(t("私人 DNS 或应用内 DoH 可能绕过 53 端口。", "Private DNS and app-level DoH may bypass port 53."))
-        TextButton(onClick = { model.save(completed = dismiss) { it.copy(dns = "") } }) {
-            Text(t("恢复自动选择", "Restore automatic selection"))
+        if (resolver != "dns_auto") {
+            Subhead(t("地址策略", "Address policy"))
+            Choices(listOf("auto", "ipv4_first", "ipv6_first", "ipv4_only", "ipv6_only"), mode) { mode = it }
+            Toggle(Icons.Rounded.Link, "FakeIP", t("仅对内核接管的 DNS 生效。", "Only for DNS handled by Lyris."), fake) { fake = it }
         }
+        if (p.root || p.vpn) Hint(t("私人 DNS 或应用内 DoH 可能绕过 53 端口。", "Private DNS and app-level DoH may bypass port 53."))
     }
 }
 

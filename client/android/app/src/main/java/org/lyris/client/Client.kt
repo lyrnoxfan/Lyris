@@ -21,7 +21,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.*
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -64,17 +63,21 @@ private fun duration(s: Long) =
 
 @Composable fun Client(p: Profile, model: AppModel, state: EngineState, saving: Boolean) {
     val ctx = LocalContext.current
-    val pages = listOf(
-        t("节点", "Nodes") to Ink.nodes,
-        t("概览", "Overview") to Ink.overview,
-        t("路由", "Routing") to Ink.routes,
-        t("连接", "Activity") to Ink.activity,
-        t("设置", "Settings") to Ink.settings,
-    )
-    var page by rememberSaveable { mutableIntStateOf(0) }
+    val tabs = Page.entries.filter { it.tab == it }
+    val pages = tabs.map {
+        when (it) {
+            Page.NODES -> t("节点", "Nodes") to Ink.nodes
+            Page.ROUTING -> t("路由", "Routing") to Ink.routes
+            Page.STATUS, Page.CONNECTIONS -> t("状态", "Status") to Ink.activity
+            Page.SETTINGS -> t("设置", "Settings") to Ink.settings
+        }
+    }
+    var page by rememberSaveable { mutableStateOf(Page.NODES) }
+    val activeTab = tabs.indexOf(page.tab)
+    var draft by remember { mutableStateOf<List<String>?>(null) }
     var sheet by rememberSaveable { mutableStateOf("") }
     val snack = remember { SnackbarHostState() }
-    val mode = samplingFor(page, sheet)
+    val mode = if (draft == null) samplingFor(page, sheet) else Sampling.PAUSED
     LifecycleResumeEffect(mode, state.detached, p.preset) {
         val token = Any()
         Engine.observe(token, mode)
@@ -101,7 +104,7 @@ private fun duration(s: Long) =
             snack.showSnackbar(it)
         }
     }
-    BackHandler(enabled = page != 0 && sheet.isBlank()) { page = 0 }
+    BackHandler(enabled = page != Page.NODES && sheet.isBlank()) { page = page.back }
     fun toggle() {
         if (state.problem == "recover") sheet = "recover"
         else if (state.running || state.phase == Phase.STARTING) Engine.action(ctx, "stop")
@@ -124,9 +127,12 @@ private fun duration(s: Long) =
         }
         return
     }
-    if (sheet == "chains" || sheet.startsWith("chain_edit:")) {
+    if (draft != null || sheet == "chains" || sheet.startsWith("chain_edit:")) {
         val item = sheet.substringAfter(':').toIntOrNull()?.let { p.chains.getOrNull(it) }
-        ChainManager(p, model, saving, snack, item) { sheet = "" }
+        ChainManager(p, model, saving, snack, item, draft) {
+            sheet = ""
+            draft = null
+        }
         return
     }
 
@@ -135,27 +141,28 @@ private fun duration(s: Long) =
         Scaffold(
             snackbarHost = { SnackbarHost(snack) },
             bottomBar = {
-                if (!rail) Dock(pages, page) { page = it }
+                if (!rail) Dock(pages, activeTab) { page = tabs[it] }
             },
         ) { insets ->
             Row(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
                 if (rail) NavigationRail(windowInsets = WindowInsets(0)) {
                     Spacer(Modifier.height(6.dp))
                     pages.forEachIndexed { i, (title, icon) ->
-                        NavigationRailItem(page == i, { page = i }, icon = { Icon(icon, null) },
+                        NavigationRailItem(activeTab == i, { page = tabs[i] }, icon = { Icon(icon, null) },
                             label = { Text(title) })
                     }
                 }
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                     AnimatedContent(page, transitionSpec = { fadeIn() togetherWith fadeOut() },
                         label = "page", modifier = Modifier.widthIn(max = 720.dp).fillMaxSize()
-                            .padding(horizontal = if (page == 0) 16.dp else 18.dp)) { current ->
+                            .padding(horizontal = if (page == Page.NODES) 16.dp else 18.dp)) { current ->
                         when (current) {
-                            0 -> Nodes(p, model, state, saving, ::toggle, { page = 1 }, { sheet = it })
-                            1 -> Home(p, state, saving, ::toggle, { page = it }, { sheet = it })
-                            2 -> Routes(p, model, { sheet = it })
-                            3 -> ActivityPage(state, { sheet = it })
-                            4 -> Settings(p, model, state, { sheet = it })
+                            Page.NODES -> Nodes(p, model, state, saving, ::toggle, { page = Page.STATUS },
+                                { sheet = it }, { draft = it })
+                            Page.ROUTING -> Routes(p, model) { sheet = it }
+                            Page.STATUS -> StatusPage(p, state, saving, ::toggle, { page = it }, { sheet = it })
+                            Page.CONNECTIONS -> Connections(state) { page = Page.STATUS }
+                            Page.SETTINGS -> Settings(p, model, state) { sheet = it }
                         }
                     }
                     if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -165,7 +172,7 @@ private fun duration(s: Long) =
     }
     val dismiss = { sheet = "" }
     when (sheet) {
-        "import", "subscription", "paste" -> ImportPanel(p, model, sheet == "subscription", saving, dismiss, sheet == "paste")
+        "import", "subscription", "paste", "file", "qr" -> ImportPanel(p, model, sheet, saving, dismiss)
         "notices" -> RuleNotices(dismiss)
         "dns" -> DnsPanel(p, model, dismiss)
         "rule" -> RulePanel(p, model, dismiss)
@@ -192,9 +199,9 @@ private fun duration(s: Long) =
     }
 }
 
-@Composable private fun Home(
+@Composable private fun StatusPage(
     p: Profile, state: EngineState, saving: Boolean, toggle: () -> Unit,
-    go: (Int) -> Unit, show: (String) -> Unit,
+    go: (Page) -> Unit, show: (String) -> Unit,
 ) {
     val stats = state.stats
     val running = state.running
@@ -229,7 +236,6 @@ private fun duration(s: Long) =
             Spacer(Modifier.width(10.dp))
             Text("Lyris", fontSize = 25.sp, letterSpacing = (-0.8).sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f))
-            RoundAction(Ink.activity, t("内核与诊断", "Core and diagnostics")) { show("diagnostics") }
         }
         Surface(
             shape = RoundedCornerShape(28.dp),
@@ -303,47 +309,57 @@ private fun duration(s: Long) =
                     Spacer(Modifier.height(14.dp))
                     Hint(label(state.problem), true)
                 }
-                Spacer(Modifier.height(18.dp))
-                Row(
-                    Modifier.fillMaxWidth()
-                        .background(colors.surfaceContainerHigh.copy(alpha = if (isDarkSurface) 0.55f else 0.65f), RoundedCornerShape(18.dp))
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                ) {
-                    Metric(t("连接数", "Active"), if (running) stats.active.toString() else "—")
-                    Metric(t("往返延迟", "RTT"), if (stats.rtt > 0) "${stats.rtt} ms" else "—")
-                    Metric(t("累计流量", "Total"), if (running) bytes(stats.rx + stats.tx) else "—")
-                }
-            }
-        }
-        Spacer(Modifier.height(14.dp))
-        SectionCard {
-            val chain = p.chain
-            if (chain != null && p.mode != "direct") {
-                Option(Ink.link, chain.name, chain.path, selected = true, inCard = true) { show("chains") }
-            } else {
-                Option(Ink.globe, t("当前节点", "Selected node"),
-                    if (p.mode == "direct") label("direct") else current?.name ?: t("尚未添加", "No node yet"),
-                    selected = current != null, inCard = true) { go(0) }
-            }
-            InsetDivider()
-            Option(Ink.routes, t("路由方式", "Routing"), label(p.mode), inCard = true) { go(2) }
-        }
-        Spacer(Modifier.height(14.dp))
-        SectionCard {
-            Column(Modifier.padding(start = 16.dp, end = 10.dp, top = 16.dp, bottom = 10.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    val last = stats.history.lastOrNull()
-                    Metric(t("下载", "Download"), last?.let { bytes(it.down) + "/s" } ?: "—", colors.primary)
-                    Metric(t("上传", "Upload"), last?.let { bytes(it.up) + "/s" } ?: "—", uploadColor)
-                    IconButton(onClick = { go(3) }) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowForward, t("查看连接", "View activity"),
-                            tint = colors.onSurfaceVariant)
+                if (running) {
+                    Spacer(Modifier.height(18.dp))
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .background(colors.surfaceContainerHigh.copy(alpha = if (isDarkSurface) 0.55f else 0.65f), RoundedCornerShape(18.dp))
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                    ) {
+                        Metric(t("连接数", "Active"), stats.active.toString())
+                        Metric(t("往返延迟", "RTT"), if (stats.rtt > 0) "${stats.rtt} ms" else "—")
+                        Metric(t("累计流量", "Total"), bytes(stats.rx + stats.tx))
                     }
                 }
-                Box(Modifier.padding(end = 6.dp)) {
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        if (running) {
+            SectionCard {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+                    Row(Modifier.fillMaxWidth()) {
+                        val last = stats.history.lastOrNull()
+                        Metric(t("下载", "Download"), last?.let { bytes(it.down) + "/s" } ?: "—", colors.primary)
+                        Metric(t("上传", "Upload"), last?.let { bytes(it.up) + "/s" } ?: "—", uploadColor)
+                    }
                     Graph(stats.history)
                 }
             }
+            Spacer(Modifier.height(14.dp))
+        }
+        SectionCard {
+            val chain = p.chain
+            if (!empty && p.mode != "direct") {
+                if (chain != null) {
+                    Option(Ink.link, chain.name, chain.path, inCard = true) { show("chains") }
+                } else {
+                    Option(Ink.globe, t("首选节点", "Preferred node"), current?.name.orEmpty(),
+                        inCard = true) { go(Page.NODES) }
+                }
+                InsetDivider()
+            }
+            Option(Ink.routes, t("路由方式", "Routing"), label(p.mode), inCard = true) { go(Page.ROUTING) }
+        }
+        Spacer(Modifier.height(14.dp))
+        SectionCard {
+            if (running) {
+                Option(Ink.activity, t("实时连接", "Live connections"), inCard = true) { go(Page.CONNECTIONS) }
+                InsetDivider()
+            }
+            Option(Ink.log, t("事件日志", "Session log"), inCard = true) { show("logs") }
+            InsetDivider()
+            Option(Icons.Rounded.MonitorHeart, t("内核与诊断", "Core and diagnostics"),
+                inCard = true) { show("diagnostics") }
         }
     }
 }

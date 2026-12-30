@@ -180,6 +180,18 @@ def check_profiles(root, schemas):
         answer = json.loads(cli(base, "route", "-", "www.baidu.com", "443", "tcp", data=local))
         if answer["outbound"] != expected or answer["dns"]["servers"] != ["exit"]:
             raise AssertionError("offline mainland decision or DNS path is incorrect")
+    # Android can save exceptions in any mode. Explicit rules precede
+    # mainland classification, but both global modes bypass them entirely.
+    for mode, port, expected in [
+        ("mainland", "853", "block"), ("mainland", "443", "direct"),
+        ("rules", "853", "block"), ("rules", "443", "proxy"),
+        ("proxy", "853", "proxy"), ("direct", "853", "direct"),
+    ]:
+        config = client | {"mode": mode, "rules": [{"port": 853, "outbound": "block"}]}
+        verdict = json.loads(cli(ROOT, "route", "-", "www.baidu.com", port, "tcp", data=json.dumps(config)))
+        if verdict["outbound"] != expected:
+            raise AssertionError(f"custom rule precedence changed for {mode} on port {port}")
+    print("Route exceptions and fallbacks passed in all four Android modes")
     # Ordering, resource cross-references and file permissions are core checks.
     misplaced = sample | {"rules": list(reversed(sample["rules"]))}
     cli(root, "check", "-", data=json.dumps(misplaced), ok=False)

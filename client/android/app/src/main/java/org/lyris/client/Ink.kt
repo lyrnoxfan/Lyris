@@ -38,7 +38,6 @@ internal object Ink {
     val direct = line("direct", "M3 12H21M14 5L21 12L14 19")
     val log = line("log", "M6 3H18Q21 3 21 6V18Q21 21 18 21H6Q3 21 3 18V6Q3 3 6 3ZM8 8H16M8 12H16M8 16H12")
     val nodes = line("nodes", "M3 10.6L20 3Q21.4 2.5 21 4L16.4 20.1Q16 21.5 14.9 20.5L9.6 15.4L9.5 20L12.3 17.9M9.6 15.4L16.3 8.4L7.3 13.2L3 12Q1.5 11.3 3 10.6Z")
-    val overview = line("overview", "M3 10Q3 8.7 4.1 7.9L10.2 3Q12 1.7 13.8 3L19.9 7.9Q21 8.7 21 10V18Q21 21 18 21H6Q3 21 3 18ZM9 16.5H15")
     val routes = line("routes", "M20 4H11Q9 4 7.6 6L3 12L7.6 18Q9 20 11 20H14M3 12H14M19 12H20M19 20H20")
     val activity = line("activity", "M2 12H6L9.4 3.5L14.1 20.5L17.6 12H22")
     val settings = line("settings", "M10.6 2.5Q12 1.7 13.4 2.5L19.6 6Q21 6.8 21 8.5V15.5Q21 17.2 19.6 18L13.4 21.5Q12 22.3 10.6 21.5L4.4 18Q3 17.2 3 15.5V8.5Q3 6.8 4.4 6ZM15.6 12A3.6 3.6 0 1 1 8.4 12A3.6 3.6 0 1 1 15.6 12Z")
@@ -73,7 +72,7 @@ internal fun Modifier.lift(height: Int = 6) = shadow(height.dp, CircleShape, cli
 }
 
 @Composable internal fun Dock(pages: List<Pair<String, ImageVector>>, current: Int, select: (Int) -> Unit) {
-    val compact = LocalConfiguration.current.screenWidthDp / LocalDensity.current.fontScale < 350f
+    val compact = LocalConfiguration.current.screenWidthDp / LocalDensity.current.fontScale < (48f + 64f * pages.size)
     Surface(
         modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp)
             .fillMaxWidth().lift(12),

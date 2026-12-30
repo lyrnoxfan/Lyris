@@ -2,17 +2,26 @@
 
 原生 Kotlin、Jetpack Compose 与 Material 3 客户端。最低 Android 10，目标 Android 17（API 37），仅 ARM64。使用独立的 Lyris Rust 可执行文件。系统安装器将它提取到只读原生库目录，普通代理进程使用应用 UID，Root 守护进程仅在明确开启透明接管后启动。单 APK 无需其他模块或 Termux。
 
+## 当前 main 的操作入口
+
+| 页面 | 常用操作 |
+| --- | --- |
+| 节点 | 右上角加号导入，点节点选择，右下角启动。长按后依次选择节点可以创建链路。 |
+| 路由 | 选择流量模式，修改 DNS，查询实际命中。展开自定义规则后编辑例外和其他出站。 |
+| 状态 | 查看本次运行、流量和延迟。点实时连接查看明细，事件日志和内核诊断也在这里。 |
+| 设置 | 切换本地、Root、VPN，调整性能和外观，管理权限、备份与紧急恢复。 |
+
 ## 安装与使用
 
 1. 在可信电脑核对 APK 的 SHA256 和签名。调试版与正式版使用不同证书。升级前先停止代理，确认网络恢复，导出加密备份。
-2. 首页右上角点加号，粘贴服务端生成的 `lyris://enroll/` 一次性邀请、单个或多行 `lyris://v1/` 私密节点链接，或打开客户端 JSON、节点文本或二维码图片。也可从“更多 → 从剪贴板导入”进入。核对预览后确认。邀请会发起一次联网注册。客户端 JSON 只导入节点，忽略监听、路由及提权设置。
-3. 有节点后可按名称、分组或地址搜索。分组标签仅筛选列表。点击节点名称选择节点，右侧三个按钮依次为分享或复制、编辑、删除。长按进入多选，可批量测速或删除。节点编辑可修改地址、端口和 TLS 验证名称。以证书中的服务名作为 TLS 验证名称，变更连接地址无需更改验证名称。右下角秒表测量列表中各个单节点的认证耗时，电源键启动或停止。多选模式下只测试选中的节点。概览 RTT 是实际内核统计。手动更新 HTTPS 订阅可读取每行一个节点或含 nodes 的客户端 JSON，不跟随跳转。同名节点会被替换，缺失的旧节点保留。分享单节点链接或二维码会包含客户端私钥，优先分配新邀请。
-4. “更多 → 管理代理链”可保存多条命名链路。点击路径上的名称选择已有节点。用“添加中继”和上下箭头将 2 至 4 个不同节点按入口、中继、出口排序，保存并激活。首跳采用节点自身传输，后续每跳 TLS/TCP。中间服务器必须可达下一跳且没有配置服务端 `next`。激活后 `proxy` 出站和默认代理 DNS 经链路转发，指定名称的出站仍按规则单独选择。链断开时不降级到单节点或直连。需停用后再删除活动链，先移除引用再删除成员。复制链路只复制名称与顺序。
-5. 在“路由”选择全局代理、规则、大陆直连或全局直连。大陆直连使用 APK 随附的独立离线规则，默认 DNS 经代理。高级 JSON 可配置 SOCKS5、HTTP CONNECT 出站及自定义 DNS 分流。选择系统、代理、DoH 或 DoT 时注意检查解析路径，使用加密 DNS 时按界面填写引导 IP。自定义 DNS 覆盖默认选择。路由诊断可离线匹配或显式发起解析。
+2. 首页右上角点加号，粘贴服务端生成的 `lyris://enroll/` 一次性邀请、单个或多行 `lyris://v1/` 私密节点链接，或打开客户端 JSON、节点文本或二维码图片。空列表可直接从剪贴板导入。核对预览后确认。邀请会发起一次联网注册。客户端 JSON 只导入节点，忽略监听、路由及提权设置。
+3. 有节点后可按名称、分组或地址搜索。分组标签仅筛选列表。点击节点名称选择节点。全局直连时先确认是否切换到全局代理。右侧三个按钮依次为分享或复制、编辑、删除。长按进入多选，可批量测速或删除。节点编辑可修改地址、端口和 TLS 验证名称。以证书中的服务名作为 TLS 验证名称，变更连接地址无需更改验证名称。右下角秒表测量列表中各个单节点的认证耗时，电源键启动或停止。多选模式下只测试选中的节点。状态页 RTT 是实际内核统计。手动更新 HTTPS 订阅可读取每行一个节点或含 nodes 的客户端 JSON，不跟随跳转。同名节点会被替换，未填分组时沿用旧分组，缺失的旧节点保留。分享单节点链接或二维码会包含客户端私钥，优先分配新邀请。
+4. 长按首个节点，按顺序再选 1 至 3 个，点链路图标。也可在加号菜单点“新建链路”或“链式代理”。草稿确认前不会切换出站。点击路径上的名称选择已有节点。用“添加中继”和上下箭头将 2 至 4 个不同节点按入口、中继、出口排序，保存并激活。首跳采用节点自身传输，后续每跳 TLS/TCP。中间服务器必须可达下一跳且没有配置服务端 `next`。激活后 `proxy` 出站和默认代理 DNS 经链路转发，指定名称的出站仍按规则单独选择。链断开时不降级到单节点或直连。需停用后再删除活动链，先移除引用再删除成员。复制链路只复制名称与顺序。
+5. 在“路由”选择全局代理、规则、大陆直连或全局直连。大陆直连使用 APK 随附的独立离线规则，默认 DNS 经代理。展开“自定义规则”可添加例外。大陆直连优先应用这些例外，规则分流按顺序匹配，两种全局模式均暂停例外。点按常用的单条件规则可编辑，也可上下排序，删除前会要求确认。组合条件和端口范围保留在 JSON 中。编辑规则保留当前模式。高级 JSON 可配置 SOCKS5、HTTP CONNECT 出站及自定义 DNS 分流。选择系统、代理、DoH 或 DoT 时注意检查解析路径，使用加密 DNS 时按界面填写引导 IP。自定义 DNS 覆盖默认选择。路由诊断可离线匹配或显式发起解析。
 6. 默认本地代理模式在 `127.0.0.1:1080` 提供 HTTP、SOCKS5 混合入口，DNS 在 `127.0.0.1:1053`。设备上的其他应用也可能访问这些端口。本地模式不会修改系统代理。Android 17 连接局域网节点可能需要在设置中授权。先在本地模式确认节点正常。
 7. 停止会话后可以在“设置 → 接管方式”切换。VPN 首次启动时通过系统授权，使用双栈 TUN，系统撤销授权会停止会话。VPN 和本地模式使用 Android 前台服务，支持从通知停止。VPN 与 Root 互斥，均关闭额外的本地代理和 DNS 端口。私人 DNS 或应用自带 DoH 可能绕过普通端口 53 解析。
 8. 启用 Root 前保存下方恢复脚本，关闭其他 VPN，确认 KernelSU 允许授权。Root 经 TPROXY 接管本机流量，可按需绕过局域网。启动时短暂使用前台服务，独立守护进程报告就绪后结束服务。退出界面不会停止它。再次打开应用或快捷设置磁贴可通过私有控制套接字发现会话并停止。Root 接管不依赖 VpnService。厂商对进程的限制仍可能终止守护进程。
-9. 网络配置保存前会执行原生校验。运行中的网络配置变更会重启会话并中断已有连接。主题、语言和开机选项不重启会话。开机启动默认关闭，取决于系统是否允许解锁后启动服务，无法代替 VPN 或 Root 授权。受限旧配置须手动确认迁移到本地模式，关闭系统接管和开机启动，含已停用条件的旧规则列表会清空。
+9. 网络配置保存前会执行原生校验。运行中的网络配置变更会重启会话并中断已有连接。只调整分组、保存备用链、重命名链路、在全局模式编辑暂停的规则、切换主题、语言和开机选项都不会重启会话。开机启动默认关闭，取决于系统是否允许解锁后启动服务，无法代替 VPN 或 Root 授权。受限旧配置须手动确认迁移到本地模式，关闭系统接管和开机启动，含已停用条件的旧规则列表会清空。
 
 ## 安全与恢复
 
@@ -39,15 +48,15 @@ The JVM suite exercises input boundaries, URI and backup round trips, chain inva
 
 ## First use
 
-Use the plus button in Proxy nodes or choose More → Import from clipboard. Check the preview before enrolling. An invitation will contact its issuer. Paste one or more private links, load a QR image or open a client JSON file to import just its nodes. HTTPS subscription refresh is manual, follows no redirects and merges by name. Missing old nodes stay in place. Sharing a node includes the client's private key. Prefer a fresh invitation. Filter by group, search, edit host and port, or set the TLS server name to match the certificate. The speed button probes the listed individual nodes.
+On main, the four tabs are Nodes, Routing, Status and Settings. Open Status for live connections, logs and diagnostics. Use the plus button in Proxy nodes to import from the clipboard, files, QR images, text or HTTPS subscriptions. Check the preview before enrolling. An invitation will contact its issuer. Paste one or more private links, load a QR image or open a client JSON file to import just its nodes. HTTPS subscription refresh is manual, follows no redirects and merges by name. Old nodes absent from the update stay in place. Leaving the group blank preserves local groups. Sharing a node includes the client's private key. Prefer a fresh invitation. Filter by group, search, edit host and port, or set the TLS server name to match the certificate. The speed button probes the listed individual nodes.
 
-Choose More → Manage chains. Pick two to four different existing nodes in order from entry through any relays to exit and activate the saved chain. The entry uses its configured transport. Later hops use TLS/TCP. Each intermediate server must reach the next one and have no server-side `next`. The `proxy` outbound and default proxied DNS follow the active chain. Explicitly named routes keep their own destination. A failed chain does not fall back to a single node or to direct access. Disable the active chain before deleting it and remove references to any member before deleting a node. Copying a chain copies only the ordered names.
+Long-press the entry node, select the next nodes in order and tap the chain icon. The plus menu also offers New chain or Proxy chains. Pick two to four different existing nodes in order from entry through any relays to exit and activate the saved chain. The entry uses its configured transport. Later hops use TLS/TCP. Each intermediate server must reach the next one and have no server-side `next`. The `proxy` outbound and default proxied DNS follow the active chain. Explicitly named routes keep their own destination. A failed chain does not fall back to a single node or to direct access. Disable the active chain before deleting it and remove references to any member before deleting a node. Copying a chain copies only the ordered names.
 
-Routing has global proxy, rule, mainland direct and global direct modes. Mainland direct uses the separately licensed offline rules bundled with the app, with proxy DNS by default. Set a system resolver, proxy DNS, DoH, DoT or a custom resolver rule set. Custom DNS overrides automatic selection. Supply bootstrap addresses for encrypted DNS as prompted. The diagnostics page can test a route offline or explicitly send a query. Applications with built-in DoH and Android Private DNS may bypass ordinary port 53 resolution.
+Routing has global proxy, rule, mainland direct and global direct modes. Mainland direct uses the separately licensed offline rules bundled with the app, with proxy DNS by default. Expand Custom rules to add exceptions. They take precedence over mainland classification and are paused in both global modes. Tap a simple condition to edit it in place. Use JSON for compound conditions and port ranges. Removal needs confirmation. Saving preserves the selected mode. DNS Auto follows the mode. You can also set a system resolver, proxy DNS, DoH, DoT or a custom resolver rule set. Custom DNS overrides automatic selection. Supply bootstrap addresses for encrypted DNS as prompted. The diagnostics page can test a route offline or explicitly send a query. Applications with built-in DoH and Android Private DNS may bypass ordinary port 53 resolution.
 
 Try local mode first. It listens on loopback port 1080 for HTTP and SOCKS5 and port 1053 for DNS by default. Other apps on this device can reach those ports. Grant local network access if an Android 17 LAN node requires it. Stop before switching modes. The two device-wide modes close the local listeners. VPN needs explicit Android consent and a running foreground service. Android can revoke its dual-stack tunnel. Local mode also uses a foreground service. For Root, keep a recovery script handy, disconnect other VPNs and enable KernelSU access. The foreground service exits after the independent TPROXY daemon is ready. Closing the UI leaves the daemon running. Reopen the app or the Quick Settings tile to rediscover the session through its private socket and stop it. OEM restrictions may still kill it. Root interception does not rely on VpnService.
 
-Saving validated network settings restarts an active session, which closes existing connections. Boot startup is opt-in, subject to Android restrictions and existing grants. Profiles with retired interception restrictions require explicit migration to local mode. The migration leaves interception and boot startup off and removes any rule list containing retired conditions.
+Changing the active network configuration restarts the session and closes existing connections. Group changes, inactive chain edits, chain renames and paused rule edits leave the session running. Boot startup is opt-in, subject to Android restrictions and existing grants. Profiles with retired interception restrictions require explicit migration to local mode. The migration leaves interception and boot startup off and removes any rule list containing retired conditions.
 
 The app uses Android Keystore, private atomic profile storage, stdin for sensitive config and UID-checked Unix sockets. Password backups use PBKDF2-HMAC-SHA256 with 600000 iterations and AES-GCM. Restoring overwrites the local profile and disables automatic startup, VPN and Root. Session events stay in a bounded in-memory log. Diagnostic exports omit destinations, node names and client secrets.
 
@@ -64,22 +73,22 @@ Use an isolated test profile and a separate management connection. Save the reco
 
 ## 界面与生命周期回归
 
-`ScreenTest` 在宿主机以 Robolectric 的 Android 17 框架和原生图形渲染器启动实际 `MainActivity`。窗口为 411 × 890 dp 和 340 × 740 dp，均为 xhdpi，保留 `FLAG_SECURE`。覆盖导入与取消、五页导航、Root 确认与取消、性能预设、Activity 重建、中文、AMOLED、链路选择和排序、DNS 编辑、分组与搜索、多选、列表滚动后操作按钮可达性。链路截图使用仅存在于测试进程内的保留示例域名。不会生成虚假流量、建立代理或启动系统接管。
+`ScreenTest` 在宿主机以 Robolectric 的 Android 17 框架和原生图形渲染器启动实际 `MainActivity`。窗口为 411 × 890 dp 和 340 × 740 dp，均为 xhdpi，保留 `FLAG_SECURE`。覆盖导入与取消、四页导航与连接明细返回、Root 确认与取消、性能预设、Activity 重建、中文、AMOLED、链路选择和排序、DNS 编辑、分组与搜索、多选、列表滚动后操作按钮可达性。链路截图使用仅存在于测试进程内的保留示例域名。不会生成虚假流量、建立代理或启动系统接管。
 
 ```sh
 ./gradlew :app:testDebugUnitTest --tests 'org.lyris.client.ScreenTest'
 ls app/build/reports/lyris-ui/
 ```
 
-统计仅在需要的可见界面轮询。概览和诊断使用摘要，连接页读取列表，省电预设将采样间隔从一秒调整为两秒。其他界面重新获得焦点时可确认守护进程状态，此后通过文件事件观察控制套接字移除。宿主渲染无法验证真机系统栏、OEM 权限弹窗、120 Hz、Keystore、KernelSU、网络切换或耗电。
+统计仅在需要的可见界面轮询。状态和诊断使用摘要，进入实时连接后读取列表，省电预设将采样间隔从一秒调整为两秒。其他界面重新获得焦点时可确认守护进程状态，此后通过文件事件观察控制套接字移除。宿主渲染无法验证真机系统栏、OEM 权限弹窗、120 Hz、Keystore、KernelSU、网络切换或耗电。
 
 ## Node controls
 
-Tap a row to select a node. Group filters and text search leave the active route unchanged. The three inline actions open sharing, editing and removal. Use the stopwatch for individual authentication timings and the power control to start or stop. Long-press to test or remove multiple selected nodes. From More, choose Manage chains, tap a name to replace a hop and use the arrows to change its position. Add relay inserts a hop before the exit. The chain list shows the saved order.
+Tap a row to select a node. In Direct mode, confirm the switch to Proxy first. Group filters and text search leave the active route unchanged. The three inline actions open sharing, editing and removal. Use the stopwatch for individual authentication timings and the power control to start or stop. Long-press to test or remove multiple selected nodes. From the plus menu choose Proxy chains, tap a name to replace a hop and use the arrows to change its position. Add relay inserts a hop before the exit. The chain list shows the saved order.
 
 ## Host rendering scope
 
-The Robolectric Android 17 native renderer captures the actual Compose activity at 411 × 890 and 340 × 740 dp (xhdpi), with secure-window protection enabled. The screen test covers navigation, import cancellation, root confirmation, performance options, activity recreation, Chinese, AMOLED, chain selection and ordering, DNS editing, group filtering, search and batch selection. Narrow layout checks compare the list and control bounds before and after scrolling. Reserved example domains are in-memory UI fixtures only. The test does not generate traffic statistics or operate the network. Only visible statistics screens poll the core, every second or every two seconds with the power profile. Overview and diagnostics request summaries. Activity requests connection details. Other visible screens revalidate a daemon on resume and watch socket removal events. Device behavior and battery consumption require separate measurements.
+The Robolectric Android 17 native renderer captures the actual Compose activity at 411 × 890 and 340 × 740 dp (xhdpi), with secure-window protection enabled. The screen test covers navigation, import cancellation, root confirmation, performance options, activity recreation, Chinese, AMOLED, chain selection and ordering, DNS editing, group filtering, search and batch selection. Narrow layout checks compare the list and control bounds before and after scrolling. Reserved example domains are in-memory UI fixtures only. The test does not generate traffic statistics or operate the network. Only visible statistics screens poll the core, every second or every two seconds with the power profile. Status and diagnostics request summaries. Only Live connections requests connection details. Other visible screens revalidate a daemon on resume and watch socket removal events. Device behavior and battery consumption require separate measurements.
 
 ## 正式签名与发布 / Release signing
 

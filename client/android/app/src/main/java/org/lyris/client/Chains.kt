@@ -22,12 +22,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 @Composable internal fun ChainManager(
-    p: Profile, model: AppModel, saving: Boolean, snack: SnackbarHostState, initial: NodeChain?, close: () -> Unit,
+    p: Profile, model: AppModel, saving: Boolean, snack: SnackbarHostState, initial: NodeChain?,
+    draft: List<String>?, close: () -> Unit,
 ) {
-    var editor by remember { mutableStateOf<String?>(null) }
+    var editor by remember { mutableStateOf(if (draft != null) "" else initial?.name) }
     var picker by remember { mutableIntStateOf(-1) }
-    var name by remember { mutableStateOf("") }
-    var hops by remember { mutableStateOf(listOf("", "")) }
+    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
+    var hops by remember { mutableStateOf(draft ?: initial?.hops ?: listOf("", "")) }
     var deleting by remember { mutableStateOf<String?>(null) }
     val saved = p.chains.firstOrNull { it.name == editor }
     val active = p.chain
@@ -36,11 +37,13 @@ import androidx.compose.ui.unit.dp
         hops = item?.hops ?: listOf("", "")
         editor = name
     }
-    LaunchedEffect(Unit) { initial?.let(::edit) }
+    fun finishEdit() {
+        if (draft != null || initial != null) close() else editor = null
+    }
     fun back() {
         when {
             picker >= 0 -> picker = -1
-            editor != null -> editor = null
+            editor != null -> finishEdit()
             else -> close()
         }
     }
@@ -51,13 +54,17 @@ import androidx.compose.ui.unit.dp
         saved == null -> t("新建链路", "New chain")
         else -> t("编辑链路", "Edit chain")
     }
-    val valid = name.isNotBlank() && (saved?.name == name.trim() || p.chains.none { it.name == name.trim() }) &&
-        hops.none { it.isBlank() } && hops.distinct().size == hops.size
+    val distinctEndpoints = remember(hops, p.nodes) {
+        val members = hops.mapNotNull { hop -> p.nodes.find { it.name == hop } }
+        members.indices.none { i -> members.take(i).any { it.sameEndpoint(members[i]) } }
+    }
+    val valid = distinctEndpoints && name.isNotBlank() &&
+        (saved?.name == name.trim() || p.chains.none { it.name == name.trim() }) && hops.none { it.isBlank() }
     fun commit(use: Boolean) {
         val previous = saved?.name
         val newName = name.trim()
         val members = hops.toList()
-        model.save(completed = { editor = null }) { it.saveChain(previous, NodeChain(newName, members), use) }
+        model.save(completed = ::finishEdit) { it.saveChain(previous, NodeChain(newName, members), use) }
     }
     Scaffold(snackbarHost = { SnackbarHost(snack) }) { insets ->
         Column(Modifier.padding(insets).consumeWindowInsets(insets).imePadding()
@@ -126,6 +133,9 @@ import androidx.compose.ui.unit.dp
                                         focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
                                         unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent),
                                     label = { Text(t("链路名称", "Chain name")) })
+                            }
+                            if (!distinctEndpoints) {
+                                Hint(t("部分节点指向同一端点，请更换后再保存。", "Replace duplicate endpoints before saving."), true)
                             }
                             if (name.trim() != saved?.name && p.chains.any { it.name == name.trim() }) {
                                 Spacer(Modifier.height(6.dp))
@@ -314,7 +324,7 @@ import androidx.compose.ui.unit.dp
     }
     deleting?.let { deletingName ->
         Panel(t("删除链路", "Delete chain"), { deleting = null }, t("删除", "Delete"), {
-            model.save(completed = { editor = null; deleting = null }) {
+            model.save(completed = { deleting = null; finishEdit() }) {
                 it.copy(chains = it.chains.filterNot { chain -> chain.name == deletingName })
             }
         }) { Text(deletingName) }

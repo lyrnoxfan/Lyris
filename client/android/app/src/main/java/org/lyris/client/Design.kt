@@ -65,7 +65,7 @@ val Chinese = staticCompositionLocalOf { false }
     "direct" -> t("全局直连", "Direct")
     "rules" -> t("规则分流", "Rules")
     "block" -> t("拦截", "Block")
-    "auto" -> t("自动", "Auto")
+    "auto", "dns_auto" -> t("自动", "Auto")
     "balanced" -> t("均衡", "Balanced")
     "latency" -> t("低延迟", "Low latency")
     "performance" -> t("性能", "Performance")
@@ -280,7 +280,8 @@ val warnColor: Color @Composable get() = if (isDarkSurface) Color(0xfffbbf24) el
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable fun Choices(
-    values: List<String>, current: String, swatches: Boolean = false, choose: (String) -> Unit,
+    values: List<String>, current: String, swatches: Boolean = false,
+    caption: @Composable (String) -> String = { label(it) }, choose: (String) -> Unit,
 ) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         values.forEach { value ->
@@ -304,7 +305,7 @@ val warnColor: Color @Composable get() = if (isDarkSurface) Color(0xfffbbf24) el
                         Box(Modifier.size(11.dp).background(swatch, CircleShape)
                             .border(1.dp, colors.onSurface.copy(alpha = 0.15f), CircleShape))
                     }
-                    Text(label(value), fontSize = 13.5.sp, lineHeight = 18.sp,
+                    Text(caption(value), fontSize = 13.5.sp, lineHeight = 18.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                         color = if (active) colors.primary else colors.onSurface)
                 }

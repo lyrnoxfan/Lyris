@@ -18,6 +18,91 @@ class ProfileTest {
         .put("addr", "[2001:db8::1]:4433").put("server_name", "test.example")
         .put("cert", key()).put("ca", key()).put("key", key()).toString())
 
+    @Test fun addingAnExceptionPreservesEveryRoutingPolicy() {
+        for (mode in MODES) {
+            val before = Profile(mode = mode, nodes = listOf(node("entry")))
+            val after = before.saveRule("suffix", "example.org", "direct").saveRule("port", "853", "block")
+            val config = JSONObject(after.runtime(File("/private")))
+            assertEquals(mode, config.getString("mode"))
+            assertEquals("example.org", config.getJSONArray("rules").getJSONObject(0).getString("suffix"))
+            assertEquals(853, config.getJSONArray("rules").getJSONObject(1).get("port"))
+            assertEquals(mode == "mainland" || mode == "rules", before.needsRestart(after))
+        }
+    }
+
+    @Test fun editingASingleConditionKeepsItsPositionAndNeverFlattensAdvancedRules() {
+        val p = Profile(mode = "mainland", rules = """[
+            {"name":"first","suffix":"example.org","outbound":"direct"},
+            {"port":[80,90],"outbound":"block"},
+            {"domain":"api.example","network":"tcp","outbound":"proxy"},
+            {"any":[{"suffix":"example.net"}],"outbound":"direct"}
+        ]""")
+        val edited = p.saveRule("port", "443", "proxy", 0)
+        val list = JSONArray(edited.rules)
+        assertEquals(4, list.length())
+        assertEquals("first", list.getJSONObject(0).getString("name"))
+        assertFalse(list.getJSONObject(0).has("suffix"))
+        assertEquals("port", list.getJSONObject(0).simpleKind())
+        assertEquals("mainland", edited.mode)
+        for (index in 1..3) {
+            assertNull(list.getJSONObject(index).simpleKind())
+            assertEquals(JSONArray(p.rules).get(index).toString(), list.get(index).toString())
+            assertTrue(runCatching { p.saveRule("port", "443", "proxy", index) }.isFailure)
+        }
+    }
+
+    @Test fun onlyEffectiveSessionChangesCauseRestarts() {
+        val entry = node("entry")
+        val exit = node("exit").edited("exit", "exit.example:443", "tcp", "Lab")
+        val p = Profile(nodes = listOf(entry, exit))
+        val chain = NodeChain("Work", listOf("entry", "exit"))
+        val saved = p.saveChain(null, chain, false)
+        val active = saved.activate(chain.name)
+        val regroup = entry.edited(entry.name, entry.address, entry.transport, "New")
+        assertFalse(p.needsRestart(p.edited(entry.name, regroup)))
+        assertFalse(p.needsRestart(Profile.deserialize(p.serialize())))
+        assertFalse(p.needsRestart(saved))
+        assertFalse(saved.needsRestart(p))
+        assertFalse(active.needsRestart(active.saveChain(chain.name, chain.copy(name = "New"), true)))
+        assertTrue(active.needsRestart(active.saveChain(chain.name, chain.copy(hops = chain.hops.reversed()), true)))
+        assertTrue(saved.needsRestart(active))
+        assertTrue(active.needsRestart(saved))
+        assertTrue(p.needsRestart(p.selected(exit)))
+        val switched = active.copy(mode = "direct").useSingleNode(exit)
+        assertNull(switched.chain)
+        assertEquals("proxy", switched.mode)
+        assertSame(exit, switched.nodes.first())
+        assertEquals("mainland", active.copy(mode = "mainland").useSingleNode(exit).mode)
+        assertTrue(runCatching { active.useSingleNode(node("unknown")) }.isFailure)
+        assertTrue(p.needsRestart(p.copy(nodes = emptyList())))
+        assertTrue(p.needsRestart(p.copy(vpn = true)))
+        assertTrue(p.needsRestart(p.copy(root = true)))
+        assertTrue(p.needsRestart(p.copy(dns = """{"strategy":"ipv4_first"}""")))
+        assertTrue(p.needsRestart(p.copy(mode = "mainland")))
+        val probes = mapOf("entry" to 10L)
+        assertEquals(probes, retainProbes(p.nodes, listOf(regroup), probes))
+        for (field in listOf("cert", "ca", "key")) {
+            val rotated = Node(entry.fields().put(field, key()).toString())
+            assertTrue(p.needsRestart(p.edited(entry.name, rotated)))
+            assertTrue(retainProbes(p.nodes, listOf(rotated), probes).isEmpty())
+        }
+    }
+
+    @Test fun refreshingCredentialsPreservesLocalGroupsAndNodeOrder() {
+        val a = Node(node("a").fields().toString(), "Group A")
+        val b = node("b")
+        val profile = Profile(nodes = listOf(a, b))
+        assertEquals(profile, profile.merged(parseNodes(a.uri)))
+        val fresh = node("a")
+        val updated = profile.merged(listOf(node("new1"), fresh, node("new2")))
+        assertEquals(listOf("a", "b", "new1", "new2"), updated.nodes.map { it.name })
+        assertEquals("Group A", updated.nodes.first().group)
+        assertEquals(fresh.uri, updated.nodes.first().uri)
+        val moved = profile.merged(listOf(Node(fresh.fields().toString(), "Group B")))
+        assertEquals("Group B", moved.nodes.first().group)
+        assertTrue(profile.needsRestart(moved))
+    }
+
     @Test fun importsAndSelectiveSerialization() {
         val n = node("one")
         val p = Profile().merged(parseNodes(n.uri + "\n" + node("two").uri))

@@ -9,15 +9,16 @@ Lyris 是一套独立实现的网络代理。一个 Rust 可执行文件可运�
 从「节点」搜索或导入设备配置。选取已有节点即可按入口到出口保存一条链路。路由可选择中国大陆直连，未识别的目标默认走代理。Android 已移除应用分流。
 
 <p>
-  <img src="docs/screens/0.2/nodes.png" width="23%" alt="节点列表">
-  <img src="docs/screens/0.2/chain-picker.png" width="23%" alt="选择中继">
-  <img src="docs/screens/0.2/chain-editor.png" width="23%" alt="链路顺序">
-  <img src="docs/screens/0.2/nodes-amoled.png" width="23%" alt="AMOLED 节点列表">
+  <img src="docs/screens/main/nodes.png" width="23%" alt="节点列表">
+  <img src="docs/screens/main/chain-picker.png" width="23%" alt="选择中继">
+  <img src="docs/screens/main/chain-editor.png" width="23%" alt="链路顺序">
+  <img src="docs/screens/main/nodes-amoled.png" width="23%" alt="AMOLED 节点列表">
 </p>
 
-Android 17 宿主渲染。示例节点仅用于界面测试。
+当前 main 的 Android 17 宿主渲染。示例节点仅用于界面测试。
+节点页长按选 2 至 4 个节点即可按顺序建立链路。在路由页展开自定义规则，保存例外会保留当前模式。流量、日志与内核诊断集中在状态页。
 
-[节点列表](docs/screens/0.2/nodes.png) · [链路编辑](docs/screens/0.2/chain-editor.png) · [路由选择](docs/screens/0.2/routing.png)
+[节点列表](docs/screens/main/nodes.png) · [链路编辑](docs/screens/main/chain-editor.png) · [路由选择](docs/screens/main/routing.png) · [规则示例](docs/screens/main/routing-zh.png) · [状态](docs/screens/main/overview.png)
 
 **0.2.0 仍需真机验收。** 请先在授权的本地环境验证。Android 17、KernelSU、双栈 TPROXY、休眠恢复和长期耗电尚未在目标设备上验收。弱网实验中，极端丢包时数据报交付率很低。请勿把调试签名的 APK 当作日常唯一网络入口。
 

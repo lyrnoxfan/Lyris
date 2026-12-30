@@ -16,11 +16,18 @@ internal enum class Sampling {
     }
 }
 
-internal fun samplingFor(page: Int, sheet: String): Sampling = when {
+internal enum class Page {
+    NODES, ROUTING, STATUS, SETTINGS, CONNECTIONS;
+
+    val tab get() = if (this == CONNECTIONS) STATUS else this
+    val back get() = if (this == CONNECTIONS) STATUS else NODES
+}
+
+internal fun samplingFor(page: Page, sheet: String): Sampling = when {
     sheet == "diagnostics" -> Sampling.SUMMARY
     sheet.isNotEmpty() -> Sampling.PAUSED
-    page == 3 -> Sampling.CONNECTIONS
-    page == 1 -> Sampling.SUMMARY
+    page == Page.CONNECTIONS -> Sampling.CONNECTIONS
+    page == Page.STATUS -> Sampling.SUMMARY
     else -> Sampling.PAUSED
 }
 

@@ -103,6 +103,14 @@ class Node(raw: String, val group: String = "") {
     val serverName = json.getString("server_name")
     val transport = json.optString("transport", "quic")
     private val endpoint = URI("tcp://$address")
+    // A probe authenticates the node. Replacing any part of the credential
+    // invalidates it, even when the label and server address stay the same.
+    internal fun sameConfig(other: Node) = this === other || (
+        name == other.name && address == other.address && serverName == other.serverName &&
+            transport == other.transport && json.getString("ca") == other.json.getString("ca") &&
+            json.getString("cert") == other.json.getString("cert") && json.getString("key") == other.json.getString("key")
+        )
+
     internal fun sameEndpoint(other: Node): Boolean {
         if (endpoint.port != other.endpoint.port) return false
         val sameHost = endpoint.host.trimEnd('.').equals(other.endpoint.host.trimEnd('.'), true)
@@ -255,14 +263,44 @@ data class Profile(
         })
     }
 
+    // Used after explicit confirmation when leaving Direct or a saved chain.
+    internal fun useSingleNode(node: Node): Profile {
+        require(node in nodes)
+        return copy(activeChain = null, mode = if (mode == "direct") "proxy" else mode).selected(node)
+    }
+
     fun selected(node: Node): Profile {
         require(activeChain == null)
         return copy(nodes = listOf(node) + nodes.filterNot { it.name == node.name })
     }
     fun merged(incoming: List<Node>): Profile {
-        val replacements = incoming.associateBy { it.name }
-        return copy(nodes = nodes.map { replacements[it.name] ?: it } +
-            incoming.filter { c -> nodes.none { it.name == c.name } })
+        val replacements = incoming.associateBy { it.name }.toMutableMap()
+        val updated = nodes.map { previous ->
+            val next = replacements.remove(previous.name) ?: return@map previous
+            // A subscription supplies credentials, not the local organization.
+            val group = next.group.ifBlank { previous.group }
+            when {
+                previous.group == group && previous.sameConfig(next) -> previous
+                next.group == group -> next
+                else -> Node(next.fields().toString(), group)
+            }
+        }
+        return copy(nodes = updated + replacements.values)
+    }
+
+    // Ignore only fields known to be irrelevant to the current session.
+    // New profile properties participate in equality (restart by default).
+    internal fun needsRestart(next: Profile): Boolean {
+        if (this == next) return false
+        if (chain?.hops != next.chain?.hops || nodes.size != next.nodes.size ||
+            nodes.indices.any { !nodes[it].sameConfig(next.nodes[it]) }) return true
+        val global = mode == "direct" || mode == "proxy"
+        return copy(
+            nodes = next.nodes, chains = next.chains, activeChain = next.activeChain,
+            rules = if (global) next.rules else rules,
+            theme = next.theme, accent = next.accent, language = next.language,
+            startOnBoot = next.startOnBoot, subscription = next.subscription,
+        ) != next
     }
 
     fun runtime(dir: File): String {

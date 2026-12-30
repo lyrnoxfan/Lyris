@@ -3,6 +3,7 @@ package org.lyris.client
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
@@ -237,14 +239,17 @@ private const val CHAINS = "\u0000"
 
 @Composable fun Nodes(
     p: Profile, model: AppModel, state: EngineState, busy: Boolean, toggle: () -> Unit,
-    overview: () -> Unit, show: (String) -> Unit,
+    status: () -> Unit, show: (String) -> Unit, buildChain: (List<String>) -> Unit,
 ) {
     var edit by remember { mutableStateOf<Node?>(null) }
     var share by remember { mutableStateOf<Node?>(null) }
     var chainShare by remember { mutableStateOf<NodeChain?>(null) }
     var deleteChain by remember { mutableStateOf<NodeChain?>(null) }
     var switchTo by remember { mutableStateOf<Node?>(null) }
+    var resumeChain by remember { mutableStateOf<NodeChain?>(null) }
     var remove by remember { mutableStateOf(emptySet<String>()) }
+    // Kotlin's plus/minus preserve insertion order. The chain editor starts
+    // with the first node the user chose as entry, including across searches.
     var check by remember(p.nodes) { mutableStateOf(emptySet<String>()) }
     var filter by remember { mutableStateOf("") }
     var group by remember { mutableStateOf<String?>(null) }
@@ -279,7 +284,7 @@ private const val CHAINS = "\u0000"
                             launch {
                                 val elapsed = runCatching { model.native.probe(node) }.getOrDefault(-1L)
                                 ensureActive()
-                                if (model.config.value?.nodes?.any { it.name == node.name } == true) {
+                                if (model.config.value?.nodes?.any { it.sameConfig(node) } == true) {
                                     model.probes.update { it + (node.name to elapsed) }
                                 }
                             }
@@ -293,7 +298,7 @@ private const val CHAINS = "\u0000"
     }
     fun selectOne(n: Node) {
         if (check.isNotEmpty()) check = if (n.name in check) check - n.name else check + n.name
-        else if (p.chain != null) switchTo = n
+        else if (p.chain != null || p.mode == "direct") switchTo = n
         else if (p.nodes.firstOrNull() !== n) model.save { it.selected(n) }
     }
     BackHandler(enabled = check.isNotEmpty() && remove.isEmpty()) { check = emptySet() }
@@ -315,7 +320,7 @@ private const val CHAINS = "\u0000"
                         else -> colors.outline.copy(alpha = .55f)
                     }
                     Surface(
-                        modifier = Modifier.heightIn(min = 38.dp).clip(CircleShape).clickable(onClick = overview),
+                        modifier = Modifier.heightIn(min = 38.dp).clip(CircleShape).clickable(onClick = status),
                         shape = CircleShape,
                         color = colors.surfaceContainerLow,
                         border = cardBorder(state.running),
@@ -325,34 +330,40 @@ private const val CHAINS = "\u0000"
                             StatusDot(dotColor, active = state.running || state.problem.isNotBlank(), size = 7.dp)
                             Spacer(Modifier.width(5.dp))
                             val mode = if (p.root) "Root" else if (p.vpn) "VPN" else label("local_mode")
-                            Text(label(state.phase.name) + " · " + mode, fontSize = 12.5.sp, fontWeight = FontWeight.Medium,
+                            val route = if (p.mode == "direct") " · " + label("direct") else ""
+                            Text(label(state.phase.name) + " · " + mode + route, fontSize = 12.5.sp, fontWeight = FontWeight.Medium,
                                 color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false))
                             Spacer(Modifier.width(2.dp))
-                            Icon(Icons.Rounded.ChevronRight, t("查看概览", "View overview"),
+                            Icon(Icons.Rounded.ChevronRight, t("查看状态", "View status"),
                                 Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                         }
                     }
                 }
-                RoundAction(Ink.add, t("添加节点", "Add node")) { show("import") }
-                Spacer(Modifier.width(4.dp))
-                Box {
-                    RoundAction(Icons.Rounded.MoreVert, t("更多", "More")) { more = true }
+                if (check.isEmpty()) Box {
+                    RoundAction(Ink.add, t("添加节点", "Add node")) { more = true }
                     DropdownMenu(more, { more = false }) {
-                        for ((id, text) in listOf(
-                            "paste" to t("从剪贴板导入", "Import from clipboard"),
-                            "chains" to t("管理代理链", "Manage chains"),
-                            "subscription" to t("更新订阅", "Update subscription"),
-                            "diagnostics" to t("内核与诊断", "Core and diagnostics"),
-                        )) {
+                        val sources = listOf(
+                            Triple("paste", Icons.Rounded.ContentPaste, t("从剪贴板导入", "Import from clipboard")),
+                            Triple("file", Icons.Rounded.FolderOpen, t("从文件导入", "Import from file")),
+                            Triple("qr", Icons.Rounded.QrCode, t("从图片识别二维码", "Read QR from image")),
+                            Triple("import", Ink.edit, t("输入链接或 JSON", "Enter link or JSON")),
+                            Triple("subscription", Icons.Rounded.Refresh, if (p.subscription.isBlank())
+                                t("添加订阅", "Add subscription") else t("更新订阅", "Update subscription")),
+                        )
+                        for ((id, icon, text) in sources) {
                             DropdownMenuItem(text = { Text(text) }, leadingIcon = {
-                                Icon(when (id) {
-                                    "paste" -> Icons.Rounded.ContentPaste
-                                    "chains" -> Ink.link
-                                    "subscription" -> Icons.Rounded.Refresh
-                                    else -> Ink.activity
-                                }, null, Modifier.size(20.dp))
+                                Icon(icon, null, Modifier.size(20.dp))
                             }, onClick = { more = false; show(id) })
+                        }
+                        if (p.nodes.size >= 2) {
+                            HorizontalDivider()
+                            DropdownMenuItem(text = {
+                                Text(if (p.chains.isEmpty()) t("新建链路", "New chain") else t("链式代理", "Proxy chains"))
+                            }, leadingIcon = { Icon(Ink.link, null, Modifier.size(20.dp)) }, onClick = {
+                                more = false
+                                if (p.chains.isEmpty()) buildChain(listOf("", "")) else show("chains")
+                            })
                         }
                     }
                 }
@@ -391,6 +402,12 @@ private const val CHAINS = "\u0000"
                     Text("${check.size}", fontWeight = FontWeight.SemiBold, color = colors.primary)
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = { check = shown.map { it.name }.toSet() }) { Text(t("全选", "Select all")) }
+                    if (check.size in 2..4 && p.chains.size < 64) {
+                        IconButton(onClick = { buildChain(check.toList()) }, enabled = !busy) {
+                            Icon(Ink.link, t("按选择顺序新建链路", "Chain in selection order"),
+                                Modifier.size(20.dp), tint = colors.primary)
+                        }
+                    }
                     IconButton(onClick = ::probe, enabled = !checking && !busy) {
                         Icon(Ink.speed, t("测试所选节点", "Probe selected nodes"), Modifier.size(20.dp), tint = colors.primary)
                     }
@@ -423,7 +440,7 @@ private const val CHAINS = "\u0000"
                                 Text(t("从剪贴板导入", "Import from clipboard"), fontWeight = FontWeight.Medium)
                             }
                             Spacer(Modifier.height(4.dp))
-                            TextButton(onClick = { show("import") }) { Text(t("其他导入方式", "More import options")) }
+                            TextButton(onClick = { more = true }) { Text(t("其他导入方式", "More import options")) }
                         }
                     }
                 } else if (shown.isEmpty() && chains.isEmpty()) item {
@@ -436,16 +453,19 @@ private const val CHAINS = "\u0000"
                     }
                 }
                 items(chains, key = { "chain/" + it.name }) { chain ->
-                    val active = p.activeChain == chain.name
+                    val active = p.mode != "direct" && p.activeChain == chain.name
                     ProxyRow(chain.name, chain.path, "Chain", active, isChain = true,
                         click = {
-                            if (!active) model.save { it.activate(chain.name) }
-                            else show("chains")
+                            when {
+                                p.mode == "direct" -> resumeChain = chain
+                                active -> show("chains")
+                                else -> model.save { it.activate(chain.name) }
+                            }
                         }, copy = { chainShare = chain }, edit = { show("chain_edit:" + p.chains.indexOf(chain)) },
                         delete = { deleteChain = chain })
                 }
                 items(shown, key = { "node/" + it.name }) { n ->
-                    val selected = p.chain == null && n === p.nodes.firstOrNull()
+                    val selected = p.mode != "direct" && p.chain == null && n === p.nodes.firstOrNull()
                     ProxyRow(n.name, n.address, label(n.transport), selected,
                         groupLabel = if (activeGroup == null && groups.size > 1) n.group else "",
                         probeMs = probes[n.name],
@@ -460,17 +480,31 @@ private const val CHAINS = "\u0000"
             QuickControls(state, busy, checking, shown.isNotEmpty(), ::probe, toggle)
         }
     }
-    switchTo?.let { n ->
-        Panel(t("切换到单节点", "Use one node"), { switchTo = null }, t("切换", "Switch"), {
-            model.save(completed = { switchTo = null }) { it.activate(null).selected(n) }
+    resumeChain?.let { chain ->
+        Panel(t("切换到全局代理", "Switch to Proxy"), { resumeChain = null }, t("切换", "Switch"), {
+            model.save(completed = { resumeChain = null }) { it.activate(chain.name) }
         }) {
-            Hint(t("停用当前链路并首选 ${n.name}。若它不可用，将尝试其他单节点。",
-                "Disable the active chain and prefer ${n.name}. The other individual nodes may be tried if it fails."))
+            Hint(t("退出全局直连并使用以下链路。", "Leave Direct mode and use this chain."))
+            Text(chain.path)
+        }
+    }
+    switchTo?.let { n ->
+        val direct = p.mode == "direct"
+        val title = if (direct) t("切换到全局代理", "Switch to Proxy") else t("切换到单节点", "Use one node")
+        Panel(title, { switchTo = null }, t("切换", "Switch"), {
+            model.save(completed = { switchTo = null }) { it.useSingleNode(n) }
+        }) {
+            if (direct) Hint(t("退出全局直连，改用 ${n.name}。", "Leave Direct mode and use ${n.name}."))
+            else Hint(t("停用当前链路并首选 ${n.name}。", "Disable this chain and prefer ${n.name}."))
+            Hint(t("若它不可用，将尝试其他单节点。", "Other individual nodes may be tried if it fails."))
         }
     }
     deleteChain?.let { chain ->
         if (p.activeChain == chain.name) Panel(t("链路正在使用", "Active chain"), { deleteChain = null }) {
             Hint(t("请先在链式代理中停用这条链路。", "Disable this chain in Proxy chains first."))
+            TextButton(onClick = { deleteChain = null; show("chains") }) {
+                Text(t("管理链路", "Manage chains"))
+            }
         } else Panel(t("删除链路", "Delete chain"), { deleteChain = null }, t("删除", "Delete"), {
             model.save(completed = { deleteChain = null }) { it.copy(chains = it.chains - chain) }
         }) { Text(chain.path) }
@@ -560,16 +594,41 @@ private const val CHAINS = "\u0000"
     }
 }
 
-@Composable fun ImportPanel(p: Profile, model: AppModel, subscription: Boolean, saving: Boolean, dismiss: () -> Unit, paste: Boolean = false) {
+@Composable fun ImportPanel(p: Profile, model: AppModel, source: String, saving: Boolean, dismiss: () -> Unit) {
+    val subscription = source == "subscription"
     var value by remember { mutableStateOf(if (subscription) p.subscription else "") }
-    LaunchedEffect(paste) { if (paste) value = model.paste().orEmpty() }
     var group by remember { mutableStateOf("") }
     var accepted by remember { mutableStateOf(false) }
     val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) model.read(uri) { value = it; accepted = false }
+        else if (source == "file") dismiss()
     }
     val image = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) model.read(uri, true) { value = it; accepted = false }
+        else if (source == "qr") dismiss()
+    }
+    fun openPicker(imageFile: Boolean) {
+        try {
+            if (imageFile) image.launch("image/*")
+            else file.launch(arrayOf("application/json", "text/*", "application/octet-stream"))
+        } catch (_: android.content.ActivityNotFoundException) {
+            model.message("没有可用的文件选择器", "No file picker available")
+        } catch (_: SecurityException) {
+            model.message("系统拒绝访问文件", "File access denied")
+        }
+    }
+    // Never re-read the clipboard or launch another picker after rotation.
+    // No imported data or trust decision is persisted in saved instance state.
+    var requested by rememberSaveable(source) { mutableStateOf(false) }
+    LaunchedEffect(source) {
+        if (!requested) {
+            requested = true
+            when (source) {
+                "paste" -> value = model.paste().orEmpty()
+                "file" -> openPicker(false)
+                "qr" -> openPicker(true)
+            }
+        }
     }
     val input = value
     val prepared by produceState<Pair<String, String?>?>(null, input, subscription) {
@@ -603,15 +662,15 @@ private const val CHAINS = "\u0000"
                 model.paste()?.let { value = it }
                 accepted = false
             }) { Icon(Icons.Rounded.ContentPaste, t("粘贴", "Paste")) }
-            if (!subscription) {
-                IconButton(onClick = { file.launch(arrayOf("application/json", "text/*", "application/octet-stream")) }) {
+            if (!subscription && source == "import") {
+                IconButton(onClick = { openPicker(false) }) {
                     Icon(Icons.Rounded.FolderOpen, t("打开文件", "Open file"))
                 }
-                IconButton(onClick = { image.launch("image/*") }) {
+                IconButton(onClick = { openPicker(true) }) {
                     Icon(Icons.Rounded.QrCode, t("从图片识别二维码", "Read QR from image"))
                 }
-            } else if (p.subscription.isNotBlank()) {
-                TextButton(onClick = { model.save(false) { it.copy(subscription = "") }; dismiss() }) {
+            } else if (subscription && p.subscription.isNotBlank()) {
+                TextButton(onClick = { model.save(false, completed = dismiss) { it.copy(subscription = "") } }) {
                     Text(t("忘记网址", "Forget URL"))
                 }
             }
@@ -626,9 +685,14 @@ private const val CHAINS = "\u0000"
             Text(preview)
         }
         else if (value.isNotBlank() && prepared?.first == value) Hint(t("无法识别此格式", "Unrecognized format"), true)
-        Hint(t("仅导入节点。将替换同名凭据。邀请需要连接上方服务器。", "Only nodes are imported. Matching credentials are replaced. Invitations contact the server shown above."))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(accepted, { accepted = it })
+        Hint(t("仅导入节点。同名凭据会被替换，留空可保留原分组。",
+            "Imports nodes only. Matching credentials are replaced. Leave the group blank to keep existing groups."))
+        if (!subscription && input.trim().startsWith(INVITE_URI)) {
+            Hint(t("确认后将连接上方服务器领取凭据。", "Confirmation contacts the server above to enroll."))
+        }
+        Row(Modifier.fillMaxWidth().toggleable(accepted, role = Role.Checkbox) { accepted = it },
+            verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(accepted, null, Modifier.size(48.dp))
             Text(t("我信任此来源", "I trust this source"))
         }
     }
