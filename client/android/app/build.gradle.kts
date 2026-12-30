@@ -98,4 +98,6 @@ val stageMainland by tasks.registering(Sync::class) {
 android.sourceSets.getByName("main").assets.srcDir(offlineAssets.get().asFile)
 tasks.configureEach {
     if (name.startsWith("merge") && name.endsWith("Assets")) dependsOn(stageMainland)
+    // Variant lint models read generated assets independently of mergeAssets.
+    if (name.contains("lint", ignoreCase = true)) dependsOn(stageMainland, stageCore)
 }

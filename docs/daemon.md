@@ -34,3 +34,7 @@ python3 tests/daemon.py
 命名空间脚本验证 IPv4 接管、首包、源端口复用、套接字与撤销。若内核缺少 IPv6 mangle 表，IPv6 测试只验证透明套接字、原始目标和策略路由。恢复测试使用隔离文件树覆盖损坏记录与外部规则保留。独立守护测试在无外网的容器内使用独立应用 UID 和成对虚拟网卡。测试所需 NET_ADMIN 只授予测试容器。脚本在容器内生成一次性 localhost 证书。独立应用 UID 向受接管的 53 端口查询 A 记录，首次连接合成地址时保留 TLS 1.3 证书链与主机名校验，随后验证 HTTP 请求和完整响应。UDP 回显使用相同合成地址和独立端口，逐字节核对 1、1200、4096 字节数据包及回包来源。该用例使用客户端直连出站，覆盖透明接管和 FakeIP，不包含公网或远端 QUIC。可用 `LYRIS_BIN` 覆盖两个 Python 脚本使用的本机二进制路径。
 
 Linux 验证无法确认 Android 的 SELinux 进程域、厂商进程组策略、KernelSU 行为、双卡、Doze 或电池表现。改变 UID 不保证切换到 Android 应用 SELinux 域。不要通过降低安全策略解决兼容性问题。真机需确认正常关闭界面、进程回收、系统强制停止与升级 APK 时的表现，逐次验证独立恢复。升级前应先停止代理。
+
+### 应用退出验收
+
+仅在已授权且能通过 USB 紧急恢复的设备上，显式指定 ANDROID_SERIAL。停止接管后执行 `scripts/device-check.sh before`，启动 Root 后执行 `scripts/device-check.sh running`。关闭控制器界面并确认其进程退出，再执行 `scripts/device-check.sh detached`。该命令只检查进程与双栈规则，不能证明转发仍可用。还需从另一个应用对受控 HTTPS 和 UDP 端点实际发包，并由自己的服务端核对出口。重新打开 Lyris，确认可直接查看并停止会话，最后运行 `scripts/device-check.sh after`。若厂商系统保留缓存进程，请记录为未验证。脚本不会强行停止应用。

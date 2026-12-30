@@ -23,6 +23,7 @@ jobs:
         with: {persist-credentials: false}
       - run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy && rustup default "$RUST_VERSION"
       - run: cargo fmt --all -- --check
+      - run: bash tests/device_check.sh
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked && python3 tests/e2e.py

@@ -5,11 +5,17 @@
 ```mermaid
 flowchart LR
   A[Device apps] -->|SOCKS5 / HTTP| C
+  A -->|system VPN| V[Android TUN]
+  V -->|SCM_RIGHTS + userspace TCP and UDP| C
   A -->|OUTPUT + policy routing| G[Root guard]
   G -->|TPROXY, original address, Unix socket| C[Client core]
+  G -->|detached supervision| C
   UI[Android UI / CLI] -->|same-UID control socket| C
   C --> D[DNS and FakeIP leases]
   C --> R[Ordered rules]
+  R -->|mainland| M[Offline data]
+  M -->|CN| O
+  M -->|other or unknown| P
   R --> B[Block]
   R --> O[Direct / HTTP / SOCKS5]
   R --> P[Peer pool]
@@ -53,3 +59,10 @@ The Rust executable provides independent client, relay, exit, credential, diagno
 3. `server.rs` enforces identity, session, flow and payload limits. The exit resolves and checks numeric destinations before dialing. Relays authenticate independently at the configured next server. New QUIC streams use the current generation. Removing an identity, changing the rate limit or replacing the CA disconnects all sessions. Reload preserves client concurrency limits and compatible FakeIP leases. Changing listeners or connection limits requires a restart.
 4. The guard checks both peer UIDs, binds sockets, looks for conflicting routes and mangle rules, and records a typed plan before installation. Android requires IPv4 and IPv6. A marked local packet is policy-routed to loopback and intercepted in PREROUTING. Root, core UID, loopback and selected special ranges are excluded. TCP uses the accepted socket address. UDP uses original-destination ancillary data and a transparent reply socket. Application attribution uses kernel connection tables on a best-effort basis. UID-dependent transparent policy rejects unknown identities. Port 53 uses the local resolver. Forwarded hotspot clients are outside this path.
 5. The guard rolls back on setup errors, exit or control disconnect. A pipe watcher uses a generation check and lock to recover after unexpected exit. A failed cleanup keeps the journal. Emergency recovery may be required if both privileged processes die. No global firewall flush or SELinux modification is needed.
+
+
+## 0.2 进程与链路 · Processes and paths
+
+[独立守护](docs/daemon.md)启动后不要求主界面或 Android 前台服务持续存活。非特权子进程使用应用 UID，Root 侧负责规则、套接字、网络通知与回收。自有进程豁免与 Unix 身份验证始终保留。VPN 使用单独的 VpnService 生命周期，FD 只通过同 UID 套接字交付。Android 不再请求已安装应用列表。
+
+The [detached supervisor](docs/daemon.en.md) and Android VPN have distinct lifetimes. Both transfer connections to the same Rust routing, DNS and proxy layer. UDP queues share a process-wide budget. Offline mainland classification is optional, and unknown destinations use the proxy. A [client-managed chain](docs/protocol.en.md) nests mutually authenticated TLS streams. Default proxied DNS follows the selected chain and named paths remain explicit.
