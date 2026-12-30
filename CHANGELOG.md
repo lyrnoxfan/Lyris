@@ -1,4 +1,7 @@
-# main · Android
+# 0.3.0
+
+- 在服务器运行 `lyris.sh`，自动检测地址、校验安装包并启动服务。终端直接显示手机能导入的节点。再次运行保留原授权。另提供含 AMD64 和 ARM64 程序的单文件 `lyris-offline.sh`。
+- The installer now provisions a reusable phone link on first run. Links stay out of redirected installer output. An all-in-one Linux installer works without downloading server binaries during setup.
 
 - 修复 Android 10 的 VPN 冲突监听兼容性，构建流程加入 Lint。VPN conflict monitoring now uses public Android 10 APIs. Android builds also run Lint.
 

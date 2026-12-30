@@ -4,7 +4,66 @@
 
 以下步骤适用于自主管理的 Linux 服务器。系统服务和容器二选一，同一地址上的 TCP 与 UDP 端口不能重复占用。示例使用非特权端口 4433。仅向授权网络开放必要端口，保留默认的私网与元数据地址限制。用实际可达地址和证书名称替换 `proxy.example.org`。
 
-## 一次性初始化
+## 一键安装
+
+在有 Bash、curl 和 systemd 的 Linux 服务器上运行。可以用 root，也可以用有 sudo 权限的普通账号。脚本支持 AMD64 和 ARM64。执行前可[查看脚本](../lyris.sh)。
+
+```bash
+bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh)
+```
+
+首次安装会通过 HTTPS 向 ipify 查询本机公网地址，先尝试 IPv4，再尝试 IPv6。查询失败会提示输入地址。在 NAT 后面或有多个公网地址时，请在首次安装就指定手机可访问的域名或 IP 和端口，这会跳过外部查址。IPv6 地址不用方括号。端口范围为 1024 到 65535，默认 4433。为这个端口开放 TCP 和 UDP，脚本不会改防火墙。
+
+```bash
+bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) install proxy.example.org 8443
+```
+
+脚本根据架构下载对应版本，核对压缩包和包内文件的 SHA-256，创建签发目录并启动 systemd 服务。复制终端显示的 `lyris://v1/` 链接到手机。节点链接含设备私钥，可以反复使用，请关闭终端录制。标准输出重定向时不会打印链接。重新查看首台设备的节点可直接在服务器终端运行以下命令。
+
+```bash
+sudo /usr/local/bin/lyris node /var/lib/lyris/authority/nodes/phone.json
+```
+
+### 管理设备
+
+以下命令可在同一个 Bash 会话中使用。已有离线包的用户可以将第一行换成 `manage() { sudo bash lyris/lyris.sh "$@"; }`。
+
+```bash
+manage() { bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) "$@"; }
+manage status            # 检查服务
+manage node tablet       # 新建或查看平板专用的长期节点
+manage invite laptop     # 签发一次性邀请，10 分钟内使用
+manage list              # 查看授权设备
+```
+
+授权不再需要时运行 `manage revoke tablet`，撤销后旧凭据无法再次连接。来自邀请的授权无法复显长期节点。旧版已授权的设备继续有效，升级不会自动替换凭据。用 `manage update` 安装新版本，用 `manage uninstall` 停止并卸载，配置和凭据会保留。
+
+一键模式将签发密钥和设备配置放在仅 root 可访问的 `/var/lib/lyris/authority`，运行配置在 `/etc/lyris`。请加密备份，避免把整个目录传给客户端。需要离线保管签发密钥时，选择下方手动初始化流程，勿混用两种安装方式。
+
+### 私有仓库下载
+
+如果访问 GitHub 下载链接返回 404，先确认仓库可见性。仓库为私有时，需要在有读取权限、已登录 GitHub CLI 的环境运行，或将离线包复制到服务器。请勿在命令或 URL 中附加凭据。
+
+```bash
+bash <(gh release download -R lyrnoxfan/Lyris -p lyris.sh -O -)
+```
+
+### 离线安装
+
+下载 [lyris-offline.sh](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh) 并传到服务器，运行 `bash lyris-offline.sh` 即可。它自带两种架构的安装包。要完全离线，请运行 `bash lyris-offline.sh install proxy.example.org 4433`，把域名替换为你的地址。可以用发布页的 `SHA256SUMS` 核对脚本。所有管理命令也可用，如 `bash lyris-offline.sh node tablet`。
+
+也可以在[正式版下载页](https://github.com/lyrnoxfan/Lyris/releases/latest)取对应架构的安装包与同名 `.sha256` 文件。将两者放到服务器的同一目录。以下示例为 x86_64，aarch64 机器请改用 `arch=arm64`。显式指定地址后无需外部查址。
+
+```bash
+arch=amd64
+sha256sum -c "Lyris-linux-$arch.tar.gz.sha256" &&
+tar -xzf "Lyris-linux-$arch.tar.gz" &&
+sudo bash lyris/lyris.sh install proxy.example.org 4433
+```
+
+## 手动部署
+
+### 一次性初始化
 
 在可信管理机上使用本地编译或已从可信来源核对 SHA-256 的可执行文件。命令在仓库根目录执行。源码构建使用 `cargo build --release --locked --bin lyris`，目标文件为 `target/release/lyris`。跨平台部署要选目标 Linux 的 CPU 架构，并检查 libc 兼容性。
 

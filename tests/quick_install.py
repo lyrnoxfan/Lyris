@@ -1,8 +1,11 @@
 """Install the exact offline kit in a temporary root and enroll on loopback."""
+import base64
+import errno
 import json
 import os
 from pathlib import Path
 import platform
+import pty
 import signal
 import socket
 import subprocess
@@ -31,6 +34,25 @@ def test_kit(tmp, binary):
         assert b"lyris://" not in result.stdout + result.stderr
         return result.stdout
 
+    def terminal_node(*args):
+        # Read what a user actually copies, keeping the credential out of CI logs.
+        master, slave = pty.openpty()
+        with os.fdopen(master, "rb", buffering=0) as output, os.fdopen(slave, "wb") as tty:
+            result = subprocess.run([cmd, *args], cwd=tmp, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=tty, stderr=subprocess.PIPE, timeout=30)
+            tty.close()
+            assert result.returncode == 0 and b"lyris://" not in result.stderr
+            buf = bytearray()
+            try:
+                while chunk := output.read(4096):
+                    buf.extend(chunk)
+            except OSError as e:
+                if e.errno != errno.EIO:
+                    raise
+            links = [line for line in bytes(buf).splitlines() if line.startswith(b"lyris://")]
+            assert len(links) == 1 and links[0].startswith(b"lyris://v1/")
+            return base64.urlsafe_b64decode(links[0].split(b"/")[-1] + b"===")
+
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = str(s.getsockname()[1])
@@ -41,13 +63,19 @@ def test_kit(tmp, binary):
     for address, bad_port in [("x;whoami", port), ("127.0.0.1", "443"), ("bad/path", port)]:
         run("install", address, bad_port, ok=False)
         assert not program.exists()
-    run("install", "127.0.0.1", port)
+    node = terminal_node("install", "127.0.0.1", port)
     assert run("list").strip() == b"phone"
     assert not (config / "issuer.json").exists()
     assert not json.loads((config / "server.json").read_bytes())["allow_private"]
-    tracked = [config / "server.json", config / "users.json", authority / "issuer.json", state / "latest.invite"]
+    tracked = [config / "server.json", config / "users.json", authority / "issuer.json",
+               authority / "nodes/phone.json"]
     initial = [path.read_bytes() for path in tracked]
     assert all(path.stat().st_mode & 0o777 == 0o600 for path in tracked)
+    assert json.loads(node) == json.loads(initial[-1])["nodes"][0]
+    assert json.loads(node)["key"] not in {json.loads(initial[i])["key"] for i in (0, 2)}
+    assert terminal_node("install") == terminal_node("node", "phone") == node
+    run("node", "phone")
+    run("node", "../bad", ok=False)
     run("install")
     run("install", "another.example", port, ok=False)
     run("invite", "../bad", ok=False)
@@ -80,17 +108,17 @@ def test_kit(tmp, binary):
                                    env=env | {"RUST_LOG": "info"}, stdout=output, stderr=output)
         try:
             wait_log(b"server ready")
-            invite = initial[-1]
-            assert invite.startswith(b"lyris://enroll/")
-            node = cli("enroll", "-", data=invite)
-            cli("enroll", "-", data=invite, ok=False)
             cli("probe", "-", data=node)
             run("invite", "tablet")
             run("revoke", "phone")
             service.send_signal(signal.SIGHUP)
             wait_log(b"configuration replaced")
             cli("probe", "-", data=node, ok=False)
-            other = cli("enroll", "-", data=tracked[-1].read_bytes())
+            assert not tracked[-1].exists()
+            invite = (state / "latest.invite").read_bytes()
+            assert invite.startswith(b"lyris://enroll/")
+            other = cli("enroll", "-", data=invite)
+            cli("enroll", "-", data=invite, ok=False)
             cli("probe", "-", data=other)
         finally:
             service.terminate()
@@ -101,7 +129,7 @@ def test_kit(tmp, binary):
     run("install")
     assert run("list").strip() == b"tablet"
     assert tracked[2].read_bytes() == initial[2]
-    print("PASS offline kit, integrity, private files, enrollment, replay, revocation and reinstall")
+    print("PASS terminal node, redirected output, offline kit, integrity, private files, enrollment, replay, revocation and reinstall")
 
 
 if __name__ == "__main__":

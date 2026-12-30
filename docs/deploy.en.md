@@ -4,7 +4,66 @@
 
 Choose either a system service or a container for a given TCP and UDP listener. This example uses unprivileged port 4433. Limit access to authorized networks and keep the default private-network and metadata restrictions. Replace `proxy.example.org` with the intended reachable address and certificate identity.
 
-## One-time provisioning
+## Quick install
+
+Use Bash and curl on an AMD64 or ARM64 Linux machine with systemd and root or sudo access. [Read the installer](../lyris.sh) before running it.
+
+```bash
+bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh)
+```
+
+The first run queries ipify over HTTPS for the public address, trying IPv4 before IPv6. If this fails, the installer asks for an address. Behind NAT or with multiple addresses, supply your reachable host and port on the first run to skip external address discovery. Enter IPv6 without brackets. Allow TCP and UDP on your chosen port (1024–65535, default 4433). The script leaves the firewall unchanged.
+
+```bash
+bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) install proxy.example.org 8443
+```
+
+The installer checks the architecture-specific archive and its contents with SHA-256, creates the local authority and starts the systemd service. Copy the full `lyris://v1/` line into the app. This reusable link includes a device private key. Disable session recording. Redirected installer output omits links. To display the first phone link again in a trusted terminal, run the following command.
+
+```bash
+sudo /usr/local/bin/lyris node /var/lib/lyris/authority/nodes/phone.json
+```
+
+### Manage devices
+
+Use the commands below in the same Bash session. For offline use replace the first line with `manage() { sudo bash lyris/lyris.sh "$@"; }`.
+
+```bash
+manage() { bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris.sh) "$@"; }
+manage status           # Check service health
+manage node tablet      # Issue or display a persistent link for the tablet
+manage invite laptop    # Create a single-use invitation valid for ten minutes
+manage list             # List authorized devices
+```
+
+Run `manage revoke tablet` to deny future connections from that device. Invited devices have no saved reusable profile to display. Upgrades preserve existing grants. Run `manage update` to install a new version, or `manage uninstall` to remove the service while preserving configuration and credentials.
+
+Keep encrypted backups of the root-only authority and profiles in `/var/lib/lyris/authority` and the service configuration in `/etc/lyris`. Never send these directories to clients. To keep the authority offline, use the separate manual provisioning instructions below.
+
+### Private repository
+
+If GitHub returns 404, check repository access. For a private repository use an authenticated GitHub CLI with read access, or transfer the offline kit. Keep credentials out of URLs and command lines.
+
+```bash
+bash <(gh release download -R lyrnoxfan/Lyris -p lyris.sh -O -)
+```
+
+### Offline install
+
+Download [lyris-offline.sh](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh), transfer it to the server and run `bash lyris-offline.sh`. It includes both CPU architectures. To skip IP discovery, run `bash lyris-offline.sh install proxy.example.org 4433` with your own hostname. Verify the file against the release `SHA256SUMS`. Management commands also work, for example `bash lyris-offline.sh node tablet`.
+
+Alternatively, download the matching archive and its `.sha256` file from [Releases](https://github.com/lyrnoxfan/Lyris/releases/latest). Transfer both to one directory. For aarch64 use `arch=arm64`. Specifying the host avoids external IP queries.
+
+```bash
+arch=amd64
+sha256sum -c "Lyris-linux-$arch.tar.gz.sha256" &&
+tar -xzf "Lyris-linux-$arch.tar.gz" &&
+sudo bash lyris/lyris.sh install proxy.example.org 4433
+```
+
+## Manual deployment
+
+### One-time provisioning
 
 Use a locally built executable or verify its SHA-256 against a trusted source. Run from the repository root. A local `cargo build --release --locked --bin lyris` produces `target/release/lyris`. Match the Linux CPU architecture and check libc compatibility.
 

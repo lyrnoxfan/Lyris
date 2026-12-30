@@ -10,8 +10,9 @@ action=${1:-install}
 fail() { printf 'Lyris · %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-sudo bash lyris.sh                     安装，按提示输入地址
+bash lyris.sh                          自动安装并在终端显示手机节点
 sudo bash lyris.sh install HOST [PORT] 安装，默认 TCP + UDP 4433
+sudo bash lyris.sh node NAME           新建设备或查看本机签发的节点
 sudo bash lyris.sh invite NAME         给新设备签发一次性邀请
 sudo bash lyris.sh list                查看已授权的设备名
 sudo bash lyris.sh revoke NAME         撤销设备授权
@@ -23,7 +24,7 @@ HELP
 case "$action" in
     help|-h|--help) usage; exit 0;;
     install) (( $# <= 3 )) || fail '用法见 bash lyris.sh help';;
-    invite|revoke)
+    node|invite|revoke)
         [[ $# == 2 && $2 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}$ ]] || fail '请输入设备名，可用字母、数字、下划线和短横线'
         ;;
     status|list|uninstall|update) (( $# == 1 )) || fail '此命令不接受额外参数';;
@@ -36,22 +37,39 @@ case "$(uname -m)" in
     aarch64|arm64) arch=arm64;;
     *) fail '仅支持 Linux AMD64 或 ARM64';;
 esac
-# A source checkout can fetch its own private prebuilt kit using the caller's
-# GitHub CLI session. Fetch and verify before asking sudo for local installation.
-if [[ -z $root && ( $action == install || $action == update ) && -z ${LYRIS_BIN:-} &&
-      ! -e $base/kit.sha256 && ! -e $base/lyris-linux-$arch && ! -e $base/target/release/lyris ]]; then
-    command -v gh >/dev/null || fail '请下载完整 Linux 安装包，或在源码目录执行 cargo build --release --locked'
+# A standalone script (including bash <(curl ...)) uses the matching release.
+# Fetch as the invoking account. Only the verified local kit runs under sudo.
+if [[ -z $root && -z ${LYRIS_BIN:-} && ! -e $base/kit.sha256 &&
+      ! -e $base/lyris-linux-$arch && ! -e $base/target/release/lyris &&
+      ( $action == install || $action == update || ! -f $base/scripts/linux/uninstall.sh ) ]]; then
+    tag=v0.3.0
+    repo=lyrnoxfan/Lyris
+    url=https://github.com/$repo/releases/download/$tag
+    asset=Lyris-linux-$arch.tar.gz
     work=$(mktemp -d /tmp/lyris-kit.XXXXXXXX)
     trap 'rm -rf -- "$work"' EXIT
-    asset=Lyris-linux-$arch.tar.gz
-    gh release download android-latest -R github.com/lyrnoxfan/Lyris -D "$work" -p "$asset" -p "$asset.sha256"
     cd "$work"
+    download_asset() {
+        curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+            --max-time 180 --retry 2 -o "$1" "$url/$1"
+    }
+    printf '正在获取 Lyris %s · Linux %s…\n' "$tag" "$arch" >&2
+    if ! { command -v curl >/dev/null && download_asset "$asset.sha256" && download_asset "$asset"; }; then
+        command -v gh >/dev/null || fail '无法下载正式版，请检查 curl 与 GitHub 连接，或使用离线安装包'
+        gh release download "$tag" -R "github.com/$repo" -D "$work" --clobber -p "$asset" -p "$asset.sha256"
+    fi
     read -r expected name < "$asset.sha256"
     [[ $name == "$asset" && $expected =~ ^[a-f0-9]{64}$ ]] || fail '校验文件无效'
-    printf '%s  %s\n' "$expected" "$asset" | sha256sum -c -
+    printf '%s  %s\n' "$expected" "$asset" | sha256sum --quiet -c -
     tar -xzf "$asset" --no-same-owner
     [[ -f lyris/kit.sha256 && -f lyris/lyris-linux-$arch ]] || fail '缺少安装文件'
-    if (( EUID == 0 )); then bash lyris/lyris.sh "$@"; else sudo bash lyris/lyris.sh "$@"; fi
+    (cd lyris && sha256sum --quiet -c kit.sha256)
+    if (( EUID == 0 )); then
+        bash lyris/lyris.sh "$@"
+    else
+        command -v sudo >/dev/null || fail '请以 root 账号执行安装命令'
+        sudo env "SERVER_IP=${SERVER_IP:-}" "PORT=${PORT:-}" bash lyris/lyris.sh "$@"
+    fi
     exit 0
 fi
 if [[ -n $root ]]; then
@@ -60,7 +78,10 @@ if [[ -n $root ]]; then
         fail 'DESTDIR 必须是独立的绝对路径'
     [[ $(stat -c '%u:%a' "$root") == "$EUID:700" ]] || fail '暂存目录必须为当前用户所有、权限 0700'
 else
-    (( EUID == 0 )) || fail '请用 sudo bash lyris.sh 运行'
+    if (( EUID != 0 )); then
+        command -v sudo >/dev/null || fail '请以 root 账号执行安装命令'
+        exec sudo env "SERVER_IP=${SERVER_IP:-}" "PORT=${PORT:-}" bash "$base/lyris.sh" "$@"
+    fi
     [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null || fail '需要正在运行的 systemd'
 fi
 
@@ -105,16 +126,28 @@ flock -n 8 || fail '已有安装或管理任务正在运行'
 work=$(mktemp -d "$state/.setup.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' INT TERM HUP
-fresh=false
 if [[ ! -d $admin ]]; then
     [[ $action == install ]] || fail '请先安装'
     for path in "$conf/server.json" "$conf/users.json" "$state/installed" "$bin" "$unit"; do
         [[ ! -e $path && ! -L $path ]] || fail "发现已有安装，拒绝覆盖 $path"
     done
     host=${2:-${SERVER_IP:-}}
+    if [[ -z $host && -z $root ]]; then
+        # Never contact an address service when a host was supplied.
+        printf '正在通过 ipify 检测公网地址…\n' >&2
+        for family in 4 6; do
+            if detected=$(curl -q "-$family" -fsS --proto '=https' --max-time 7 https://api64.ipify.org); then
+                if [[ $detected =~ ^[0-9]+(\.[0-9]+){3}$ || ( $detected == *:* && $detected =~ ^[[:xdigit:]:.]+$ ) ]]; then
+                    host=$detected
+                    break
+                fi
+            fi
+        done
+    fi
     if [[ -z $host ]]; then
-        printf '手机可访问的域名或公网 IP（不带端口）: ' >&2
-        read -r host || fail '也可以使用 install HOST [PORT]'
+        [[ -t 0 ]] || fail '无法检测地址，请用 install HOST [PORT] 指定'
+        printf '请输入手机可访问的域名或公网 IP（不带端口） ' >&2
+        read -r host
     fi
     port=${3:-${PORT:-4433}}
     [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port >= 1024 && port <= 65535 )) || fail '端口范围为 1024–65535'
@@ -128,8 +161,9 @@ if [[ ! -d $admin ]]; then
     "$source_bin" init --dir "$work/new" --addr "$addr" --listen "$listen" --server-name "$host"
     (cd "$work/new" && "$source_bin" check server.json --server)
     printf '%s\n' "$addr" >"$work/new/endpoint"
+    # Survive an interrupted first start, without restoring a revoked phone.
+    touch "$work/new/first-boot"
     mv -T -- "$work/new" "$admin"
-    fresh=true
 else
     [[ $(stat -c '%u:%a' "$admin") == "$EUID:700" ]] || fail '签发目录权限不安全'
     if [[ $action == install && ( $# -ge 2 || -n ${SERVER_IP:-} || -n ${PORT:-} ) ]]; then
@@ -199,11 +233,11 @@ if [[ $action == install ]]; then
         running || fail '启动失败，请检查端口和 journalctl -u lyris.service'
     fi
     printf '节点地址 %s，请在云安全组和防火墙允许对应的 TCP、UDP 端口。\n' "$(<"$admin/endpoint")"
-    if ! $fresh; then
-        printf '已保留原配置和授权。新设备请运行 sudo bash lyris.sh invite 设备名\n'
+    if [[ ! -f $admin/first-boot && ! -e $admin/nodes/phone.json ]]; then
+        printf '已保留原有授权。如需给新设备签发节点，使用 node 新设备名。\n'
         exit 0
     fi
-    action=invite
+    action=node
     device=phone
 else
     device=${2:-}
@@ -214,9 +248,31 @@ if [[ $action == list ]]; then
 fi
 
 cmp -s "$admin/users.json" "$conf/users.json" || fail '运行端授权表已手动修改，请先核对'
+show_node() {
+    if [[ $device == phone && -f $admin/first-boot ]]; then rm -- "$admin/first-boot"; fi
+    if [[ -t 1 ]]; then
+        printf '\n复制下面整行到 Lyris「节点 → ＋ → 从剪贴板导入」。链接含设备私钥，请勿分享。\n'
+        "$bin" node "$profile"
+    else
+        printf '已生成设备节点，当前输出已重定向，不写入私钥。\n'
+    fi
+    printf '再次查看请运行 sudo /usr/local/bin/lyris node %s\n' "$profile"
+}
+profiles=$admin/nodes
+[[ ! -L $profiles ]] || fail '节点目录不能为符号链接'
+mkdir -p -m 0700 "$profiles"
+profile="$profiles/$device.json"
+[[ ! -L $profile ]] || fail '节点配置不能为符号链接'
+if [[ $action == node && -f $profile ]]; then
+    "$bin" users list --dir "$admin" | grep -Fx -- "$device" >/dev/null || fail '设备已撤销'
+    show_node
+    exit 0
+fi
 mkdir "$work/issue" "$work/issue/invites"
 cp "$admin/issuer.json" "$admin/users.json" "$work/issue/"
-"$bin" users "$action" "$device" --dir "$work/issue" >"$work/result"
+operation=$action
+if [[ $action == node ]]; then operation=add; fi
+"$bin" users "$operation" "$device" --dir "$work/issue" >"$work/result"
 if [[ $action == invite ]]; then
     grants=("$work/issue/invites/"*)
     [[ ${#grants[@]} == 1 && -f ${grants[0]} ]] || fail '未生成唯一邀请'
@@ -230,11 +286,16 @@ if ! validate_service "$bin" || { [[ -z $root ]] && ! systemctl reload lyris.ser
     fail '服务未接受新配置，已恢复用户表'
 fi
 mv -fT "$work/issue/users.json" "$admin/users.json"
-if [[ $action == invite ]]; then
+if [[ $action == node ]]; then
+    mv -fT "$work/issue/$device.json" "$profile"
+    show_node
+elif [[ $action == invite ]]; then
     mv -fT "$work/result" "$state/latest.invite"
     printf '设备 %s 的邀请在 10 分钟内可用一次。请在手机的「节点 → ＋ → 从剪贴板导入」中使用。\n' "$device"
     if [[ -t 1 ]]; then cat "$state/latest.invite"; fi
     printf '找回刚才的邀请请运行 sudo cat %s/latest.invite\n' "$state"
 else
+    if [[ $device == phone && -f $admin/first-boot ]]; then rm -- "$admin/first-boot"; fi
+    if [[ -f $profile ]]; then rm -- "$profile"; fi
     printf '已撤销 %s 的授权。\n' "$device"
 fi

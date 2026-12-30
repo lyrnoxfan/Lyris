@@ -121,6 +121,8 @@ jobs:
     needs: [checks, android, linux]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with: {merge-multiple: true, path: dist}
       - run: |
@@ -131,6 +133,13 @@ jobs:
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with: {name: lyris-distribution, path: package, if-no-files-found: error}
+      - name: Exercise the standalone installer in a private directory
+        run: |
+          for arch in amd64 arm64; do
+            scripts/linux/package-kit.sh "$arch" "package/lyris-linux-$arch" kits
+          done
+          scripts/linux/package-offline.sh kits
+          tests/offline.sh kits/lyris-offline.sh
   draft:
     if: github.event_name == 'workflow_dispatch' && inputs.draft && startsWith(github.ref, 'refs/tags/v')
     needs: checksums
@@ -204,7 +213,7 @@ jobs:
 
           - 每次推送 main 自动构建并发布到这里，资产始终是最新 main。
           - Linux 服务器下载对应的 Lyris-linux-amd64.tar.gz 或 Lyris-linux-arm64.tar.gz 和同名 .sha256 文件。校验、解压后执行 sudo bash lyris/lyris.sh。
-          - Android 是 CI 测试签名包，不是正式证书包：可以覆盖安装之前的 android-latest 包，但不能覆盖正式版（v0.1.0 / v0.2.0）。从正式版切换请先备份配置、停止代理，再卸载正式版后安装。
+          - Android 是 CI 测试签名包，不是正式证书包：可以覆盖安装之前的 android-latest 包，但不能覆盖正式版。从正式版切换请先备份配置、停止代理，再卸载正式版后安装。
           - 下载 Lyris-latest-arm64-v8a.apk 和 SHA256SUMS，执行 sha256sum -c SHA256SUMS 核对。
           EOF
           if gh release view android-latest --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
@@ -250,9 +259,22 @@ jobs:
           printf %s "$PASSWORD" > "$LYRIS_SIGNING_DIR/password"
           unset STORE PASSWORD
           client/android/scripts/sign-release.sh "$GITHUB_REF_NAME"
-      - name: Publish signed APK and checksums
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: lyris-distribution, path: verified}
+      - name: Publish the signed APK, installers and checksums
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          scripts/package-release.sh "$GITHUB_REF_NAME" verified
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "This tag already has a release. Preserving existing assets."
+            exit 0
+          fi
+          root="dist/$GITHUB_REF_NAME"
+          files=("$root/SHA256SUMS")
+          while read -r digest file; do files+=("$root/$file"); done < "$root/SHA256SUMS"
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            --title "Lyris ${GITHUB_REF_NAME#v}" "dist/$GITHUB_REF_NAME/"*.apk "dist/$GITHUB_REF_NAME/SHA256SUMS"
+            --title "Lyris ${GITHUB_REF_NAME#v}" "${files[@]}"
+          gh release download "$GITHUB_REF_NAME" --dir downloaded
+          cmp "$root/SHA256SUMS" downloaded/SHA256SUMS
+          (cd downloaded && sha256sum -c SHA256SUMS)

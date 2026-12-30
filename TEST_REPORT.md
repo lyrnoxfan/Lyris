@@ -1,4 +1,10 @@
-# 0.2.0 验证记录 · Verification record
+# 0.3.0 验证记录 · Verification record
+
+- 在隔离目录中用伪终端读取实际的 `lyris://v1/` 节点，核对设备配置、服务端与签发私钥隔离、重复安装、重定向隐藏链接，并用节点执行回环认证。撤销后旧节点认证失败，新邀请仅可兑换一次。常规 Rust 测试 54 项通过，另 3 项为独立任务。
+- Debian 12 隔离容器中以非特权服务账号运行实际服务端，模拟 systemctl 与下载和查址响应。自动检测、安装、权限、热重载、撤销、注入重启失败后的回滚、更新、卸载和保留授权的重装通过。单文件安装脚本的独立暂存测试还覆盖损坏数据拒绝。
+- The installer tests exercise a real terminal link and loopback auth, credential retention and revocation. A disposable container used local download fixtures and a service manager shim. These tests do not establish public GitHub access, a real systemd boot or Android device compatibility.
+
+## 0.2.0 及后续开发验证 · Earlier checks
 
 [使用说明 / Usage](docs/0.2.md) · [网络数据 / Network data](benchmarks/v020/README.md) · [上版记录 / Previous version](TEST_REPORT_0.1.md)
 
