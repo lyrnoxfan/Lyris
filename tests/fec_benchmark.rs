@@ -26,7 +26,7 @@ use tokio::{
 
 const SAMPLES: usize = 1000;
 const PAYLOAD: usize = 1000;
-const INTERVAL: Duration = Duration::from_millis(2);
+const PROBE_INTERVAL: Duration = Duration::from_millis(2);
 const BLACKOUT: usize = 100;
 const PROBES: usize = 300;
 const LOOPBACK: &str = "127.0.0.1:0";
@@ -345,7 +345,12 @@ fn resources() -> Result<(f64, u64)> {
     Ok((ns as f64 / 1e6, rss))
 }
 
-async fn run(link: Link, seed: u64, settings: Option<Settings>) -> Result<Value> {
+async fn run(
+    link: Link,
+    seed: u64,
+    interval: Duration,
+    settings: Option<Settings>,
+) -> Result<Value> {
     let protected = settings.is_some();
     let (mut path, relay, handshake) = Path::open(link, seed, settings.clone()).await?;
     let mut seen = Observed {
@@ -357,12 +362,12 @@ async fn run(link: Link, seed: u64, settings: Option<Settings>) -> Result<Value>
     relay.counter.lock().unwrap().measure = true;
     let (cpu_start, _) = resources()?;
     let start = Instant::now();
-    let end = start + INTERVAL * SAMPLES as u32;
+    let end = start + interval * SAMPLES as u32;
     let drain = end + Duration::from_millis(600);
     let mut i = 0;
     loop {
         let next = if i < SAMPLES {
-            start + INTERVAL * i as u32
+            start + interval * i as u32
         } else {
             drain
         };
@@ -423,7 +428,7 @@ async fn run(link: Link, seed: u64, settings: Option<Settings>) -> Result<Value>
     let deadline = outage + Duration::from_secs(2);
     loop {
         let next = if i < BLACKOUT + PROBES {
-            outage + INTERVAL * i as u32
+            outage + PROBE_INTERVAL * i as u32
         } else {
             deadline
         };
@@ -453,7 +458,7 @@ async fn run(link: Link, seed: u64, settings: Option<Settings>) -> Result<Value>
     let counter = relay.counter.lock().unwrap();
     let goodput = delays.len() as f64 * PAYLOAD as f64 * 8.0 / (last - start).as_secs_f64() / 1e6;
     Ok(json!({
-        "profile":link.id,"target_rtt_ms":link.rtt,"target_loss":link.loss,"seed":seed,
+        "interval_ms":interval.as_millis(),"profile":link.id,"target_rtt_ms":link.rtt,"target_loss":link.loss,"seed":seed,
         "config":settings,"sent":SAMPLES,"received":delays.len(),"handshake_ms":handshake,
         "first_ms":first,"p50_ms":percentile(50),"p95_ms":percentile(95),"p99_ms":percentile(99),
         "goodput_mbps":goodput,"forward_datagrams":counter.datagrams,"forward_bytes":counter.bytes,
@@ -468,6 +473,11 @@ async fn run(link: Link, seed: u64, settings: Option<Settings>) -> Result<Value>
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "opt-in Linux loopback network experiment, approximately four minutes"]
 async fn loopback_matrix() -> Result<()> {
+    let spacing: u64 = std::env::var("LYRIS_INTERVAL_MS")
+        .unwrap_or_else(|_| "2".into())
+        .parse()?;
+    ensure!((1..=50).contains(&spacing), "interval must be 1 to 50 ms");
+    let interval = Duration::from_millis(spacing);
     let filter = std::env::var("LYRIS_PROFILES").unwrap_or_else(|_| "ABCDEF".into());
     let seed: u64 = std::env::var("LYRIS_SEED")
         .unwrap_or_else(|_| "41001".into())
@@ -502,7 +512,11 @@ async fn loopback_matrix() -> Result<()> {
             }
         }
         for s in matrix {
-            let row = timeout(Duration::from_secs(25), run(link, seed, s)).await??;
+            let row = timeout(
+                Duration::from_secs(25) + interval * SAMPLES as u32,
+                run(link, seed, interval, s),
+            )
+            .await??;
             println!("LYRIS_METRIC {row}");
         }
     }

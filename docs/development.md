@@ -37,6 +37,10 @@ rustup target add aarch64-linux-android
 client/android/scripts/build.sh
 ```
 
+本次测试包的两个 Linux 可执行文件用 Zig 的 glibc 链接桩和 rust-lld 交叉链接，AMD64 目标版本 2.35、ARM64 目标版本 2.36。两个文件实际引用的最高 glibc 符号版本均为 2.34。Android 使用 NDK API 29 并设置最大页大小 16384。三个本地构建均为 `--locked --release` 和 `CARGO_PROFILE_RELEASE_OPT_LEVEL=1`。常规构建不承诺与此测试包逐字节相同。
+
+Local packages use opt-level 1 with the locked release profile. Linux linking used rust-lld and Zig glibc import stubs for x86-64 2.35 and aarch64 2.36. Both require symbols up through GLIBC_2.34. The Android target uses API 29 and 16 KiB page alignment. The build instructions describe native builds with normal optimizations.
+
 ## 独立验证 / Separate checks
 
 - `scripts/test-containers.sh target/release/lyris` checks the local debian:12-slim, debian:13-slim and ubuntu:22.04 images without network access. Pull trusted images separately. 脚本要求三种镜像已存在，运行时使用只读文件系统和临时配置，未映射端口。
@@ -44,7 +48,7 @@ client/android/scripts/build.sh
 - `benchmarks/run.sh` runs the separate erasure experiment and QUIC datagram suite. `LYRIS_BIN=target/release/lyris python3 benchmarks/fullchain.py --out target/fullchain` measures full TCP paths. Output directories for the full benchmark must be new. 计时结果取决于负载和 CPU，不可跨机器直接比较。
 - `tests/e2e.py` 真实启动多进程。临时密钥只在测试目录内，禁止持久化或公开。The TLS interoperability client in `tests/interop.py` uses Python's standard library and OpenSSL without sharing Rust framing code.
 - `tests/encrypted_dns.py` starts local TLS resolvers. `tests/lifecycle.py` exercises protected socket handling without Root. `tests/config_schema.py` compares schemas and real CLI behavior. 模糊测试使用固定种子，每次生成畸形输入。未运行覆盖率引导的长期模糊测试。
-- `scripts/package.sh` 读取已验证的三个标准二进制路径和调试包，在干净的 main 上归档。脚本检查 APK 内核一致性，输出源码、Git 历史、清单和 SHA256SUMS。It requires all three locally staged binaries and a debug APK. It creates an unpublished folder and refuses an existing output path. Hashes detect corruption only when checked against a trusted copy.
+- `scripts/package.sh` 读取已验证的三个标准二进制路径和调试包，在干净的 main 上归档。脚本检查 APK 内核一致性，输出源码、Git 历史、清单和 SHA256SUMS。It requires all three locally staged binaries and a debug APK. It creates an unpublished folder and refuses an existing output path. The second optional argument is a separately reviewed evidence archive. Hashes detect corruption only when checked against a trusted copy.
 - [CI](../.github/workflows/verify.yml) builds branches, pull requests and version tags. Only an explicit manual dispatch on a tag with the draft input enabled creates a draft. No public release or signing credential is configured. GitHub 托管运行器、权限及远端工作流仍需实际运行验证。
 
 ## 依赖和许可 / Third parties
@@ -59,6 +63,7 @@ client/android/scripts/build.sh
 | AndroidX Activity, Core, Compose, Material 3, Lifecycle, Kotlin | 原生界面和生命周期 / Native UI and lifecycle | Apache-2.0 |
 | ZXing core | 二维码 / QR | Apache-2.0 |
 | Gradle wrapper, Android Gradle Plugin | 构建 / Build | Apache-2.0 |
+| aioquic 1.10.0, cryptography | 独立 QUIC 测试 / Test only | BSD-3-Clause, Apache-2.0 or BSD-3-Clause respectively |
 | JUnit 4, Robolectric, AndroidX Test | 宿主测试 / Host testing | EPL-1.0, MIT, Apache-2.0 respectively |
 
 `python3 scripts/sbom.py` generates CycloneDX from the Cargo graph, including target-specific dependencies. `python3 scripts/notices.py` collects crate-root license files and identifies entries without a bundled standalone text. The Android direct dependency versions are in [app/build.gradle.kts](../client/android/app/build.gradle.kts). Run `./gradlew :app:dependencies --configuration debugRuntimeClasspath` from client/android for the resolved Android tree. The Cargo inventory does not include this JVM graph. Check transitive license obligations before redistribution, including any separately obtained GeoIP or site data. No geography database ships here.
@@ -70,3 +75,18 @@ Cargo 依赖清单和许可文本收集工具不覆盖 Android 依赖。公开�
 `LYRIS_BIN=target/release/lyris python3 tests/recovery.py` exercises EOF-based cleanup, replay of emergency recovery, unrelated rule retention and a stale boot identifier. It uses the trusted local Debian/Ubuntu binaries and an ephemeral chroot in a private user and network namespace. Never run its internal worker directly. 该脚本使用预先写入的归属计划验证恢复命令，配合实际安装规则的命名空间测试。它不模拟 Android 杀后台的全部机制。
 
 `LYRIS_ROUNDS=64 LYRIS_BIN=target/release/lyris python3 tests/resource.py` creates 4096 short-lived operations and checks byte counters and file descriptors after each group. `python3 tests/migration.py` uses an isolated loopback UDP forwarder and changes both endpoint ports while a stream is live. 可用 LYRIS_BIN 指定对应内核。连接轮换与短时路径测试不能替代跨日稳定性测试。
+
+### 互通、MTU 与限额 / Interoperability, MTU and limits
+
+```sh
+python3 -m venv target/interop
+target/interop/bin/pip install --only-binary=:all: aioquic==1.10.0
+export LYRIS_BIN=target/release/lyris
+target/interop/bin/python tests/quic_interop.py
+scripts/test-mtu.sh
+LYRIS_SECONDS=90 python3 tests/constrained.py
+```
+
+- 独立 QUIC 客户端按协议文档自行编码，测试三个并发 TCP 操作、半关闭、带高位的关联号、丢失首片、修复片先到及重复数据。The Python peer implements framing and the two-source parity vector independently. The Rust executable only provides credentials and runs the server.
+- MTU 实验要求 Linux 用户和网络命名空间。分别在三个独立回环环境设置 1280、1400 和 1500 并完整运行端到端测试。It does not emulate an ICMP black hole, a carrier NAT or a mid-flow PMTU change.
+- 限额实验需 util-linux 的 taskset、prlimit。服务端限制单个逻辑 CPU、512 MiB 虚拟地址空间和 256 个文件描述符。8 条 TCP 流各自通过同一 QUIC 连接，定时投入 16 KiB 回显。发送加接收目标共 100 Mbps，逐字节验证数据并比对计数器。The server affinity and both hard limits are read back before starting. The client and echo fixture share the host outside the server limits. This short loopback check has no traffic shaper or dedicated CPU and cannot establish VPS capacity.

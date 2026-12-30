@@ -91,3 +91,21 @@ CUBIC with adaptive FEC delivered the following message counts out of 1000 per c
 两轮回环测量均使用启用默认 std 功能的 reed-solomon-erasure 6.0.0。随后项目关闭该依赖的默认功能并调整错误转换。变更后在独立 release 测试工程重新执行 16 项 FEC 单元、集成及纠删码测试，全部通过。18 行 erasure.csv 与变更前逐字节一致。变更后未重跑完整 QUIC 性能矩阵。
 
 Both loopback runs used reed-solomon-erasure 6.0.0 with its default std feature. The project later disabled that feature and adapted error conversion. All 16 FEC unit, integration and codec tests passed again in the isolated release harness, with identical bytes for the 18 erasure.csv rows. The full QUIC timing matrices predate that dependency feature change.
+
+## 发送速率与极端丢包 / Offered rate and burst loss
+
+```sh
+LYRIS_PROFILES=F LYRIS_INTERVAL_MS=10 ./benchmarks/run.sh target/spacing-10ms
+```
+
+`LYRIS_INTERVAL_MS` 控制 1000 条 1000 字节应用消息的间隔，允许 1 至 50 毫秒，默认 2。独立的断流恢复探测保持 2 毫秒间隔。下表为 F 条件下每 1000 条消息实际交付数量，采用相同配置的 CUBIC 与实验性 BBR。三个实验的负载时间分别约为 2、2 和 10 秒，最后一轮与限额回环负载部分重叠。每轮发送后留 600 毫秒排空，超过截止时间的报文未计入。所有轮次都不代表公网可承载速率。
+
+| Seed · interval | CUBIC off | fixed | adaptive | BBR off | fixed | adaptive |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [41001 · 2 ms](results.md) | 48 | 36 | 42 | 664 | 732 | 857 |
+| [82003 · 2 ms](repeat/results.md) | 39 | 36 | 43 | 899 | 741 | 717 |
+| [41001 · 10 ms](spacing-10ms/results.md) | 134 | 132 | 118 | 900 | 989 | 984 |
+
+10 毫秒实验的 CUBIC 自适应组只向中继送出约 152 KiB 前向流量。1000 条原始消息超过 976 KiB，接收端没有收到足够的片用于挽回缺失。把应用层的 882 条缺失全部归因于模拟的 10% 线路损失会误导调参。BBR 自适应在本轮实际挽回 36 条，P99 单向延迟 228.63 毫秒，关闭时为 181.49 毫秒。不能据此推断 BBR 的公平性、在其他网络的安全性或省电收益。
+
+A third experiment varied the application interval to 10 ms or 0.8 Mbps, leaving the recovery probe unchanged. It ran on the same shared host with concurrent work, used the current codec, and extended the active send period from 2 to 10 seconds. Loss in these tables includes messages still queued, evicted or outside the measurement window. Adaptive CUBIC forwarded only about 152 KiB at the relay and recovered no missing source. Experimental BBR with adaptive FEC delivered 984 messages, including 36 recovered, but had a higher P99 than BBR with FEC off. The two faster runs show variable behavior across seeds. No fairness comparison on a shared bottleneck was made. BBR remains an explicit custom choice.

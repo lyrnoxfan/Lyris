@@ -1,0 +1,21 @@
+{
+  "binary_sha256": "a7331cddc6e3ec3baf9c5fb7b9a8e0509eefde8791018abf34dc426124b66c11",
+  "transport": "quic",
+  "cpu_affinity_count": 1,
+  "rlimit_as_bytes": 536870912,
+  "rlimit_nofile": 256,
+  "offered_combined_mbps": 100.0,
+  "streams": 8,
+  "block_size": 16384,
+  "duration_s": 89.97742872100025,
+  "bytes_each_way": 562429952,
+  "echoes": 34328,
+  "delivered_combined_mbps": 100.01262938846028,
+  "server_cpu_percent": 9.75800278448143,
+  "server_peak_rss_kib": 10668,
+  "server_peak_vm_kib": 215248,
+  "server_max_sampled_fd": 19,
+  "server_max_sampled_threads": 3,
+  "server_samples": 180,
+  "active_after": 0
+}

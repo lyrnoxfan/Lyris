@@ -15,6 +15,9 @@ if not rows:
 seeds = {row["seed"] for row in rows}
 if len(seeds) != 1:
     raise SystemExit("Mixed seeds in experiment log")
+intervals = {row.get("interval_ms", 2) for row in rows}
+if len(intervals) != 1:
+    raise SystemExit("Mixed injection rates")
 profiles = {row["profile"] for row in rows}
 if profiles != set(os.environ.get("LYRIS_PROFILES", "ABCDEF")):
     raise SystemExit("Missing or unexpected network profiles")
@@ -26,7 +29,7 @@ seen = set()
 lines = [
     "# Loopback results · 回环测试结果",
     "",
-    f"Seed / 种子 `{rows[0]['seed']}`",
+    f"Seed / 种子 `{rows[0]['seed']}` · Interval / 间隔 {next(iter(intervals))} ms",
     "",
     "See benchmarks/README.md for workload, measurement definitions and limitations.",
     "测试条件、统计口径与局限性见 benchmarks/README.md。",

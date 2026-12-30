@@ -29,8 +29,9 @@ jobs:
       - run: python3 tests/encrypted_dns.py && python3 tests/lifecycle.py
       - run: |
           python3 -m venv "$RUNNER_TEMP/schema"
-          "$RUNNER_TEMP/schema/bin/pip" install --only-binary=:all: jsonschema==4.26.0 referencing==0.37.0
+          "$RUNNER_TEMP/schema/bin/pip" install --only-binary=:all: jsonschema==4.26.0 referencing==0.37.0 aioquic==1.10.0
           "$RUNNER_TEMP/schema/bin/python" tests/config_schema.py
+          "$RUNNER_TEMP/schema/bin/python" tests/quic_interop.py
       - run: cargo install cargo-audit --locked --version 0.23.0 && cargo audit
       - run: |
           python3 scripts/sbom.py > dependencies.cdx.json
@@ -63,6 +64,7 @@ jobs:
           python3 tests/lifecycle.py
           python3 tests/migration.py
           python3 tests/resource.py
+          LYRIS_SECONDS=10 python3 tests/constrained.py
           python3 tests/encrypted_dns.py
       - run: scripts/linux/test-install.sh target/release/lyris
       - run: cp target/release/lyris lyris-linux-${{ matrix.arch }}

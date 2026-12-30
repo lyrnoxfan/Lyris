@@ -1,6 +1,6 @@
 # Lyris Protocol 1 · implementation specification
 
-[中文](protocol.md) · [Datagram coding](fec.en.md) · [Independent client](../tests/interop.py)
+[中文](protocol.md) · [Datagram coding](fec.en.md) · [Independent client](../tests/interop.py) · [Independent QUIC and FEC checks](../tests/quic_interop.py)
 
 This document and the DATAGRAM specification describe the 0.1 development format. A deployment consists of trusted relays. Each hop terminates TLS and can see the destination and clear proxy payload. Application TLS remains between the application and destination. Do not use a relay you do not trust.
 

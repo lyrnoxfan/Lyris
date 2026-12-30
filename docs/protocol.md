@@ -1,6 +1,6 @@
 # Lyris Protocol 1 实现规范
 
-[English](protocol.en.md) · [数据报编码与 FEC](fec.md) · [独立 Python 客户端](../tests/interop.py)
+[English](protocol.en.md) · [数据报编码与 FEC](fec.md) · [独立 Python 客户端](../tests/interop.py) · [独立 QUIC 与纠删互通](../tests/quic_interop.py)
 
 本规范与数据报编码文档共同描述 0.1 开发版本。协议采用逐跳信任模型。每个中继终止 TLS，能看到目的地址和未加密的应用数据。应用自身的 HTTPS 会话仍在应用与目标之间建立。只应使用可信的中继。
 
