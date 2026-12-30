@@ -251,11 +251,29 @@ fn check_response(request: &Message, wire: &[u8]) -> Result<Message> {
 /// Keep the UDP fast path, with a TCP retry to the same resolver when UDP
 /// is filtered. The caller races resolvers and cancels outstanding requests.
 pub async fn bootstrap_node(peer: SocketAddr, host: &str) -> Result<(Vec<IpAddr>, u32)> {
+    let (first, second) = if peer.is_ipv6() {
+        (RecordType::AAAA, RecordType::A)
+    } else {
+        (RecordType::A, RecordType::AAAA)
+    };
+    match bootstrap_query(peer, host, first).await? {
+        Some(answer) => Ok(answer),
+        None => bootstrap_query(peer, host, second)
+            .await?
+            .context("no matching node address"),
+    }
+}
+
+async fn bootstrap_query(
+    peer: SocketAddr,
+    host: &str,
+    kind: RecordType,
+) -> Result<Option<(Vec<IpAddr>, u32)>> {
     let mut name = Name::from_ascii(host)?;
     name.set_fqdn(true);
     let mut query = Message::new(rand::random(), MessageType::Query, OpCode::Query);
     query.metadata.recursion_desired = true;
-    query.add_query(Query::query(name.clone(), RecordType::A));
+    query.add_query(Query::query(name.clone(), kind));
     let wire = query.to_vec()?;
     let exchange = |endpoint: Endpoint| {
         let (query, wire) = (&query, &wire);
@@ -283,16 +301,18 @@ pub async fn bootstrap_node(peer: SocketAddr, host: &str) -> Result<(Vec<IpAddr>
                 continue;
             }
             match &rr.data {
-                RData::A(a) => ips.push(IpAddr::V4(a.0)),
+                RData::AAAA(a) if kind == RecordType::AAAA => ips.push(IpAddr::V6(a.0)),
+                RData::A(a) if kind == RecordType::A => ips.push(IpAddr::V4(a.0)),
                 RData::CNAME(c) => alias = Some(c.0.clone()),
                 _ => continue,
             }
             ttl = ttl.min(rr.ttl);
         }
         if !ips.is_empty() {
-            return Ok((ips, ttl));
+            return Ok(Some((ips, ttl)));
         }
-        current = alias.context("no matching node address")?;
+        let Some(next) = alias else { return Ok(None) };
+        current = next;
     }
     bail!("node CNAME chain too long")
 }

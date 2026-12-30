@@ -254,11 +254,7 @@ async fn main() -> Result<()> {
             let p = tunnel::Peer::new(node, settings, stats::Stats::new())?;
             let start = std::time::Instant::now();
             let elapsed = if cloudflare {
-                timeout(
-                    tunnel::SETUP + std::time::Duration::from_secs(3),
-                    p.cloudflare_probe(),
-                )
-                .await??
+                p.cloudflare_probe().await?
             } else {
                 timeout(tunnel::SETUP, p.probe()).await??;
                 start.elapsed()

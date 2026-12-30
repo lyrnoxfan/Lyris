@@ -297,9 +297,10 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
         origin.uid.is_some() || !app.router.requires_uid(),
         "unknown app identity"
     );
+    app.stats.root_sessions.fetch_add(1, Relaxed);
     match (origin.udp, t.port) {
         (false, 53) => app.dns_tcp(Box::new(local)).await,
-        (true, 53) => dns_datagrams(local, &app.dns).await,
+        (true, 53) => dns_datagrams(local, &app.dns, &app.stats).await,
         (false, _) => {
             let (up, live) = timeout(SETUP * 2, app.tcp(t, "tproxy", origin.uid)).await??;
             server::transfer(Box::new(local), up, &live).await
@@ -329,7 +330,11 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
 
 // One socket can carry unrelated A, AAAA and HTTPS questions. Read frames
 // in a separate task so a completed answer never cancels a partial read.
-async fn dns_datagrams(local: UnixStream, dns: &lyris::dns::Dns) -> Result<()> {
+async fn dns_datagrams(
+    local: UnixStream,
+    dns: &lyris::dns::Dns,
+    stats: &crate::stats::Stats,
+) -> Result<()> {
     use futures::{StreamExt, stream::FuturesUnordered};
     let mut channel = Packet::framed(Box::new(local));
     let mut scratch = Vec::new();
@@ -339,11 +344,18 @@ async fn dns_datagrams(local: UnixStream, dns: &lyris::dns::Dns) -> Result<()> {
             q = channel.recv_owned(&mut scratch, 4096), if pending.len() < 8 => {
                 let q = q?;
                 if !(12..=4096).contains(&q.len()) { continue; }
+                stats.root_dns_queries.fetch_add(1, Relaxed);
                 pending.push(async move { timeout(SETUP * 2, dns.query_udp(&q)).await });
             }
             Some(result) = pending.next(), if !pending.is_empty() => {
                 if let Ok(Ok(answer)) = result {
+                    // Count resolver errors, but NXDOMAIN is a valid negative reply.
+                    if !matches!(answer[3] & 15, 0 | 3) {
+                        stats.root_dns_failures.fetch_add(1, Relaxed);
+                    }
                     channel.send(&answer).await?;
+                } else {
+                    stats.root_dns_failures.fetch_add(1, Relaxed);
                 }
             }
             _ = tokio::time::sleep(Duration::from_secs(1)), if pending.is_empty() => return Ok(()),
@@ -360,7 +372,9 @@ async fn slow_dns_does_not_block_next_question() -> Result<()> {
     });
     let dns = lyris::dns::Dns::new(serde_json::from_value(config)?)?;
     let (mut client, guard) = UnixStream::pair()?;
-    let task = tokio::spawn(async move { dns_datagrams(guard, &dns).await });
+    let stats = crate::stats::Stats::new();
+    let shared = stats.clone();
+    let task = tokio::spawn(async move { dns_datagrams(guard, &dns, &shared).await });
     let check = async {
         let mut req = *b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04slow\x04test\x00\x00\x01\x00\x01";
         wire::write(&mut client, &req).await?;
@@ -373,11 +387,15 @@ async fn slow_dns_does_not_block_next_question() -> Result<()> {
         assert_eq!(&first[..2], &[0, 2]);
         assert_eq!(first[7], 1);
         packet[2] |= 0x80;
+        packet[3] = 2;
         upstream.send_to(&packet[..n], src).await?;
         assert_eq!(&wire::read(&mut client, 4096).await?[..2], &[0, 1]);
         Ok::<_, anyhow::Error>(())
     };
     let result = timeout(Duration::from_secs(2), check).await;
     task.abort();
-    result?
+    result??;
+    assert_eq!(stats.root_dns_queries.load(Relaxed), 2);
+    assert_eq!(stats.root_dns_failures.load(Relaxed), 1);
+    Ok(())
 }

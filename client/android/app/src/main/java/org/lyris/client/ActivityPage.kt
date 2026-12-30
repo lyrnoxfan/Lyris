@@ -131,6 +131,8 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
         .put("rtt_ms", stat.rtt).put("rss_kib", stat.rss)
         .put("fec_sent", stat.fecSent).put("fec_skipped", stat.fecSkipped)
         .put("quic_fallbacks", stat.quicFallbacks)
+        .put("root_sessions", stat.rootSessions).put("root_dns_queries", stat.rootDnsQueries)
+        .put("root_dns_failures", stat.rootDnsFailures)
         .put("queue_drops", stat.queueDrops).put("send_drops", stat.sendDrops)
         .put("events", JSONArray(events.map {
             JSONObject().put("time", it.time).put("code", it.code).put("error", it.error)
@@ -215,6 +217,11 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
             Hint(t("系统私人 DNS", "Private DNS") + " · " +
                 if (link?.isPrivateDnsActive == true) t("开启", "Active") else t("未激活", "Inactive"))
             if (p.root) Hint("Root · ${p.rootDriver} · " + if (stat.transparent) t("运行中", "Active") else t("未验证", "Unverified"))
+            if (p.root && stat.rootSessions != null) {
+                Hint(t("累计接管会话", "Intercepted sessions") + " · " + stat.rootSessions)
+                Hint(t("UDP DNS 查询 / 失败", "UDP DNS queries / failures") +
+                    " · " + (stat.rootDnsQueries ?: dash) + " / " + (stat.rootDnsFailures ?: dash))
+            }
             Hint(t("当前预设", "Profile") + " · " + label(p.preset))
         }
         Hint(t("导出不包含目标、应用列表、节点名称或凭据。", "Exports omit destinations, apps, node names and credentials."))

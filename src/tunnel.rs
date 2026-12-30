@@ -142,15 +142,21 @@ pub(crate) async fn resolve_endpoint(addr: &str) -> Result<Vec<SocketAddr>> {
         let lookup = async {
             // Run direct bootstrap queries from our own process (bypassed by bpf2socks
             // self_bypass_gid, TPROXY uid-owner, and VPN disallowed-application).
-            let resolvers: [SocketAddr; 3] = [
+            let resolvers: [SocketAddr; 4] = [
                 "223.5.5.5:53".parse().expect("static IP"),
                 "119.29.29.29:53".parse().expect("static IP"),
                 "1.1.1.1:53".parse().expect("static IP"),
+                "[2606:4700:4700::1111]:53".parse().expect("static IP"),
             ];
             let mut set = tokio::task::JoinSet::new();
             for server in resolvers {
                 let h = host_lower.clone();
-                set.spawn(async move { lyris::dns::bootstrap_node(server, &h).await.ok() });
+                set.spawn(async move {
+                    if server.is_ipv6() {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    lyris::dns::bootstrap_node(server, &h).await.ok()
+                });
             }
             while let Some(res) = set.join_next().await {
                 if let Ok(Some(answer)) = res {
@@ -272,11 +278,16 @@ impl Queued {
         .is_ok()
     }
 }
+struct DatagramWriter {
+    encoder: Encoder,
+    scratch: Vec<u8>,
+}
+
 pub struct Mux {
     stats: Arc<Stats>,
     pub conn: Connection,
     channels: StdMutex<HashMap<u64, mpsc::Sender<Queued>>>,
-    tx: Mutex<Encoder>,
+    tx: Mutex<DatagramWriter>,
     _endpoint: Option<Endpoint>,
 }
 impl Drop for Mux {
@@ -295,7 +306,10 @@ impl Mux {
             conn: conn.clone(),
             stats: stats.clone(),
             channels: Default::default(),
-            tx: Mutex::new(Encoder::new(settings)),
+            tx: Mutex::new(DatagramWriter {
+                encoder: Encoder::new(settings),
+                scratch: Vec::new(),
+            }),
             _endpoint: ep,
         });
         let weak = Arc::downgrade(&m);
@@ -339,7 +353,7 @@ impl Mux {
                             let Some(m)=weak.upgrade() else {break};
                             let congested=now.rtt>now.min_rtt.saturating_mul(2)
                                 && now.congestion_events>last.congestion_events;
-                            m.tx.lock().await.feedback((lost as f64/total as f64).min(1.),ms,congested);
+                            m.tx.lock().await.encoder.feedback((lost as f64/total as f64).min(1.),ms,congested);
                         }
                         interval=if total==0 { (interval*2).min(15) } else { 1 };
                         sample.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(interval));
@@ -392,16 +406,20 @@ impl Mux {
         // deadline bounds lock contention and all fragments of this message.
         let send = async {
             let mut tx = self.tx.lock().await;
-            let mut buf = Vec::with_capacity(8 + data.len());
+            let DatagramWriter {
+                encoder,
+                scratch: buf,
+            } = &mut *tx;
+            buf.clear();
             buf.extend(id.to_be_bytes());
             buf.extend(data);
-            let packets = tx.encode_for(&self.conn, &buf)?;
+            let packets = encoder.encode_for(&self.conn, buf)?;
             if packets.is_empty() {
                 self.stats.send_drops.fetch_add(1, Relaxed);
             }
             for packet in packets {
                 if packet[0] == 2 {
-                    if !tx.admit_repair(&self.conn, packet.len()) {
+                    if !encoder.admit_repair(&self.conn, packet.len()) {
                         self.stats.fec_skipped.fetch_add(1, Relaxed);
                         continue;
                     }
@@ -785,17 +803,22 @@ impl Peer {
     }
     pub async fn cloudflare_probe(&self) -> Result<Duration> {
         const HOST: &str = "cp.cloudflare.com";
-        let stream = self.tcp(Target::new(HOST.into(), 443)?, 0).await?;
+        let deadline = tokio::time::Instant::now() + SETUP + Duration::from_secs(3);
+        let stream = tokio::time::timeout_at(deadline, self.tcp(Target::new(HOST.into(), 443)?, 0))
+            .await??;
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let config = rustls::ClientConfig::builder_with_provider(lyris::crypto_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-            .connect(ServerName::try_from(HOST)?, stream)
-            .await?;
-        measure_204(tls, HOST).await
+        let tls = tokio::time::timeout_at(
+            deadline,
+            tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(ServerName::try_from(HOST)?, stream),
+        )
+        .await??;
+        measure_204(tls, HOST, deadline).await
     }
     pub async fn probe(&self) -> Result<()> {
         if crate::web::selected(&self.node) {
@@ -829,6 +852,7 @@ impl Peer {
 async fn measure_204(
     mut stream: impl tokio::io::AsyncWrite + tokio::io::AsyncRead + Unpin,
     host: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<Duration> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let request =
@@ -870,9 +894,9 @@ async fn measure_204(
         // A server may close a persistent connection after a valid response.
         // Bound optional samples independently of cold connection setup.
         let (elapsed, close) = if samples.is_empty() {
-            sample.await?
+            tokio::time::timeout_at(deadline, sample).await??
         } else {
-            match timeout(Duration::from_secs(1), sample).await {
+            match timeout(Duration::from_secs(2), sample).await {
                 Ok(Ok(result)) => result,
                 Err(_) => break,
                 Ok(Err(err))
@@ -924,21 +948,49 @@ async fn probe_reuses_connection_and_rejects_truncation() {
                 .unwrap();
         }
     };
-    let (result, ()) = tokio::join!(measure_204(client, "test"), response);
+    let (result, ()) = tokio::join!(
+        measure_204(client, "test", tokio::time::Instant::now() + SETUP),
+        response
+    );
     result.unwrap();
     let (client, mut server) = tokio::io::duplex(512);
     server
         .write_all(b"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 302 Found\r\n\r\n")
         .await
         .unwrap();
-    assert!(measure_204(client, "test").await.is_err());
+    assert!(
+        measure_204(client, "test", tokio::time::Instant::now() + SETUP)
+            .await
+            .is_err()
+    );
     let (client, mut server) = tokio::io::duplex(512);
     server
         .write_all(b"HTTP/1.1 204 No Content\r\n")
         .await
         .unwrap();
     server.shutdown().await.unwrap();
-    assert!(measure_204(client, "test").await.is_err());
+    assert!(
+        measure_204(client, "test", tokio::time::Instant::now() + SETUP)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn optional_probe_can_finish_after_first_deadline() {
+    use tokio::io::AsyncWriteExt;
+    let (client, mut server) = tokio::io::duplex(512);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    server.write_all(b"HTTP/1.1 204 OK\r\n\r\n").await.unwrap();
+    let response = async move {
+        tokio::time::sleep_until(deadline + Duration::from_millis(50)).await;
+        server
+            .write_all(b"HTTP/1.1 204 OK\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(measure_204(client, "test", deadline), response);
+    assert!(result.unwrap() >= Duration::from_millis(25));
 }
 
 #[tokio::test]
@@ -956,7 +1008,10 @@ async fn probe_requires_204() {
                 .await
                 .unwrap();
         };
-        let (result, ()) = tokio::join!(measure_204(client, "test"), response);
+        let (result, ()) = tokio::join!(
+            measure_204(client, "test", tokio::time::Instant::now() + SETUP),
+            response
+        );
         assert_eq!(result.is_ok(), status == 204);
     }
 }

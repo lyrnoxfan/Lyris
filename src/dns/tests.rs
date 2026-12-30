@@ -677,3 +677,28 @@ async fn node_bootstrap_falls_back_to_tcp_and_rejects_unrelated_addresses() -> R
     assert_eq!(ttl, 30);
     Ok(())
 }
+
+#[tokio::test]
+async fn node_bootstrap_retries_aaaa_after_empty_a() -> Result<()> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let peer = socket.local_addr()?;
+    let server = async {
+        let mut buf = [0; 512];
+        for kind in [RecordType::A, RecordType::AAAA] {
+            let (n, from) = socket.recv_from(&mut buf).await?;
+            let msg = Message::from_vec(&buf[..n])?;
+            assert_eq!(msg.queries[0].query_type, kind);
+            let answer = if kind == RecordType::A {
+                reply(&msg)
+            } else {
+                response(&buf[..n])
+            };
+            socket.send_to(&answer.to_vec()?, from).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((ips, ttl), ()) = tokio::try_join!(bootstrap_node(peer, "node.test"), server)?;
+    assert_eq!(ips, vec!["2001:db8::1".parse::<IpAddr>()?]);
+    assert_eq!(ttl, 30);
+    Ok(())
+}

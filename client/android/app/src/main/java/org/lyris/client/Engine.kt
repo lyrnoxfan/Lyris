@@ -49,6 +49,7 @@ data class Reading(
     val rss: Long = 0, val cpuMs: Long? = null, val version: String = "", val cpuPct: Long? = null,
     val sendDrops: Long? = null, val queueDrops: Long? = null,
     val quicFallbacks: Long? = null, val fecSent: Long? = null, val fecSkipped: Long? = null,
+    val rootSessions: Long? = null, val rootDnsQueries: Long? = null, val rootDnsFailures: Long? = null,
     val quicSent: Long? = null, val quicCwnd: Long? = null, val quicMtu: Long? = null, val quicMinRtt: Long? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
@@ -83,6 +84,7 @@ data class Reading(
                 (cpu - cpuMs).coerceAtLeast(0) * 100 / elapsed
             } else null, j.counter("send_drops"), j.counter("queue_drops"),
             j.counter("quic_fallbacks"), j.counter("fec_sent"), j.counter("fec_skipped"),
+            j.counter("root_sessions"), j.counter("root_dns_queries"), j.counter("root_dns_failures"),
             j.counter("quic_sent"), j.counter("quic_cwnd"), j.counter("quic_mtu"), j.counter("quic_min_rtt"))
     }
 }

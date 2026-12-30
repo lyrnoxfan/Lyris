@@ -1,3 +1,10 @@
+# 0.3.9
+
+- Root 与 VPN 的节点域名引导解析支持 AAAA。IPv4 解析器返回空地址时补查 IPv6，250 毫秒仍无结果时并发尝试 Cloudflare IPv6 解析器，减少依赖系统 DNS 的情况。
+- Android 状态页与诊断导出新增 Root 累计接管会话、UDP DNS 查询及失败次数。NXDOMAIN 不计为失败。
+- QUIC 数据报复用发送缓冲区，减少 VPN 等入口转发 UDP 时的临时分配。
+- Cloudflare HTTPS 测速为建连和首个 204 响应保留 13 秒，后两次采样各自限时 2 秒。避免后续请求超时丢掉已有有效样本。
+
 # 0.3.8
 
 - Root：TPROXY 和 bpf2socks 同一 UDP 通道最多并行处理 8 个 DNS 查询，避免慢查询阻塞后续请求。修复 bpf2socks 与 VPN 已关闭 UDP 会话的复用问题。

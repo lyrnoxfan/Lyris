@@ -23,6 +23,9 @@ pub struct Stats {
     pub quic_mtu: AtomicU64,
     pub quic_min_rtt: AtomicU64,
     pub recovered: AtomicU64,
+    pub root_sessions: AtomicU64,
+    pub root_dns_queries: AtomicU64,
+    pub root_dns_failures: AtomicU64,
     pub transparent: std::sync::atomic::AtomicBool,
     seq: AtomicU64,
     flows: Mutex<BTreeMap<u64, Arc<Flow>>>,
@@ -139,7 +142,10 @@ impl Stats {
         "quic_sent":self.quic_sent.load(Relaxed),"quic_cwnd":self.quic_cwnd.load(Relaxed),
         "quic_mtu":self.quic_mtu.load(Relaxed),"quic_min_rtt":self.quic_min_rtt.load(Relaxed),
         "fec_sent":self.fec_sent.load(Relaxed),"fec_skipped":self.fec_skipped.load(Relaxed),
-        "send_drops":self.send_drops.load(Relaxed),"queue_drops":self.queue_drops.load(Relaxed),"lost_packets":self.lost_packets.load(Relaxed),"recovered":self.recovered.load(Relaxed),"transparent":self.transparent.load(Relaxed),"connections":flows.iter().map(|f|f.snapshot()).collect::<Vec<_>>()})
+        "send_drops":self.send_drops.load(Relaxed),"queue_drops":self.queue_drops.load(Relaxed),"lost_packets":self.lost_packets.load(Relaxed),"recovered":self.recovered.load(Relaxed),"root_sessions":self.root_sessions.load(Relaxed),
+        "root_dns_queries":self.root_dns_queries.load(Relaxed),
+        "root_dns_failures":self.root_dns_failures.load(Relaxed),
+        "transparent":self.transparent.load(Relaxed),"connections":flows.iter().map(|f|f.snapshot()).collect::<Vec<_>>()})
     }
 }
 

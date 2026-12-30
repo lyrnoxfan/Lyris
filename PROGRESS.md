@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.3.9：增加 IPv6 节点引导解析和 Root 接管、DNS 诊断，复用 QUIC 数据报发送缓冲区，分开 Cloudflare 首样本与追加采样时限。手机公网吞吐与 Root 兼容性仍需实机验证。
 - 0.3.8：处理 Root 同端口 DNS 阻塞、过期 UDP 会话与 HTTP/3 超时重试，测速跟随当前性能预设。
 - 0.3.7：处理 Root 归属查询阻塞、切网 DNS 缓存和多地址 TCP 连接，优化 VPN UDP 转发及 Android 批量测速。
 - 0.3.6：修正 Root DNS 连接占用并添加端口轮换回归测试，优化 TUN 读写和节点延迟采样。
