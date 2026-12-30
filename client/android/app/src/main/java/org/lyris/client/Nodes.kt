@@ -289,9 +289,11 @@ private const val CHAINS = "\u0000"
                             while (pending.hasNext()) {
                                 ensureActive()
                                 val node = pending.next()
-                                val elapsed = runCatching { model.native.probe(node) }.getOrDefault(-1L)
+                                val elapsed = runCatching { model.native.probe(node, p) }.getOrDefault(-1L)
                                 ensureActive()
-                                if (model.config.value?.nodes?.any { it.sameConfig(node) } == true) {
+                                val current = model.config.value
+                                if (current != null && current.preset == p.preset && current.custom == p.custom &&
+                                    current.nodes.any { it.sameConfig(node) }) {
                                     model.probes.update { it + (node.name to elapsed) }
                                 }
                             }

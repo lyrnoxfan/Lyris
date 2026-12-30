@@ -100,6 +100,9 @@ enum Command {
         /// Time an HTTPS 204 request through this node after TLS setup.
         #[arg(long)]
         cloudflare: bool,
+        /// Read a node with its transport preset from the same private input.
+        #[arg(long)]
+        with_settings: bool,
     },
     Route {
         file: String,
@@ -230,12 +233,25 @@ async fn main() -> Result<()> {
         Command::Stop { socket } => client::control(&socket, "stop").await?,
         Command::Reload { socket } => client::control(&socket, "reload").await?,
         Command::Network { socket } => client::control(&socket, "network").await?,
-        Command::Probe { file, cloudflare } => {
-            let p = tunnel::Peer::new(
-                config::read(&file)?,
-                fec::Settings::new("auto", None)?,
-                stats::Stats::new(),
-            )?;
+        Command::Probe {
+            file,
+            cloudflare,
+            with_settings,
+        } => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ProbeInput {
+                node: config::Node,
+                preset: String,
+                custom: Option<fec::Custom>,
+            }
+            let (node, settings) = if with_settings {
+                let input: ProbeInput = config::read(&file)?;
+                (input.node, fec::Settings::new(&input.preset, input.custom)?)
+            } else {
+                (config::read(&file)?, fec::Settings::new("auto", None)?)
+            };
+            let p = tunnel::Peer::new(node, settings, stats::Stats::new())?;
             let start = std::time::Instant::now();
             let elapsed = if cloudflare {
                 timeout(

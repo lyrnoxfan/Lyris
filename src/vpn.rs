@@ -158,7 +158,11 @@ pub async fn serve(state: State) -> Result<()> {
         loop {
             tokio::select! {
                 Some(done)=tasks.join_next()=>{
-                    if let Some(pair)=done?{sessions.remove(&pair);}
+                    if let Some(pair) = done?
+                        && sessions.get(&pair).is_some_and(mpsc::Sender::is_closed)
+                    {
+                        sessions.remove(&pair);
+                    }
                 }
                 next=tcp.next()=>{
                     let (stream,_,dest)=next.context("VPN TCP stopped")?;
@@ -193,18 +197,24 @@ pub async fn serve(state: State) -> Result<()> {
                         });
                         continue
                     }
-                    if let std::collections::hash_map::Entry::Vacant(entry)=sessions.entry(pair){
-                        let Ok(slot)=app.limit.clone().try_acquire_owned() else {continue};
-                        let (sender,receiver)=mpsc::channel(64);
-                        entry.insert(sender);
-                        let (app,tx)=(app.clone(),tx.clone());
-                        tasks.spawn(async move{
-                            let _slot=slot;
-                            if forward_udp(app,pair,receiver,tx).await.is_err(){tracing::debug!("VPN UDP ended");}
-                            Some(pair)
-                        });
-                    }
-                    if !Queued::offer(&sessions[&pair],data.into()) {
+                    // One map lookup on the hot path. An expired receiver
+                    // may still be in the map until its join result is polled.
+                    use std::collections::hash_map::Entry;
+                    let sender = match sessions.entry(pair) {
+                        Entry::Occupied(entry) if !entry.get().is_closed() => entry.into_mut(),
+                        entry => {
+                            let Ok(slot)=app.limit.clone().try_acquire_owned() else {continue};
+                            let (sender,receiver)=mpsc::channel(64);
+                            let (app,tx)=(app.clone(),tx.clone());
+                            tasks.spawn(async move{
+                                let _slot=slot;
+                                if forward_udp(app,pair,receiver,tx).await.is_err(){tracing::debug!("VPN UDP ended");}
+                                Some(pair)
+                            });
+                            entry.insert_entry(sender).into_mut()
+                        }
+                    };
+                    if !Queued::offer(sender,data.into()) {
                         app.stats.queue_drops.fetch_add(1,Relaxed);
                     }
                 }

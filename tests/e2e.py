@@ -310,6 +310,10 @@ def run(tmp, stack):
     assert registered["name"] == "guest"
     cli("enroll", "-", data=invite, ok=False)
     cli("probe", "-", data=json.dumps(registered))
+    probe = dict(node=registered, preset="custom", custom={"window_mib": 12})
+    cli("probe", "-", "--with-settings", data=json.dumps(probe))
+    probe["custom"]["window_mib"] = 0
+    cli("probe", "-", "--with-settings", data=json.dumps(probe), ok=False)
     bad = {**node, "cert": exit_node["cert"], "key": exit_node["key"]}
     cli("probe", "-", data=json.dumps(bad), ok=False)
     cli("probe", "-", data=json.dumps({**node, "server_name": "wrong.test"}), ok=False)

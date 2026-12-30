@@ -134,7 +134,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             changed
         }
         val previousNodes = previous.nodes
-        if (previousNodes != profile.nodes) {
+        if (previous.preset != profile.preset || previous.custom != profile.custom) {
+            probes.value = emptyMap()
+        } else if (previousNodes != profile.nodes) {
             probes.value = retainProbes(previousNodes, profile.nodes, probes.value)
         }
         config.value = profile

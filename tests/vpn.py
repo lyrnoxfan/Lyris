@@ -20,6 +20,8 @@ from e2e import (
     local_tls_contexts,
     cli,
     launch,
+    load,
+    wait,
     port,
     read,
     save,
@@ -152,10 +154,29 @@ def run(tmp, stack):
     thread(fixture, https, context)
     packets, packet = bind(stack)
     thread(udp_fixture, packets, [], False)
-    node, logs, _ = node_fixture(tmp, stack, "vpn")
+    node, logs, server = node_fixture(tmp, stack, "vpn")
     if mode := os.environ.get("LYRIS_VPN_TRANSPORT"):
-        assert mode in ("tcp", "quic", "auto")
+        assert mode in ("tcp", "quic", "auto", "h2", "h3", "https")
         node["transport"] = mode
+        if mode in ("h2", "h3", "https"):
+            stop(server)
+            folder = tmp / "vpn"
+            ca = folder / "site.pem"
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "site.key",
+                "-subj", "/CN=vpn.test", "-addext", "subjectAltName=DNS:vpn.test",
+                "-addext", "basicConstraints=critical,CA:FALSE", "-days", "1", "-out", ca,
+            ], cwd=folder, check=True, capture_output=True)
+            os.chmod(folder / "site.key", 0o600)
+            (folder / "index.html").write_text("<!doctype html><title>Test</title>")
+            config = folder / "server.json"
+            web = dict(domain="vpn.test", chain="site.pem", private_key="site.key", index="index.html")
+            save(config, {**load(config), "web": web})
+            os.environ["LYRIS_WEB_CA"] = str(ca)
+            server = launch(folder, "server", "server.json")
+            stack.callback(stop, server)
+            wait(server, int(node["addr"].split(":")[-1]))
     if delay := int(os.environ.get("LYRIS_TEST_RTT", 0)):
         assert node["transport"] == "tcp"
         front = delayed_link(stack, int(node["addr"].split(":")[-1]), delay)

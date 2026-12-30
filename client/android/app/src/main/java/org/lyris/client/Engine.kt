@@ -203,8 +203,12 @@ class Native(private val ctx: Context, private val dir: File = ctx.noBackupFiles
     }
 
     suspend fun checkConfig(profile: Profile) = invoke(listOf("check", "-"), runtime(profile))
-    suspend fun probe(node: Node): Long =
-        JSONObject(invoke(listOf("probe", "-", "--cloudflare"), node.fields().toString(), seconds = 20)).getLong("rtt_ms")
+    suspend fun probe(node: Node, profile: Profile): Long {
+        val payload = JSONObject().put("node", node.fields()).put("preset", profile.preset)
+        if (profile.preset == "custom") payload.put("custom", JSONObject(profile.custom))
+        val args = listOf("probe", "-", "--cloudflare", "--with-settings")
+        return JSONObject(invoke(args, payload.toString(), seconds = 20)).getLong("rtt_ms")
+    }
 
     suspend fun route(profile: Profile, host: String, port: Int, network: String): JSONObject =
         withContext(Dispatchers.IO) {

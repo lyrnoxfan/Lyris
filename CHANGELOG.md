@@ -1,3 +1,9 @@
+# 0.3.8
+
+- Root：TPROXY 和 bpf2socks 同一 UDP 通道最多并行处理 8 个 DNS 查询，避免慢查询阻塞后续请求。修复 bpf2socks 与 VPN 已关闭 UDP 会话的复用问题。
+- VPN：减少 UDP 会话表重复查找，HTTP/2 和 HTTP/3 大块发送减少复制。HTTPS 自动模式在 HTTP/3 超时后 15 秒内重连优先用 HTTP/2，切网清除退避。
+- Android 测速：Cloudflare 请求使用当前性能预设及自定义参数，参数改变后清除过期结果。
+
 # 0.3.7
 
 - Root：将 TPROXY 应用归属查询移出异步转发线程，两种驱动扩大本地 TCP 转发缓冲。

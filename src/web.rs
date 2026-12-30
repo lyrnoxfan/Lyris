@@ -8,7 +8,7 @@ use crate::{
     wire::{self, Request, Stream},
 };
 use anyhow::{Context, Result, bail, ensure};
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -70,6 +70,36 @@ async fn pump(
     }
 }
 
+// Read directly into the allocation passed to H2/H3. Keep tiny writes
+// separate so a queued control frame cannot pin an entire 64 KiB slab.
+async fn next_chunk(
+    r: &mut (impl tokio::io::AsyncRead + Unpin),
+    buf: &mut BytesMut,
+) -> Result<Bytes> {
+    if buf.capacity() < 8192 {
+        *buf = BytesMut::with_capacity(65536);
+    }
+    let n = r.read_buf(buf).await?;
+    if n < 1024 {
+        let chunk = Bytes::copy_from_slice(buf);
+        buf.clear();
+        return Ok(chunk);
+    }
+    Ok(buf.split().freeze())
+}
+
+#[tokio::test]
+async fn chunks_preserve_short_and_bulk_writes() -> Result<()> {
+    let mut buf = BytesMut::new();
+    let mut input = &[42u8; 65536][..];
+    let bulk = next_chunk(&mut input, &mut buf).await?;
+    assert_eq!(next_chunk(&mut &b"abc"[..], &mut buf).await?, &b"abc"[..]);
+    assert_eq!(next_chunk(&mut &b"next"[..], &mut buf).await?, &b"next"[..]);
+    assert!(next_chunk(&mut input, &mut buf).await?.is_empty());
+    assert_eq!(bulk.as_ref(), &[42; 65536]);
+    Ok(())
+}
+
 // Don't release receive credit until the pipe has actually accepted the bytes.
 pub fn h2_pipe(mut tx: h2::SendStream<Bytes>, mut rx: h2::RecvStream) -> Stream {
     let (app, io) = tokio::io::duplex(256 * 1024);
@@ -86,14 +116,13 @@ pub fn h2_pipe(mut tx: h2::SendStream<Bytes>, mut rx: h2::RecvStream) -> Stream 
             Ok::<_, anyhow::Error>(())
         };
         let output = async {
-            let mut buf = vec![0; 65536];
+            let mut buf = BytesMut::new();
             loop {
-                let n = r.read(&mut buf).await?;
-                if n == 0 {
+                let mut data = next_chunk(&mut r, &mut buf).await?;
+                if data.is_empty() {
                     tx.send_data(Bytes::new(), true)?;
                     break;
                 }
-                let mut data = Bytes::copy_from_slice(&buf[..n]);
                 while !data.is_empty() {
                     tx.reserve_capacity(data.len());
                     let n = futures::future::poll_fn(|cx| tx.poll_capacity(cx))
@@ -137,14 +166,14 @@ macro_rules! pipe {
                     Ok::<_, anyhow::Error>(())
                 };
                 let output = async {
-                    let mut buf = vec![0; 65536];
+                    let mut buf = BytesMut::new();
                     loop {
-                        let n = r.read(&mut buf).await?;
-                        if n == 0 {
+                        let data = next_chunk(&mut r, &mut buf).await?;
+                        if data.is_empty() {
                             tx.finish().await?;
                             break;
                         }
-                        tx.send_data(Bytes::copy_from_slice(&buf[..n])).await?;
+                        tx.send_data(data).await?;
                     }
                     Ok::<_, anyhow::Error>(())
                 };
@@ -306,10 +335,40 @@ pub async fn registration(addr: &str, host: &str, token: &str) -> Result<Stream>
         .await
 }
 #[derive(Default)]
-pub struct Pool(Mutex<Option<Arc<Session>>>);
+pub struct Pool(Mutex<PoolState>);
+
+#[derive(Default)]
+struct PoolState {
+    session: Option<Arc<Session>>,
+    retry_h3: Option<tokio::time::Instant>,
+}
+impl PoolState {
+    fn use_h2(&self, transport: &str) -> bool {
+        transport == "h2"
+            || (transport == "https"
+                && self
+                    .retry_h3
+                    .is_some_and(|until| until > tokio::time::Instant::now()))
+    }
+}
+#[tokio::test]
+async fn cooldown_only_affects_auto_transport_until_network_change() {
+    let pool = Pool::default();
+    {
+        let mut state = pool.0.lock().await;
+        state.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+        assert!(state.use_h2("https"));
+        assert!(!state.use_h2("h3"));
+        state.retry_h3 = Some(tokio::time::Instant::now());
+        assert!(!state.use_h2("https"));
+        state.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+    }
+    pool.clear().await;
+    assert!(!pool.0.lock().await.use_h2("https"));
+}
 impl Pool {
     pub async fn clear(&self) {
-        self.0.lock().await.take();
+        *self.0.lock().await = PoolState::default();
     }
     async fn session(
         &self,
@@ -318,10 +377,10 @@ impl Pool {
         tls: Arc<rustls::ClientConfig>,
     ) -> Result<Arc<Session>> {
         let mut cache = self.0.lock().await;
-        if let Some(s) = cache.as_ref().filter(|s| !s.task.is_finished()) {
+        if let Some(s) = cache.session.as_ref().filter(|s| !s.task.is_finished()) {
             return Ok(s.clone());
         }
-        let session = if node.transport == "h2" {
+        let session = if cache.use_h2(&node.transport) {
             h2_connect(&node.addr, &node.server_name).await?
         } else {
             match h3_connect(node, settings).await {
@@ -331,6 +390,7 @@ impl Pool {
                         && e.downcast_ref::<std::io::Error>()
                             .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
                 {
+                    cache.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
                     h2_connect(&node.addr, &node.server_name).await?
                 }
                 Err(e) => return Err(e),
@@ -351,7 +411,7 @@ impl Pool {
         }
         auth.shutdown().await?;
         let s = Arc::new(session);
-        *cache = Some(s.clone());
+        cache.session = Some(s.clone());
         Ok(s)
     }
     pub async fn probe(
@@ -379,7 +439,14 @@ impl Pool {
         }
         .await;
         if result.is_err() && session.task.is_finished() {
-            self.clear().await;
+            let mut cache = self.0.lock().await;
+            if cache
+                .session
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, &session))
+            {
+                cache.session = None;
+            }
         }
         result
     }

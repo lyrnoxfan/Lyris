@@ -466,7 +466,9 @@ async fn udp_loop(
     loop {
         tokio::select! {
             Some(done) = tasks.join_next() => {
-                if let Ok(key) = done {
+                if let Ok(key) = done
+                    && senders.get(&key).is_some_and(mpsc::Sender::is_closed)
+                {
                     senders.remove(&key);
                 }
             }
@@ -480,6 +482,10 @@ async fn udp_loop(
                 };
                 let payload = &buf[hdr_len..n];
                 let key = (from, hdr.src, hdr.dst);
+                // A previous DNS worker may have expired before join_next wins.
+                if senders.get(&key).is_some_and(mpsc::Sender::is_closed) {
+                    senders.remove(&key);
+                }
                 if !senders.contains_key(&key) {
                     if senders.len() >= 1024 {
                         continue;

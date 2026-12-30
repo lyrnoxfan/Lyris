@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.3.8：处理 Root 同端口 DNS 阻塞、过期 UDP 会话与 HTTP/3 超时重试，测速跟随当前性能预设。
 - 0.3.7：处理 Root 归属查询阻塞、切网 DNS 缓存和多地址 TCP 连接，优化 VPN UDP 转发及 Android 批量测速。
 - 0.3.6：修正 Root DNS 连接占用并添加端口轮换回归测试，优化 TUN 读写和节点延迟采样。
 - 0.3.5：调整全局 TPROXY DNS、VPN 调度和 Cloudflare 测速。手机实际连通性与吞吐待复测。

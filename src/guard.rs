@@ -299,20 +299,7 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
     );
     match (origin.udp, t.port) {
         (false, 53) => app.dns_tcp(Box::new(local)).await,
-        (true, 53) => loop {
-            // Datagram boundaries are explicit. One malformed query must
-            // not discard an unrelated, valid query queued on the same socket.
-            // Both drivers keep a permit per source port. Android resolvers
-            // rotate ports rapidly. Expire only between queries, never while
-            // the upstream is working or a reply is being written.
-            let Ok(q) = timeout(Duration::from_secs(1), wire::read(&mut local, 65507)).await else {
-                return Ok(());
-            };
-            let q = q?;
-            if let Ok(Ok(answer)) = timeout(SETUP * 2, app.dns.query_udp(&q)).await {
-                wire::write(&mut local, &answer).await?;
-            }
-        },
+        (true, 53) => dns_datagrams(local, &app.dns).await,
         (false, _) => {
             let (up, live) = timeout(SETUP * 2, app.tcp(t, "tproxy", origin.uid)).await??;
             server::transfer(Box::new(local), up, &live).await
@@ -338,4 +325,59 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
             }
         }
     }
+}
+
+// One socket can carry unrelated A, AAAA and HTTPS questions. Read frames
+// in a separate task so a completed answer never cancels a partial read.
+async fn dns_datagrams(local: UnixStream, dns: &lyris::dns::Dns) -> Result<()> {
+    use futures::{StreamExt, stream::FuturesUnordered};
+    let mut channel = Packet::framed(Box::new(local));
+    let mut scratch = Vec::new();
+    let mut pending = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            q = channel.recv_owned(&mut scratch, 4096), if pending.len() < 8 => {
+                let q = q?;
+                if !(12..=4096).contains(&q.len()) { continue; }
+                pending.push(async move { timeout(SETUP * 2, dns.query_udp(&q)).await });
+            }
+            Some(result) = pending.next(), if !pending.is_empty() => {
+                if let Ok(Ok(answer)) = result {
+                    channel.send(&answer).await?;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)), if pending.is_empty() => return Ok(()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn slow_dns_does_not_block_next_question() -> Result<()> {
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let config = serde_json::json!({
+        "servers":[{"tag":"local","address":format!("udp://{}",upstream.local_addr()?)}],
+        "fake_ip":{}, "rules":[{"suffix":"slow.test","fake_ip":false}]
+    });
+    let dns = lyris::dns::Dns::new(serde_json::from_value(config)?)?;
+    let (mut client, guard) = UnixStream::pair()?;
+    let task = tokio::spawn(async move { dns_datagrams(guard, &dns).await });
+    let check = async {
+        let mut req = *b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04slow\x04test\x00\x00\x01\x00\x01";
+        wire::write(&mut client, &req).await?;
+        let mut packet = [0; 512];
+        let (n, src) = upstream.recv_from(&mut packet).await?;
+        req[1] = 2;
+        req[13..17].copy_from_slice(b"fast");
+        wire::write(&mut client, &req).await?;
+        let first = wire::read(&mut client, 4096).await?;
+        assert_eq!(&first[..2], &[0, 2]);
+        assert_eq!(first[7], 1);
+        packet[2] |= 0x80;
+        upstream.send_to(&packet[..n], src).await?;
+        assert_eq!(&wire::read(&mut client, 4096).await?[..2], &[0, 1]);
+        Ok::<_, anyhow::Error>(())
+    };
+    let result = timeout(Duration::from_secs(2), check).await;
+    task.abort();
+    result?
 }
