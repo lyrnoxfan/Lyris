@@ -1,0 +1,241 @@
+mod client;
+mod config;
+mod guard;
+mod identity;
+mod inbound;
+mod server;
+mod stats;
+mod tunnel;
+mod wire;
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use lyris::{dns, fec, router};
+use serde_json::json;
+use std::{io::Read, path::PathBuf};
+use tokio::time::timeout;
+
+#[derive(Parser)]
+#[command(version, about = "Lyris authenticated proxy and administration")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Initialize a new authority and server directory.
+    Init {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "0.0.0.0:4433")]
+        listen: String,
+        #[arg(long)]
+        addr: String,
+        #[arg(long)]
+        server_name: String,
+        #[arg(long)]
+        allow_private: bool,
+    },
+    /// Provision, rotate or revoke an individual identity.
+    Users {
+        #[arg(value_parser=["add","invite","rotate","revoke","list"])]
+        action: String,
+        user: Option<String>,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Export a sensitive device profile. Treat the URI like a password.
+    Node {
+        file: String,
+        #[arg(long)]
+        qr: Option<PathBuf>,
+    },
+    /// Read a one-time invite from stdin and emit the new device JSON to stdout.
+    Enroll {
+        file: String,
+    },
+    Server {
+        file: String,
+    },
+    Client {
+        file: String,
+    },
+    Check {
+        file: String,
+        #[arg(long)]
+        server: bool,
+    },
+    Status {
+        socket: String,
+    },
+    Stop {
+        socket: String,
+    },
+    Network {
+        socket: String,
+    },
+    Reload {
+        socket: String,
+    },
+    Probe {
+        file: String,
+    },
+    Route {
+        file: String,
+        host: String,
+        port: u16,
+        network: String,
+        #[arg(long)]
+        uid: Option<u32>,
+        #[arg(long)]
+        package: Option<String>,
+        #[arg(long, default_value = "mixed")]
+        inbound: String,
+    },
+    Dns {
+        file: String,
+        host: String,
+    },
+    Guard(guard::Options),
+    Recover {
+        uid: u32,
+    },
+    #[command(hide = true)]
+    Watch {
+        uid: u32,
+    },
+}
+pub async fn shutdown() {
+    let mut term =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+    tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+}
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<()> {
+    lyris::crypto_provider()
+        .as_ref()
+        .clone()
+        .install_default()
+        .ok();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "lyris=info".into()),
+        )
+        .init();
+    let args = Cli::parse();
+    match args.cmd {
+        Command::Init {
+            dir,
+            listen,
+            addr,
+            server_name,
+            allow_private,
+        } => identity::init(&dir, listen, addr, server_name, allow_private)?,
+        Command::Users { action, user, dir } => {
+            if action == "list" {
+                let entries: identity::Users =
+                    config::read(dir.join("users.json").to_str().context("path")?)?;
+                for u in entries.keys() {
+                    println!("{u}");
+                }
+            } else {
+                identity::manage(&action, &user.context("user required")?, &dir)?;
+            }
+        }
+        Command::Node { file, qr } => {
+            let cfg: config::Client = config::read(&file)?;
+            ensure!(cfg.nodes.len() == 1, "expected one node");
+            let uri = format!(
+                "lyris://v1/{}",
+                identity::encode(serde_json::to_vec(&cfg.nodes[0])?)
+            );
+            if let Some(out) = qr {
+                use std::{io::Write, os::unix::fs::OpenOptionsExt};
+                let svg = qrcode::QrCode::with_error_correction_level(&uri, qrcode::EcLevel::L)?
+                    .render::<qrcode::render::svg::Color>()
+                    .build();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(out)?
+                    .write_all(svg.as_bytes())?;
+            } else {
+                println!("{uri}");
+            }
+        }
+        Command::Enroll { file } => {
+            ensure!(file == "-", "read secret from stdin using -");
+            let mut uri = String::new();
+            std::io::stdin().take(8193).read_to_string(&mut uri)?;
+            ensure!(uri.len() <= 8192, "oversized invite");
+            let n = timeout(tunnel::SETUP, tunnel::enroll(uri.trim())).await??;
+            println!("{}", serde_json::to_string(&n)?);
+        }
+        Command::Server { file } => server::run(&file).await?,
+        Command::Client { file } => client::run(&file).await?,
+        Command::Check {
+            file,
+            server: is_server,
+        } => {
+            if is_server {
+                server::check(config::read(&file)?)?
+            } else {
+                client::App::new(config::read(&file)?, stats::Stats::new())?;
+            }
+            println!("OK");
+        }
+        Command::Status { socket } => client::control(&socket, "status").await?,
+        Command::Stop { socket } => client::control(&socket, "stop").await?,
+        Command::Reload { socket } => client::control(&socket, "reload").await?,
+        Command::Network { socket } => client::control(&socket, "network").await?,
+        Command::Probe { file } => {
+            let p = tunnel::Peer::new(
+                config::read(&file)?,
+                fec::Settings::new("auto", None)?,
+                stats::Stats::new(),
+            )?;
+            let start = std::time::Instant::now();
+            timeout(tunnel::SETUP, p.probe()).await??;
+            println!("{}", json!({"rtt_ms":start.elapsed().as_millis()}));
+        }
+        Command::Route {
+            file,
+            host,
+            port,
+            network,
+            uid,
+            package,
+            inbound,
+        } => {
+            let c: config::Client = config::read(&file)?;
+            let (r, _) = c.validate()?;
+            let flow = router::Flow {
+                host: &host,
+                port,
+                network: &network,
+                inbound: &inbound,
+                uid,
+                package: package.as_deref(),
+            };
+            let d = r.explain(&flow);
+            let app = client::App::new(c, stats::Stats::new())?;
+            let mut v = serde_json::to_value(&d)?;
+            v["dns"] = serde_json::to_value(app.dns.explain(&host))?;
+            println!("{v}");
+        }
+        Command::Dns { file, host } => {
+            let a = client::App::new(config::read(&file)?, stats::Stats::new())?;
+            println!(
+                "{}",
+                json!({"answers":a.dns.resolve(&host).await?,"route":a.dns.explain(&host)})
+            );
+        }
+        Command::Guard(options) => guard::run(options).await?,
+        Command::Recover { uid } => guard::recover(uid)?,
+        Command::Watch { uid } => guard::watch(uid)?,
+    }
+    Ok(())
+}

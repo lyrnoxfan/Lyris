@@ -1,0 +1,467 @@
+use crate::{
+    config::{self, Server},
+    identity::{self, Users},
+    stats::Stats,
+    tunnel::{IDLE, Mux, Packet, Peer, SETUP},
+    wire::{self, Reply, Request, Stream, Target},
+};
+use anyhow::{Context, Result, bail, ensure};
+use lyris::{dns::Dns, fec::Settings};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{self, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Mutex, Semaphore},
+    time::{Instant, timeout},
+};
+
+fn public(a: IpAddr) -> bool {
+    match a.to_canonical() {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            !(a == 0
+                || a == 10
+                || a == 127
+                || a >= 224
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..32).contains(&b))
+                || (a == 192 && (b == 168 || b == 0 || (b == 88 && c == 99)))
+                || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                || (a == 203 && b == 0 && c == 113)
+                || v.octets() == [168, 63, 129, 16])
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            (s[0] & 0xe000) == 0x2000
+                && s[0] != 0x2002
+                && !(s[0] == 0x2001 && (s[1] < 0x200 || s[1] == 0xdb8))
+        }
+    }
+}
+struct Budget {
+    rate: u64,
+    next: Mutex<Instant>,
+}
+impl Budget {
+    async fn take(&self, n: usize) {
+        if self.rate == 0 {
+            return;
+        }
+        let start = {
+            let mut next = self.next.lock().await;
+            let start = (*next).max(Instant::now());
+            *next = start + Duration::from_secs_f64(n as f64 / self.rate as f64);
+            start
+        };
+        tokio::time::sleep_until(start).await
+    }
+}
+async fn pump(
+    mut src: impl io::AsyncRead + Unpin,
+    mut dst: impl io::AsyncWrite + Unpin,
+    total: &AtomicU64,
+    budget: Option<&Budget>,
+) -> Result<()> {
+    let mut buf = vec![0; 16384];
+    loop {
+        let n = src.read(&mut buf).await?;
+        if n == 0 {
+            dst.shutdown().await?;
+            return Ok(());
+        }
+        if let Some(b) = budget {
+            b.take(n).await;
+        }
+        dst.write_all(&buf[..n]).await?;
+        total.fetch_add(n as u64, Relaxed);
+    }
+}
+async fn copy(a: Stream, b: Stream, stats: &Stats, budget: Option<&Budget>) -> Result<()> {
+    let (ar, aw) = io::split(a);
+    let (br, bw) = io::split(b);
+    tokio::try_join!(
+        pump(ar, bw, &stats.tx, budget),
+        pump(br, aw, &stats.rx, budget)
+    )?;
+    Ok(())
+}
+pub async fn transfer(a: Stream, b: Stream, stats: &Stats) -> Result<()> {
+    copy(a, b, stats, None).await
+}
+
+struct Account {
+    stats: Arc<Stats>,
+    budget: Budget,
+    slots: Arc<Semaphore>,
+}
+struct Service {
+    cfg: Server,
+    settings: Settings,
+    next: Option<Peer>,
+    dns: Dns,
+    accounts: HashMap<String, Arc<Account>>,
+    flows: Arc<Semaphore>,
+}
+impl Service {
+    fn load(cfg: Server) -> Result<Self> {
+        ensure!((1..=65536).contains(&cfg.max_connections), "invalid limit");
+        let users: Users = config::read(&cfg.users)?;
+        let settings = Settings::new(&cfg.preset, cfg.custom.clone())?;
+        let next = cfg
+            .next
+            .clone()
+            .map(|n| Peer::new(n, settings.clone(), Stats::new()))
+            .transpose()?;
+        let mut accounts = HashMap::new();
+        for (_, fingerprint) in users {
+            ensure!(
+                identity::decode(&fingerprint)?.len() == 32,
+                "invalid fingerprint"
+            );
+            accounts.insert(
+                fingerprint,
+                Arc::new(Account {
+                    stats: Stats::new(),
+                    budget: Budget {
+                        rate: cfg.bytes_per_second,
+                        next: Mutex::new(Instant::now()),
+                    },
+                    slots: Arc::new(Semaphore::new(cfg.max_connections.min(128))),
+                }),
+            );
+        }
+        ensure!(cfg.dns.fake_ip.is_none() && cfg.dns.servers.iter().all(|up|!up.address.starts_with("lyris://")), "server requires real resolution");
+        let dns = Dns::new(cfg.dns.clone())?;
+        Ok(Self {
+            flows: Arc::new(Semaphore::new(cfg.max_connections)),
+            cfg,
+            settings,
+            next,
+            dns,
+            accounts,
+        })
+    }
+    fn auth(&self, certs: &[rustls::pki_types::CertificateDer<'_>]) -> Result<Arc<Account>> {
+        self.accounts
+            .get(&identity::digest(
+                certs.first().context("missing certificate")?,
+            ))
+            .cloned()
+            .context("unauthorized")
+    }
+    async fn resolve(&self, t: &Target) -> Result<Vec<SocketAddr>> {
+        let ips = if let Ok(ip) = t.host.parse() {
+            vec![ip]
+        } else {
+            self.dns.resolve(&t.host).await?
+        };
+        ensure!(
+            !ips.is_empty() && ips.iter().all(|ip| self.cfg.allow_private || public(*ip)),
+            "restricted destination"
+        );
+        Ok(ips
+            .into_iter()
+            .take(8)
+            .map(|ip| SocketAddr::new(ip, t.port))
+            .collect())
+    }
+    async fn tcp(&self, t: Target, hops: u8) -> Result<Stream> {
+        let t = Target::new(t.host, t.port)?;
+        if let Some(n) = &self.next {
+            return n.tcp(t, hops + 1).await;
+        }
+        let addrs = self.resolve(&t).await?;
+        let s = TcpStream::connect(addrs.as_slice()).await?;
+        s.set_nodelay(true)?;
+        Ok(Box::new(s))
+    }
+    async fn udp(&self, t: Target, hops: u8) -> Result<Packet> {
+        let t = Target::new(t.host, t.port)?;
+        if let Some(n) = &self.next {
+            return n.udp(t, hops + 1).await;
+        }
+        Packet::direct(self.resolve(&t).await?[0]).await
+    }
+    async fn process(
+        &self,
+        mut s: Stream,
+        mux: Option<Arc<Mux>>,
+        account: Arc<Account>,
+    ) -> Result<()> {
+        let _limit = self.flows.clone().try_acquire_owned()?;
+        let _user = account.slots.clone().try_acquire_owned()?;
+        let req = timeout(SETUP, wire::get::<Request>(&mut s)).await??;
+        let ok = Reply {
+            code: 0,
+            datagram: mux.is_some(),
+        };
+        match req {
+            Request::Hello {
+                version: 1,
+                datagram: true,
+            } if mux.is_some() => wire::send(&mut s, &ok).await,
+            Request::Tcp { target, hops } if hops < 8 => {
+                let upstream = timeout(SETUP, self.tcp(target, hops)).await?;
+                let Ok(remote) = upstream else {
+                    return wire::send(
+                        &mut s,
+                        &Reply {
+                            code: 3,
+                            datagram: false,
+                        },
+                    )
+                    .await;
+                };
+                wire::send(&mut s, &ok).await?;
+                copy(s, remote, &account.stats, Some(&account.budget)).await
+            }
+            Request::Dns { hops } if hops < 8 => {
+                wire::send(&mut s, &ok).await?;
+                let data = timeout(SETUP, wire::read(&mut s, 65535)).await??;
+                let response = timeout(SETUP, async {
+                    if let Some(n) = &self.next {
+                        n.dns(&data, hops + 1).await
+                    } else {
+                        self.dns.query(&data).await
+                    }
+                })
+                .await??;
+                wire::write(&mut s, &response).await
+            }
+            Request::Udp { target, hops, id } if hops < 8 => {
+                let Ok(mut upstream) = timeout(SETUP, self.udp(target, hops)).await? else {
+                    return wire::send(
+                        &mut s,
+                        &Reply {
+                            code: 3,
+                            datagram: false,
+                        },
+                    )
+                    .await;
+                };
+                wire::send(&mut s, &ok).await?;
+                let mut client = if let Some(m) = mux {
+                    m.associate(id, s)?
+                } else {
+                    Packet::framed(s)
+                };
+                let (mut a, mut b) = (vec![0; 65535], vec![0; 65535]);
+                loop {
+                    tokio::select! {
+                    n=client.recv(&mut a)=>{let n=n?;account.budget.take(n).await;upstream.send(&a[..n]).await?;account.stats.tx.fetch_add(n as u64,Relaxed);},
+                    n=upstream.recv(&mut b)=>{let n=n?;account.budget.take(n).await;client.send(&b[..n]).await?;account.stats.rx.fetch_add(n as u64,Relaxed);},
+                    _=tokio::time::sleep(IDLE)=>break,
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                wire::send(
+                    &mut s,
+                    &Reply {
+                        code: 2,
+                        datagram: false,
+                    },
+                )
+                .await
+            }
+        }
+    }
+}
+async fn handshake(s: &mut Stream, dg: bool) -> Result<()> {
+    let req: Request = wire::get(s).await?;
+    ensure!(
+        matches!(req,Request::Hello{version:1,datagram} if datagram==dg),
+        "bad HELLO"
+    );
+    wire::send(
+        s,
+        &Reply {
+            code: 0,
+            datagram: dg,
+        },
+    )
+    .await
+}
+async fn quic_session(inc: quinn::Incoming, svc: Arc<Service>) -> Result<()> {
+    let (c, acct) = timeout(SETUP, async {
+        let c = inc.await?;
+        let certs = c
+            .peer_identity()
+            .context("identity")?
+            .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+            .map_err(|_| anyhow::anyhow!("identity"))?;
+        let acct = svc.auth(&certs)?;
+        ensure!(c.max_datagram_size().is_some(), "DATAGRAM unavailable");
+        let (w, r) = c.accept_bi().await?;
+        let mut s: Stream = Box::new(io::join(r, w));
+        handshake(&mut s, true).await?;
+        Ok::<_, anyhow::Error>((c, acct))
+    })
+    .await??;
+    let mux = Mux::new(c.clone(), svc.settings.clone(), acct.stats.clone(), None);
+    // A revoked connection cancels its streams too, including idle associations.
+    let mut streams=tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_)=streams.join_next()=>{},
+            incoming=c.accept_bi()=>{
+                let Ok((w,r))=incoming else{break};
+                let (mux,svc,acct)=(mux.clone(),svc.clone(),acct.clone());
+                streams.spawn(async move{
+                    if svc.process(Box::new(io::join(r,w)),Some(mux),acct).await.is_err(){
+                        tracing::debug!("stream closed");
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+async fn tls_session(
+    sock: TcpStream,
+    svc: Arc<Service>,
+    main: Arc<rustls::ServerConfig>,
+    enroll: Arc<rustls::ServerConfig>,
+) -> Result<()> {
+    let (s, acct) = timeout(SETUP, async {
+        let inc = tokio_rustls::LazyConfigAcceptor::new(Default::default(), sock).await?;
+        let registering = inc
+            .client_hello()
+            .alpn()
+            .is_some_and(|mut a| a.any(|p| p == identity::ENROLL));
+        let mut tls = inc
+            .into_stream(if registering { enroll } else { main })
+            .await?;
+        if registering {
+            let dir = svc.cfg.invites.as_deref().context("enrollment off")?;
+            let token = wire::read(&mut tls, 64).await?;
+            let node = identity::redeem(dir, std::str::from_utf8(&token)?)?;
+            ensure!(
+                svc.accounts
+                    .contains_key(&identity::digest(identity::decode(&node.cert)?)),
+                "inactive grant"
+            );
+            wire::send(&mut tls, &node).await?;
+            tls.shutdown().await?;
+            return Ok::<_, anyhow::Error>((None, None));
+        }
+        ensure!(
+            tls.get_ref().1.alpn_protocol() == Some(identity::ALPN),
+            "ALPN"
+        );
+        let acct = svc.auth(
+            tls.get_ref()
+                .1
+                .peer_certificates()
+                .context("missing identity")?,
+        )?;
+        let mut s: Stream = Box::new(tls);
+        handshake(&mut s, false).await?;
+        Ok((Some(s), Some(acct)))
+    })
+    .await??;
+    if let (Some(s), Some(acct)) = (s, acct) {
+        svc.process(s, None, acct).await?;
+    }
+    Ok(())
+}
+fn tls_configs(
+    s: &Service,
+) -> Result<(
+    quinn::ServerConfig,
+    Arc<rustls::ServerConfig>,
+    Arc<rustls::ServerConfig>,
+)> {
+    let main = Arc::new(identity::server_tls(&s.cfg, false)?);
+    let enroll = Arc::new(identity::server_tls(&s.cfg, true)?);
+    let mut qc = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(main.clone())?,
+    ));
+    let mut t = quinn::TransportConfig::default();
+    s.settings.apply(&mut t);
+    t.max_concurrent_uni_streams(0u8.into());
+    qc.transport_config(Arc::new(t));
+    Ok((qc, main, enroll))
+}
+pub fn check(c: Server) -> Result<()> {
+    let s = Service::load(c)?;
+    tls_configs(&s)?;
+    Ok(())
+}
+pub async fn run(file: &str) -> Result<()> {
+    let mut svc = Arc::new(Service::load(config::read(file)?)?);
+    let (qc, mut main, mut enroll) = tls_configs(&svc)?;
+    let addr = svc.cfg.listen.parse()?;
+    let listener = TcpListener::bind(addr).await?;
+    let ep = quinn::Endpoint::server(qc, addr)?;
+    let limits = Arc::new(Semaphore::new(svc.cfg.max_connections));
+    let mut reload = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut report = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
+    let mut tasks = tokio::task::JoinSet::new();
+    tracing::info!(%addr,"server ready");
+    let stop = crate::shutdown();
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+        _=&mut stop=>break,
+        Some(_)=tasks.join_next()=>{},
+        _=report.recv()=>{for a in svc.accounts.values(){tracing::info!(stats=%a.stats.snapshot(),"account totals");}},
+        _=reload.recv()=>{
+        let next=(||->Result<_>{let s=Service::load(config::read(file)?)?;ensure!(s.cfg.listen==svc.cfg.listen&&s.cfg.max_connections==svc.cfg.max_connections,"restart required");let c=tls_configs(&s)?;Ok((s,c))})();
+        match next{Ok((s,(q,m,e)))=>{
+        let revoked=svc.accounts.keys().any(|k|!s.accounts.contains_key(k));
+        ep.set_server_config(Some(q));main=m;enroll=e;svc=Arc::new(s);
+        if revoked{tasks.abort_all();}
+        tracing::info!("configuration replaced");
+        },Err(_)=>tracing::warn!("reload rejected")}
+        },
+        incoming=ep.accept()=>{
+        let Some(inc)=incoming else{bail!("listener closed")};let Ok(slot)=limits.clone().try_acquire_owned() else{inc.refuse();continue};
+        let service=svc.clone();tasks.spawn(async move{let _slot=slot;if quic_session(inc,service).await.is_err(){tracing::debug!("QUIC session ended");}});
+        },
+        accepted=listener.accept()=>{
+        let (sock,_)=accepted?;let Ok(slot)=limits.clone().try_acquire_owned()else{continue};
+        let (s,m,e)=(svc.clone(),main.clone(),enroll.clone());tasks.spawn(async move{let _slot=slot;if tls_session(sock,s,m,e).await.is_err(){tracing::debug!("TCP session ended");}});
+        }
+        }
+    }
+    ep.close(0u32.into(), b"shutdown");
+    let _ = timeout(Duration::from_secs(3), async {
+        while tasks.join_next().await.is_some() {}
+        ep.wait_idle().await;
+    })
+    .await;
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restrict() {
+        for ip in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "::ffff:192.168.0.2",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "100.100.100.200",
+            "168.63.129.16",
+            "64:ff9b::a00:1",
+        ] {
+            assert!(!public(ip.parse().unwrap()));
+        }
+        assert!(public("1.1.1.1".parse().unwrap()));
+        assert!(public("2606:4700:4700::1111".parse().unwrap()));
+    }
+}

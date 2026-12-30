@@ -1,0 +1,345 @@
+use crate::{
+    config::{self, Client},
+    guard, inbound,
+    stats::{Live, Stats},
+    tunnel::{IDLE, Packet, Peer, SETUP},
+    wire::{Stream, Target},
+};
+use anyhow::{Context, Result, bail, ensure};
+use lyris::{
+    dns::{Dns, DnsConfig, DnsRelay},
+    router::{Flow, Router},
+};
+use std::{
+    fs,
+    net::SocketAddr,
+    os::unix::fs::{FileTypeExt, PermissionsExt},
+    path::Path,
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream},
+    sync::{Semaphore, watch},
+    time::timeout,
+};
+
+struct Pool(Vec<Peer>);
+impl Pool {
+    fn candidates<'a>(&'a self, via: &'a str) -> impl Iterator<Item = &'a Peer> {
+        self.0
+            .iter()
+            .filter(move |p| via == "proxy" || via == p.node.name)
+    }
+}
+#[async_trait::async_trait]
+impl DnsRelay for Pool {
+    async fn exchange(&self, via: &str, wire: &[u8]) -> Result<Vec<u8>> {
+        for n in self.candidates(via) {
+            if let Ok(Ok(res)) = timeout(SETUP, n.dns(wire, 0)).await {
+                return Ok(res);
+            }
+        }
+        bail!("no DNS route")
+    }
+}
+pub struct App {
+    pub cfg: Client,
+    pub dns: Dns,
+    pub router: Router,
+    pool: Arc<Pool>,
+    pub stats: Arc<Stats>,
+    pub limit: Arc<Semaphore>,
+}
+impl App {
+    pub fn new(cfg: Client, stats: Arc<Stats>) -> Result<Arc<Self>> {
+        let (router, settings) = cfg.validate()?;
+        let mut peers = vec![];
+        for n in &cfg.nodes {
+            peers.push(Peer::new(n.clone(), settings.clone(), stats.clone())?);
+        }
+        for r in &cfg.rules {
+            ensure!(
+                matches!(r.outbound.as_str(), "block" | "proxy" | "direct")
+                    || cfg.upstreams.contains_key(&r.outbound)
+                    || cfg.nodes.iter().any(|n| n.name == r.outbound),
+                "unknown outbound"
+            );
+        }
+        let pool = Arc::new(Pool(peers));
+        let mut dns_cfg = cfg.dns.clone().unwrap_or_else(|| {
+            if cfg.mode == "direct" {
+                DnsConfig::default()
+            } else {
+                DnsConfig::tunnel()
+            }
+        });
+        if cfg.mode != "direct" && dns_cfg.servers.is_empty() {
+            dns_cfg.servers = DnsConfig::tunnel().servers;
+        }
+        for upstream in &dns_cfg.servers {
+            if let Some(via)=upstream.address.strip_prefix("lyris://") {
+                ensure!((via=="proxy"&&!cfg.nodes.is_empty())||cfg.nodes.iter().any(|n|n.name==via), "unknown DNS outbound");
+            }
+        }
+        let dns = Dns::new(dns_cfg)?.with_relay(pool.clone());
+        if let Some(addr) = &cfg.dns_listen {
+            dns.check_listener(addr.parse()?)?;
+        }
+        let limit = Arc::new(Semaphore::new(cfg.max_connections));
+        Ok(Arc::new(Self {
+            cfg,
+            dns,
+            router,
+            pool,
+            stats,
+            limit,
+        }))
+    }
+    pub async fn changed(&self) {
+        self.dns.network_changed();
+        for p in &self.pool.0 {
+            p.changed().await;
+        }
+    }
+    fn route(
+        &self,
+        mut t: Target,
+        network: &str,
+        inbound: &str,
+        uid: Option<u32>,
+    ) -> Result<(Target, String, Live)> {
+        if let Ok(ip) = t.host.parse()
+            && let Some(domain) = self.dns.reverse(ip)?
+        {
+            t = Target::new(domain, t.port)?;
+        }
+        let decision = self.router.explain(&Flow {
+            host: &t.host,
+            port: t.port,
+            network,
+            inbound,
+            uid,
+            package: uid.and_then(|id| self.cfg.packages.get(&id).map(String::as_str)),
+        });
+        let out = decision.outbound;
+        ensure!(out != "block", "blocked");
+        let live = self
+            .stats
+            .track(t.authority(), network, &out, decision.rule_index);
+        Ok((t, out, live))
+    }
+    async fn direct(&self, t: &Target) -> Result<Vec<SocketAddr>> {
+        let ips = if let Ok(ip) = t.host.parse() {
+            vec![ip]
+        } else {
+            self.dns.resolve(&t.host).await?
+        };
+        ensure!(!ips.is_empty(), "no address");
+        Ok(ips
+            .into_iter()
+            .take(8)
+            .map(|ip| SocketAddr::new(ip, t.port))
+            .collect())
+    }
+    pub async fn tcp(&self, t: Target, inbound: &str, uid: Option<u32>) -> Result<(Stream, Live)> {
+        let (t, via, live) = self.route(t, "tcp", inbound, uid)?;
+        if via == "direct" {
+            let addrs = self.direct(&t).await?;
+            let sock = TcpStream::connect(addrs.as_slice()).await?;
+            sock.set_nodelay(true)?;
+            return Ok((Box::new(sock), live));
+        }
+        if let Some(up) = self.cfg.upstreams.get(&via) {
+            return Ok((inbound::upstream_tcp(up, &t).await?, live));
+        }
+        for p in self.pool.candidates(&via) {
+            if let Ok(Ok(stream)) = timeout(SETUP, p.tcp(t.clone(), 0)).await {
+                return Ok((stream, live));
+            }
+        }
+        bail!("no TCP route")
+    }
+    pub async fn udp(&self, t: Target, inbound: &str, uid: Option<u32>) -> Result<(Packet, Live)> {
+        let (t, via, live) = self.route(t, "udp", inbound, uid)?;
+        if via == "direct" {
+            return Ok((Packet::direct(self.direct(&t).await?[0]).await?, live));
+        }
+        if let Some(up) = self.cfg.upstreams.get(&via) {
+            return Ok((inbound::upstream_udp(up, &t).await?, live));
+        }
+        for p in self.pool.candidates(&via) {
+            if let Ok(Ok(sock)) = timeout(SETUP, p.udp(t.clone(), 0)).await {
+                return Ok((sock, live));
+            }
+        }
+        bail!("no UDP route")
+    }
+    pub async fn dns_tcp(&self, mut conn: Stream) -> Result<()> {
+        loop {
+            let n = timeout(IDLE, conn.read_u16()).await??;
+            let mut packet = vec![0; n as usize];
+            timeout(SETUP, conn.read_exact(&mut packet)).await??;
+            let answer = timeout(SETUP, self.dns.query(&packet)).await??;
+            conn.write_u16(answer.len().try_into()?).await?;
+            conn.write_all(&answer).await?;
+        }
+    }
+}
+pub type State = watch::Receiver<Arc<App>>;
+async fn dns_loop(addr: SocketAddr, state: State) -> Result<()> {
+    let tcp = TcpListener::bind(addr).await?;
+    let udp = Arc::new(UdpSocket::bind(addr).await?);
+    let mut buf = vec![0; 65535];
+    loop {
+        tokio::select! {
+        req=tcp.accept()=>{let (s,_)=req?;let app=state.borrow().clone();let Ok(slot)=app.limit.clone().try_acquire_owned()else{continue};
+        tokio::spawn(async move{let _slot=slot;let _=app.dns_tcp(Box::new(s)).await;});},
+        data=udp.recv_from(&mut buf)=>{let (n,src)=data?;
+        let app=state.borrow().clone();let Ok(slot)=app.limit.clone().try_acquire_owned()else{continue};
+        let(s,q)=(udp.clone(),buf[..n].to_vec());tokio::spawn(async move{let _slot=slot;if let Ok(Ok(res))=timeout(SETUP,app.dns.query_udp(&q)).await{let _=s.send_to(&res,src).await;}});
+        }
+        }
+    }
+}
+pub struct Local(pub UnixListener, String);
+impl Local {
+    pub async fn bind(path: &str) -> Result<Self> {
+        if let Ok(md) = fs::symlink_metadata(path) {
+            ensure!(md.file_type().is_socket(), "control path occupied");
+            let e = UnixStream::connect(path)
+                .await
+                .err()
+                .context("instance already running")?;
+            ensure!(
+                e.kind() == std::io::ErrorKind::ConnectionRefused,
+                "cannot verify control socket"
+            );
+            fs::remove_file(path)?;
+        }
+        let socket = UnixListener::bind(Path::new(path))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(Self(socket, path.to_string()))
+    }
+}
+impl Drop for Local {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.1);
+    }
+}
+pub async fn control(path: &str, cmd: &str) -> Result<()> {
+    let mut s = UnixStream::connect(path).await?;
+    ensure!(
+        s.peer_cred()?.uid() == unsafe { libc::geteuid() },
+        "foreign socket"
+    );
+    s.write_all(format!("{cmd}\n").as_bytes()).await?;
+    let mut body = String::new();
+    s.take(1048576).read_to_string(&mut body).await?;
+    let v: serde_json::Value = serde_json::from_str(&body)?;
+    ensure!(v.get("error").is_none(), "operation rejected");
+    println!("{body}");
+    Ok(())
+}
+pub async fn run(file: &str) -> Result<()> {
+    let stats = Stats::new();
+    let initial = App::new(config::read(file)?, stats.clone())?;
+    let listener = TcpListener::bind(&initial.cfg.listen).await?;
+    let local = Local::bind(&initial.cfg.control).await?;
+    let dns_addr = initial.cfg.dns_listen.clone();
+    let guard_path = initial
+        .cfg
+        .guard
+        .clone()
+        .filter(|_| initial.cfg.transparent);
+    let (sender, state) = watch::channel(initial);
+    let dns = async {
+        if let Some(a) = dns_addr {
+            dns_loop(a.parse()?, state.clone()).await
+        } else {
+            std::future::pending().await
+        }
+    };
+    let root = async {
+        if let Some(a) = guard_path {
+            guard::serve(&a, state.clone()).await
+        } else {
+            std::future::pending().await
+        }
+    };
+    let stop = async {
+        #[cfg(target_os="android")]
+        if file=="-" {
+            // Watch the parent process rather than the short-lived thread spawning it.
+            let parent=unsafe{libc::getppid()};
+            let orphan=async {
+                while parent>1 && unsafe{libc::getppid()}==parent {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            };
+            tokio::select!{_=orphan=>{},_=crate::shutdown()=>{}}
+            return;
+        }
+        crate::shutdown().await;
+    };
+    tokio::pin!(dns, root, stop);
+    let mut workers = tokio::task::JoinSet::new();
+    let reload = || -> Result<()> {
+        ensure!(file != "-", "stdin configuration");
+        let mut app = App::new(config::read(file)?, stats.clone())?;
+        {
+            let current = state.borrow();
+            Arc::get_mut(&mut app)
+                .unwrap()
+                .dns
+                .inherit_leases(&current.dns);
+            ensure!(
+                app.cfg.listen == current.cfg.listen
+                    && app.cfg.control == current.cfg.control
+                    && app.cfg.dns_listen == current.cfg.dns_listen
+                    && app.cfg.guard == current.cfg.guard
+                    && app.cfg.transparent == current.cfg.transparent,
+                "restart required"
+            );
+        }
+        sender.send_replace(app);
+        Ok(())
+    };
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    tracing::info!("client ready");
+    loop {
+        tokio::select! {
+        _=&mut stop=>break,
+        res=&mut root=>return res,
+        res=&mut dns=>return res,
+        _=hup.recv()=>if reload().is_err(){tracing::warn!("reload rejected")},
+        Some(_)=workers.join_next()=>{},
+        request=local.0.accept()=>{
+        let (s,_)=request?;if s.peer_cred()?.uid()!=unsafe{libc::geteuid()}{continue}
+        let mut buf=String::new();let mut reader=BufReader::new(s.take(64));
+        if !matches!(timeout(Duration::from_millis(500),reader.read_line(&mut buf)).await,Ok(Ok(_))){continue;}
+        let mut sock=reader.into_inner().into_inner();
+        let response=match buf.trim(){
+        "status"=>stats.snapshot(),
+        "stop"=>serde_json::json!({"ok":true}),
+        "reload" if reload().is_ok()=>serde_json::json!({"ok":true}),
+        "network"=>{let a=state.borrow().clone();tokio::spawn(async move{a.changed().await;});serde_json::json!({"ok":true})},
+        _=>serde_json::json!({"error":"rejected"})
+        };
+        let _=timeout(Duration::from_millis(500),sock.write_all(format!("{response}\n").as_bytes())).await;
+        if buf.trim()=="stop"{break;}
+        },
+        req=listener.accept()=>{
+        let (s,_)=req?;let app=state.borrow().clone();let Ok(slot)=app.limit.clone().try_acquire_owned()else{continue};
+        workers.spawn(async move{let _slot=slot;if inbound::mixed(s,app).await.is_err(){tracing::debug!("inbound ended");}});
+        }
+        }
+    }
+    stats.transparent.store(false, Relaxed);
+    let _ = timeout(Duration::from_secs(1), async {
+        while workers.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
+}
