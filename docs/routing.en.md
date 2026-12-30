@@ -1,0 +1,44 @@
+# Routing and connection diagnostics
+
+[中文](routing.md) · [DNS](dns.en.md)
+
+The default client mode `proxy` and its alias `global` force proxying. Mode `direct` forces direct connections. Modes `rule` and `rules` apply the first matching entry in array order and default to proxy. Merge this fragment into a configured client profile.
+
+```json
+{
+  "mode":"rule",
+  "packages":{"10234":"org.example.app"},
+  "rules":[
+    {"name":"deny","suffix":"invalid.test","outbound":"block"},
+    {"name":"private addresses","lan":true,"outbound":"direct"},
+    {"name":"local DNS zone","suffix":"home.arpa","outbound":"direct"},
+    {"name":"work app","inbound":"tproxy","package":"org.example.app",
+     "any":[{"port":[443,445]},{"port":8443}],"outbound":"proxy"}
+  ]
+}
+```
+
+- Each top-level rule needs an `outbound` of `proxy`, `direct`, `block`, a configured Lyris node name or an `upstreams` name. Proxy failure does not activate direct dialing. HTTP upstreams support TCP only. The proxy pool tries configured nodes in order. Selecting a specific name pins the candidate.
+- Fields are conjunctive. `all` requires every child to match, nonempty `any` requires at least one, and `not` negates one nested condition. Nested conditions have no outbound. A top-level rule without conditions is a catch-all, so put it last. For an application allowlist, route selected UIDs to proxy and add a direct catch-all. Unknown UIDs also take that path. Use a block catch-all where leaks are unacceptable.
+- Name conditions are `domain`, `suffix` and `keyword`. Use ASCII or IDNA A-labels. Matching ignores case and the terminal root dot. Suffixes respect label boundaries. Address conditions are `ip`, `cidr`, `lan` and `geoip`. IPv4-mapped addresses normalize to IPv4. LAN includes RFC 1918, IPv6 ULA, link-local and loopback. The router makes no DNS queries to test IP conditions on a domain. FakeIP is restored to a domain before matching.
+- `port` accepts 1 through 65535 or an inclusive pair. `network` is `tcp` or `udp`. Client inbounds are `socks5`, `http` and `tproxy`. The default `protocol` is the observed inbound protocol. No TLS inference is made from a port number. The extended `Router::explain_with` API accepts an externally identified protocol and a previous outbound tag `via`. Initial client routing has no previous outbound, so a `via` condition cannot match there.
+- `uid` matches an observed Android UID. `package` uses the client `packages` mapping. Replace the example UID and recheck it after reinstalling an app or changing work profiles. A missing UID cannot satisfy a positive app condition. Packages sharing a UID cannot be distinguished solely by that UID.
+
+## Local data files
+
+Put authorized data files under `rules/` relative to the process working directory. Tags permit ASCII letters, digits, underscores and hyphens. Files are read at configuration load. Symlinks, traversal and unknown fields are rejected. The tree is limited to depth 12 and 32768 predicates. Verify file origins, digests and redistribution rights independently.
+
+| Condition | Data file and format |
+| --- | --- |
+| `"geoip":"US"` | `rules/GeoIP.mmdb` up to 64 MiB. Compares country.iso_code from a Country or City database. |
+| `"geosite":"office"` | `rules/office.txt` up to 8 MiB. One suffix per line, or `domain:example.org`, `full:host.example` and `keyword:internal`. Lines starting with # are comments. |
+| `"rule_set":"work"` | `rules/work.json` up to 4 MiB. A JSON array of conditions matched as alternatives. Logical grouping is allowed. A rule file cannot include other rule files. |
+
+Binary geosite.dat files are unsupported. Validate changes with `lyris check client.json`, then call `lyris reload control.sock` while keeping listener and control endpoints unchanged.
+
+```sh
+lyris route client.json www.example.org 443 tcp --inbound tproxy --uid 10234 --package org.example.app
+lyris route client.json 2001:db8::1 443 udp --inbound socks5
+```
+
+Inspect the zero-based `rule_index`, `reason`, `outbound` and candidate `dns` path. The command evaluates explicit inputs. It cannot infer a live device UID or confirm that dialing succeeded.
