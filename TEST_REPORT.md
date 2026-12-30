@@ -1,4 +1,4 @@
-# 0.3.3 后续验证记录 · Post-0.3.3 checks
+# 0.3.4 验证记录 · Verification record
 
 - `scripts/verify.sh` 全量通过：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、59 项常规 Rust 测试（3 项 opt-in 测试维持忽略）以及全部 Python 集成套件（`e2e`、`web`、`client_chain`、`dns`、`schema`、`quick_install` 与 `scripts/linux/test-install.sh`）均通过。
 - 新增及更新覆盖：Android OEM 宽掩码（`0xffe00000`/`0xfff00000`/`0x3fffffff`/`0xffffffff`）与 `--comment` 规则不误报 `guard_mark` 且优先命中位 29（`0x20000000`）；`bpf2socks` 原生 `flowMetadataToken`（PROXY v2 + TLV `0xe0`）非法令牌拒绝及真实回环 TCP/UDP 转发（`flow_metadata_tcp_and_udp_bridge`）；`pump()` 按需刷新在嵌套 TLS、双跳 1 MiB 回显及 256 次高频 churn 中无阻塞无句柄泄漏；`lyris.sh` 生成的 GitHub 镜像站静态伪装页（9,799 字节，低于 32 KiB 限制）通过 `lyris check` 与 `tests/quick_install.py`。

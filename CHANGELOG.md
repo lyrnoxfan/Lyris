@@ -1,4 +1,4 @@
-# Unreleased
+# 0.3.4
 
 - 彻底修复 Android Root TPROXY 误报“路由标记被占用”：忽略 Android `netd` 与厂商规则中的宽掩码（`>=8` 位，如 `0xffe00000`、`0xfff00000`、`0x3fffffff`、`0xffffffff`）并跳过 `--comment` 注释，将标记候选池扩展到 `21..30` 位并参考 `AsteriskNG` 优先使用高安全位 29/30（`0x20000000` / `0x40000000`）。
 - 重构 Android Root `bpf2socks` 桥接协议与节点解析：参考 `AsteriskNG` / `bpf2socks` 原生协议，从 SOCKS5 + `/proc/net` 属主扫描切换为带每会话 128 位随机 `flowMetadataToken` 校验的 PROXY v2 + TLV `0xe0` 直通桥接（同端口回环 TCP/UDP、完整私有与保留网段绕过、清空附加组）；新增节点域名直连 UDP:53 解析与缓存，消除透明接管下系统 `netd` DNS 死锁导致的测速超高延迟与全网断连。
