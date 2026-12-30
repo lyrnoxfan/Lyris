@@ -78,32 +78,40 @@ pub async fn serve(state: State) -> Result<()> {
         .enable_tcp(true)
         .enable_udp(true)
         .mtu(MTU)
-        .tcp_recv_buffer_size(64 * 1024)
-        .tcp_send_buffer_size(64 * 1024)
-        .stack_buffer_size(256)
-        .tcp_buffer_size(128)
-        .udp_buffer_size(128)
+        .tcp_recv_buffer_size(512 * 1024)
+        .tcp_send_buffer_size(512 * 1024)
+        .stack_buffer_size(1024)
+        .tcp_buffer_size(512)
+        .udp_buffer_size(256)
         .build()?;
     let runner = runner.context("TCP runner")?;
     let (mut stack_in, mut stack_out) = stack.split();
     let mut tcp = tcp.context("missing TCP stack")?;
     let (mut udp_in, mut udp_out) = udp.context("missing UDP stack")?.split();
-    let (tx, mut rx) = mpsc::channel::<UdpMsg>(128);
+    let (tx, mut rx) = mpsc::channel::<UdpMsg>(256);
     socket.write_u8(1).await?;
     drop(socket);
     let input = async {
         let mut buf = [0u8; MTU + 1];
         loop {
-            let n = fd
-                .async_io(Interest::READABLE, |s| {
-                    rustix::io::read(s, &mut buf[..]).map_err(Into::into)
-                })
-                .await?;
-            ensure!(n > 0, "TUN closed");
-            if n > MTU || !valid_packet(&buf[..n]) {
-                continue;
+            let mut guard = fd.readable().await?;
+            let mut fed = 0usize;
+            while fed < 32 {
+                match guard.try_io(|s| rustix::io::read(s, &mut buf[..]).map_err(Into::into)) {
+                    Ok(Ok(0)) => bail!("TUN closed"),
+                    Ok(Ok(n)) => {
+                        if n <= MTU && valid_packet(&buf[..n]) {
+                            stack_in.feed(buf[..n].to_vec()).await?;
+                            fed += 1;
+                        }
+                    }
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_would_block) => break,
+                }
             }
-            stack_in.send(buf[..n].to_vec()).await?;
+            if fed > 0 {
+                stack_in.flush().await?;
+            }
         }
     };
     let output = async {

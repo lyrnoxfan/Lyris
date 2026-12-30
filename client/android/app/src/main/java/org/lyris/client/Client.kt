@@ -198,15 +198,6 @@ private fun duration(s: Long) =
         "restore", "backup" -> BackupPanel(model, sheet == "restore", dismiss)
         "preset", "appearance", "limits", "rules", "upstreams" -> Editor(sheet, p, model, dismiss)
         "driver", "sharing" -> RootOptions(sheet, p, model, state, dismiss)
-        "root" -> Panel("Root · ${p.rootDriver}", dismiss, t("启用", "Enable"), {
-            model.save(completed = dismiss) { it.copy(root = true, vpn = false) }
-        }) {
-            Hint(t("启动时会请求 KernelSU 权限。守护进程独立接管 IPv4、IPv6 的 TCP、UDP 和 DNS。退出应用后仍会运行，请回到首页或使用磁贴停止。",
-                "KernelSU grants the daemon access to intercept TCP, UDP and DNS over IPv4 and IPv6. It continues after the app closes. Stop from Home or the tile."))
-            Hint(t("透明模式关闭本机 SOCKS5、HTTP 和 DNS 入口。",
-                "Transparent mode disables local SOCKS5, HTTP and DNS listeners."))
-            Hint(t("请先关闭其他 VPN。若授权失效或网络异常，在设置中使用紧急恢复。", "Disconnect other VPNs first. Use emergency recovery in Settings if access is lost or networking fails."))
-        }
         "recover" -> Panel(t("紧急恢复", "Emergency recovery"), dismiss, t("恢复", "Recover"), {
             model.recover()
             dismiss()

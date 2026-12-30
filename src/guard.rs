@@ -10,7 +10,7 @@ use crate::{
     tunnel::{IDLE, Packet, SETUP},
     wire::{self, Target},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 pub use daemon::{daemon, validate_daemon_client};
 pub use rules::{recover, watch};
 use serde::{Deserialize, Serialize};
@@ -93,12 +93,13 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     ensure!((1..=2).contains(&response), "guard handshake failed");
     let verify_uid = response == 2 || !opt.include.is_empty() || !opt.exclude.is_empty();
     daemon::stage(b'S')?;
-    let (tcp4, udp4) = if opt.bpf2socks {
+    let (tcp4, udp4, bpf_token) = if opt.bpf2socks {
         ensure!(!verify_uid, "BPF driver has no user routing metadata");
-        (tokio::net::TcpListener::bind("127.0.0.1:0").await?, None)
+        let (t, u) = bridge::bind_loopback_pair()?;
+        (t, Some(u), Some(bridge::generate_token()))
     } else {
         let (t, u) = sockets::listen(false)?;
-        (t, Some(u))
+        (t, Some(u), None)
     };
     let port4 = tcp4.local_addr()?.port();
     let six = if opt.ipv4_only || opt.bpf2socks {
@@ -120,8 +121,9 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     let result = async {
         daemon::stage(b'A')?;
         let helper = if opt.bpf2socks {
+            let token = bpf_token.as_deref().context("missing bridge token")?;
             rules::apply_bpf(&lock)?;
-            Some(bridge::start(&opt, lock.tag(), port4).await?)
+            Some(bridge::start(&opt, lock.tag(), port4, token).await?)
         } else {
             rules::apply(&lock)?;
             None
@@ -131,12 +133,13 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
         let (mut health, network) = session.into_split();
         let limit = Arc::new(Semaphore::new(256));
         let v4 = async {
-            if let Some(child) = helper {
-                return bridge::serve(tcp4, opt.clone(), limit.clone(), child).await;
-            }
             let Some(udp) = udp4 else {
                 bail!("missing socket")
             };
+            if let Some(child) = helper {
+                let token = bpf_token.context("missing bridge token")?;
+                return bridge::serve(tcp4, udp, opt.clone(), limit.clone(), token, child).await;
+            }
             tokio::select! {
                 r=tcp_loop(tcp4,opt.clone(),limit.clone())=>r,
                 r=sockets::udp_loop(udp,opt.clone(),limit.clone(),verify_uid)=>r,

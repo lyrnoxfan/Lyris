@@ -1,3 +1,10 @@
+# 0.3.3 后续验证记录 · Post-0.3.3 checks
+
+- `scripts/verify.sh` 全量通过：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、59 项常规 Rust 测试（3 项 opt-in 测试维持忽略）以及全部 Python 集成套件（`e2e`、`web`、`client_chain`、`dns`、`schema`、`quick_install` 与 `scripts/linux/test-install.sh`）均通过。
+- 新增及更新覆盖：Android OEM 宽掩码（`0xffe00000`/`0xfff00000`/`0x3fffffff`/`0xffffffff`）与 `--comment` 规则不误报 `guard_mark` 且优先命中位 29（`0x20000000`）；`bpf2socks` 原生 `flowMetadataToken`（PROXY v2 + TLV `0xe0`）非法令牌拒绝及真实回环 TCP/UDP 转发（`flow_metadata_tcp_and_udp_bridge`）；`pump()` 按需刷新在嵌套 TLS、双跳 1 MiB 回显及 256 次高频 churn 中无阻塞无句柄泄漏；`lyris.sh` 生成的 GitHub 镜像站静态伪装页（9,799 字节，低于 32 KiB 限制）通过 `lyris check` 与 `tests/quick_install.py`。
+- Android `:app:testDebugUnitTest` 33/33 通过，验证设置页点击 Root 不再弹出确认框。本机 VM 内核无 `iptable_mangle` 且无真实手机连接，Android 真机 KernelSU / TPROXY / `bpf2socks` 与千兆无线带宽实测仍待设备验收。
+- Full `scripts/verify.sh` (59 regular Rust tests + fmt + strict clippy + all Python integration suites) and 33/33 Android unit/UI tests passed. On-device Android Root (TPROXY, `bpf2socks`) and gigabit VPN throughput verification remain pending physical handset testing.
+
 # 0.3.2 后续验证记录 · Post-0.3.2 checks
 
 - `scripts/verify.sh` 全量通过：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings` 与 59 项常规 Rust 测试通过（3 项 opt-in 测试维持忽略）。新增测试覆盖：Android `iptables -t mangle -S` 全字掩码不误耗路由标记池（`android_mangle_full_masks_do_not_exhaust_pool`）、`NETLINK_SOCK_DIAG` 真实回环 TCP/UDP 属主查询（`loopback_owner_lookup`）、`bpf2socks` 流水线 SOCKS5 TCP + UDP 桥接端到端转发（`pipelined_socks5_tcp_and_udp_bridge`）以及 `bpf2socks` IPv6 局部策略路由钩子校验。

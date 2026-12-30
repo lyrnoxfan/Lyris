@@ -1,3 +1,12 @@
+# Unreleased
+
+- 彻底修复 Android Root TPROXY 误报“路由标记被占用”：忽略 Android `netd` 与厂商规则中的宽掩码（`>=8` 位，如 `0xffe00000`、`0xfff00000`、`0x3fffffff`、`0xffffffff`）并跳过 `--comment` 注释，将标记候选池扩展到 `21..30` 位并参考 `AsteriskNG` 优先使用高安全位 29/30（`0x20000000` / `0x40000000`）。
+- 重构 Android Root `bpf2socks` 桥接协议与节点解析：参考 `AsteriskNG` / `bpf2socks` 原生协议，从 SOCKS5 + `/proc/net` 属主扫描切换为带每会话 128 位随机 `flowMetadataToken` 校验的 PROXY v2 + TLV `0xe0` 直通桥接（同端口回环 TCP/UDP、完整私有与保留网段绕过、清空附加组）；新增节点域名直连 UDP:53 解析与缓存，消除透明接管下系统 `netd` DNS 死锁导致的测速超高延迟与全网断连。
+- 修复 VPN 模式吞吐上限（从约 300 Mbps 恢复千兆潜力）：将 `netstack-smoltcp` 收发缓冲由 64 KiB 提升至 512 KiB 并批量喂入 TUN 报文；将 `pump()` 改为源端无立即可读数据时才执行 `flush()`（兼顾嵌套 TLS 排空与大流满速）；将 HTTP/2、HTTP/3 内部管道与缓冲提升至 256 KiB / 64 KiB。
+- `lyris.sh` HTTPS V2 默认伪装页升级为纯前端 GitHub 镜像 / 文件加速站界面（响应式亮/暗主题、链接转换、多命令标签页与一键复制，零外部依赖）。
+- 移除 Android 设置页切换至 Root 模式时的确认弹窗，点击后直接切换。
+- Fixed Android Root TPROXY false-positive `guard_mark` errors (ignoring broad >=8-bit Android/OEM masks and prioritizing bits 29–30), migrated Root `bpf2socks` to authenticated native `flowMetadataToken` (PROXY v2 + TLV `0xe0`) with direct UDP:53 endpoint resolution to eliminate Android `netd` DNS deadlocks, restored VPN high-throughput streaming (512 KiB smoltcp buffers, batched TUN reads, demand-driven `pump()` flush, larger H2/H3 pipes), upgraded the default `lyris.sh` HTTPS V2 landing page to a realistic pure-frontend GitHub mirror UI, and removed the Android Root mode confirmation dialog.
+
 # 0.3.3
 
 - 修复 Root TPROXY 在 Android `iptables -t mangle -S` 下因全字默认掩码误报 `guard_mark` 的问题，改为精确词元解析策略路由表与优先级。

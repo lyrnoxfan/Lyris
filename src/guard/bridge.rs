@@ -1,12 +1,13 @@
-//! Standalone bpf2socks adapter. Only Root-owned loopback SOCKS sessions
-//! reach the existing private guard channel. There is no configurable exec path.
-use super::{IDLE, Options, Origin, Packet, SETUP, daemon, rules, sockets, wire};
+//! Standalone bpf2socks adapter. Only loopback TCP streams and UDP datagrams
+//! carrying the per-session 128-bit flow metadata token reach the private guard
+//! channel. There is no configurable exec path.
+use super::{IDLE, Options, Origin, Packet, SETUP, daemon, rules, wire};
 use crate::tunnel::Queued;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashMap,
     fs,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::PathBuf,
     process::{Command, Stdio},
@@ -19,6 +20,173 @@ use tokio::{
     sync::{Semaphore, mpsc},
     time::timeout,
 };
+
+const PROXY_V2_SIG: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
+const FLOW_META_TLV_TYPE: u8 = 0xe0;
+const FLOW_META_TLV_LEN: u16 = 37;
+const FLOW_META_VERSION: u8 = 1;
+const FLOW_META_MAX_HEADER: usize = 92;
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(super) fn generate_token() -> String {
+    let raw: [u8; 16] = rand::random();
+    let mut out = String::with_capacity(32);
+    for b in raw {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub(super) fn bind_loopback_pair() -> Result<(TcpListener, UdpSocket)> {
+    for _ in 0..16 {
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        tcp.set_nonblocking(true)?;
+        let port = tcp.local_addr()?.port();
+        if let Ok(udp) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+            udp.set_nonblocking(true)?;
+            return Ok((TcpListener::from_std(tcp)?, UdpSocket::from_std(udp)?));
+        }
+    }
+    bail!("no free loopback TCP/UDP port pair")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlowHeader {
+    src: SocketAddr,
+    dst: SocketAddr,
+    udp: bool,
+}
+
+fn decode_flow_header(
+    data: &[u8],
+    expected_udp: bool,
+    token: &[u8],
+) -> Result<(FlowHeader, usize)> {
+    ensure!(data.len() >= 16, "truncated flow header");
+    ensure!(
+        data[..12] == PROXY_V2_SIG && data[12] == 0x21 && data[14] == 0,
+        "invalid PROXY v2 header"
+    );
+    let (v6, udp) = match data[13] {
+        0x11 => (false, false),
+        0x12 => (false, true),
+        0x21 => (true, false),
+        0x22 => (true, true),
+        _ => bail!("unsupported PROXY v2 family/protocol"),
+    };
+    ensure!(udp == expected_udp, "unexpected PROXY v2 protocol");
+    let width = if v6 { 16usize } else { 4usize };
+    let addr_len = width * 2 + 4;
+    let payload_len = addr_len + 40;
+    ensure!(
+        data[15] as usize == payload_len,
+        "unexpected PROXY v2 length"
+    );
+    let total = 16 + payload_len;
+    ensure!(data.len() >= total, "incomplete PROXY v2 header");
+
+    let tlv = 16 + addr_len;
+    ensure!(
+        data[tlv] == FLOW_META_TLV_TYPE
+            && u16::from_be_bytes([data[tlv + 1], data[tlv + 2]]) == FLOW_META_TLV_LEN
+            && data[tlv + 3] == FLOW_META_VERSION,
+        "invalid flow metadata TLV"
+    );
+    ensure!(
+        ct_eq(&data[tlv + 4..tlv + 36], token),
+        "invalid flow metadata token"
+    );
+
+    let (src_ip, dst_ip, sp_off) = if v6 {
+        let s = Ipv6Addr::from(<[u8; 16]>::try_from(&data[16..32])?);
+        let d = Ipv6Addr::from(<[u8; 16]>::try_from(&data[32..48])?);
+        (
+            IpAddr::V6(s).to_canonical(),
+            IpAddr::V6(d).to_canonical(),
+            48,
+        )
+    } else {
+        let s = Ipv4Addr::from(<[u8; 4]>::try_from(&data[16..20])?);
+        let d = Ipv4Addr::from(<[u8; 4]>::try_from(&data[20..24])?);
+        (IpAddr::V4(s), IpAddr::V4(d), 24)
+    };
+    let sport = u16::from_be_bytes([data[sp_off], data[sp_off + 1]]);
+    let dport = u16::from_be_bytes([data[sp_off + 2], data[sp_off + 3]]);
+    Ok((
+        FlowHeader {
+            src: SocketAddr::new(src_ip, sport),
+            dst: SocketAddr::new(dst_ip, dport),
+            udp,
+        },
+        total,
+    ))
+}
+
+fn encode_udp_reply_header(
+    out: &mut [u8],
+    remote_peer: SocketAddr,
+    client_addr: SocketAddr,
+    token: &[u8],
+) -> Result<usize> {
+    ensure!(token.len() == 32, "invalid token length");
+    match (
+        remote_peer.ip().to_canonical(),
+        client_addr.ip().to_canonical(),
+    ) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            let (sb, db) = (s.octets(), d.octets());
+            let total = 16 + 12 + 40;
+            ensure!(out.len() >= total, "reply buffer too small");
+            out[..12].copy_from_slice(&PROXY_V2_SIG);
+            out[12] = 0x21;
+            out[13] = 0x12;
+            out[14] = 0;
+            out[15] = (12 + 40) as u8;
+            out[16..20].copy_from_slice(&sb);
+            out[20..24].copy_from_slice(&db);
+            out[24..26].copy_from_slice(&remote_peer.port().to_be_bytes());
+            out[26..28].copy_from_slice(&client_addr.port().to_be_bytes());
+            out[28] = FLOW_META_TLV_TYPE;
+            out[29..31].copy_from_slice(&FLOW_META_TLV_LEN.to_be_bytes());
+            out[31] = FLOW_META_VERSION;
+            out[32..64].copy_from_slice(token);
+            out[64..68].fill(0);
+            Ok(total)
+        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => {
+            let (sb, db) = (s.octets(), d.octets());
+            let total = 16 + 36 + 40;
+            ensure!(out.len() >= total, "reply buffer too small");
+            out[..12].copy_from_slice(&PROXY_V2_SIG);
+            out[12] = 0x21;
+            out[13] = 0x22;
+            out[14] = 0;
+            out[15] = (36 + 40) as u8;
+            out[16..32].copy_from_slice(&sb);
+            out[32..48].copy_from_slice(&db);
+            out[48..50].copy_from_slice(&remote_peer.port().to_be_bytes());
+            out[50..52].copy_from_slice(&client_addr.port().to_be_bytes());
+            out[52] = FLOW_META_TLV_TYPE;
+            out[53..55].copy_from_slice(&FLOW_META_TLV_LEN.to_be_bytes());
+            out[55] = FLOW_META_VERSION;
+            out[56..88].copy_from_slice(token);
+            out[88..92].fill(0);
+            Ok(total)
+        }
+        _ => bail!("mismatched address families"),
+    }
+}
 
 struct Files {
     config: PathBuf,
@@ -61,16 +229,15 @@ impl Files {
         }
         // bpf2socks uses getegid() as self_bypass_gid. Running the helper with
         // euid=0 and egid=app_uid keeps full root/BPF privileges while ensuring:
-        // 1) Lyris's own client (gid=app_uid) bypasses ALL hooks including UDP:53
-        //    (preventing DNS loops), and
+        // 1) Lyris's own client (gid=app_uid) bypasses ALL hooks including UDP:53, and
         // 2) Android netd (uid=0, gid=0) is NOT matched by self_bypass_gid, so
         //    system DNS queries on UDP:53 are intercepted and routed via Lyris.
         if let Some(g) = gid {
             use std::os::unix::process::CommandExt;
-            // SAFETY: setresgid is async-signal-safe and called in the child before exec.
+            // SAFETY: setgroups and setresgid are async-signal-safe in pre_exec.
             unsafe {
                 cmd.pre_exec(move || {
-                    if libc::setresgid(g, g, g) < 0 {
+                    if libc::setgroups(0, std::ptr::null()) < 0 || libc::setresgid(g, g, g) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     Ok(())
@@ -103,24 +270,58 @@ pub(super) fn cleanup(uid: u32, tag: u32) -> Result<()> {
     }
     Ok(())
 }
-fn config(uid: u32, lan: bool, port: u16, bridge: u16, files: &Files) -> serde_json::Value {
-    let mut value = serde_json::json!({
-        "socksHost":"127.0.0.1","socksPort":port,"bridgeListenAddress":"0.0.0.0","bridgePort":bridge,
-        "pinnedObjectDir":files.pins,"enableIpv6":true,"enableDnsHijack":true,
-        "maxTcpSessions":256,"maxUdpSessions":256,"maxUdpBindings":1024,"maxUdpPendingBytes":4194304,
-        "policy":{"mode":2,"bypassUids":[0,uid]}
-    });
+
+fn config(
+    uid: u32,
+    lan: bool,
+    port: u16,
+    bridge: u16,
+    token: &str,
+    files: &Files,
+) -> serde_json::Value {
+    let mut bypass_v4 = vec![
+        "0.0.0.0/8",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "255.255.255.255/32",
+    ];
+    let mut bypass_v6 = vec!["::/128", "::1/128", "fe80::/10", "ff00::/8"];
     if lan {
-        value["bypassPrivateCidrsV4"] =
-            serde_json::json!(["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]);
-        value["bypassPrivateCidrsV6"] = serde_json::json!(["fc00::/7"]);
+        bypass_v4.extend([
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ]);
+        bypass_v6.push("fc00::/7");
     }
-    value
+    serde_json::json!({
+        "version": 1,
+        "socksHost": "127.0.0.1",
+        "socksPort": port,
+        "flowMetadataToken": token,
+        "bridgeListenAddress": "0.0.0.0",
+        "bridgePort": bridge,
+        "tokenIpv4Prefix": "127.128.0.0/9",
+        "tokenIpv6Prefix": "fd7a:7374:6572:6973::/64",
+        "pinnedObjectDir": files.pins,
+        "cgroupPath": "/sys/fs/cgroup",
+        "enableIpv6": true,
+        "enableDnsHijack": true,
+        "maxTcpSessions": 2048,
+        "maxUdpSessions": 2048,
+        "maxUdpBindings": 4096,
+        "maxUdpPendingBytes": 16777216,
+        "bypassPrivateCidrsV4": bypass_v4,
+        "bypassPrivateCidrsV6": bypass_v6,
+        "policy": {"mode": 2, "bypassUids": [uid]}
+    })
 }
 
 fn pick_bridge_port(socks_port: u16) -> Result<u16> {
     use socket2::{Domain, Socket, Type};
-    use std::net::{Ipv4Addr, Ipv6Addr};
     for _ in 0..16 {
         let tcp4 = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         let port = tcp4.local_addr()?.port();
@@ -155,7 +356,12 @@ fn pick_bridge_port(socks_port: u16) -> Result<u16> {
     bail!("no free bridge port")
 }
 
-pub(super) async fn start(opt: &Options, tag: u32, port: u16) -> Result<tokio::process::Child> {
+pub(super) async fn start(
+    opt: &Options,
+    tag: u32,
+    port: u16,
+    token: &str,
+) -> Result<tokio::process::Child> {
     daemon::stage(b'B')?;
     let files = Files::new(opt.uid, tag);
     let probe = files.command("--probe", Some(opt.uid))?;
@@ -163,7 +369,7 @@ pub(super) async fn start(opt: &Options, tag: u32, port: u16) -> Result<tokio::p
     fs::DirBuilder::new().mode(0o700).create(&files.pins)?;
     crate::identity::private(
         &files.config,
-        &config(opt.uid, opt.lan, port, bridge, &files),
+        &config(opt.uid, opt.lan, port, bridge, token, &files),
     )?;
     ensure!(
         timeout(
@@ -195,11 +401,11 @@ pub(super) async fn start(opt: &Options, tag: u32, port: u16) -> Result<tokio::p
     Ok(child)
 }
 
-async fn channel(opt: &Options, addr: &wire::Target, udp: bool) -> Result<tokio::net::UnixStream> {
-    let parsed: std::net::IpAddr = addr.host.parse()?;
-    let dest = SocketAddr::new(parsed.to_canonical(), addr.port);
+async fn channel(opt: &Options, dest: SocketAddr, udp: bool) -> Result<tokio::net::UnixStream> {
+    let dest = SocketAddr::new(dest.ip().to_canonical(), dest.port());
     ensure!(
-        !dest.ip().is_multicast()
+        dest.port() != 0
+            && !dest.ip().is_multicast()
             && !dest.ip().is_unspecified()
             && (!dest.ip().is_loopback() || dest.port() == 53),
         "invalid target"
@@ -218,121 +424,146 @@ async fn channel(opt: &Options, addr: &wire::Target, udp: bool) -> Result<tokio:
     Ok(s)
 }
 
-fn expected_bridge_uid() -> u32 {
-    #[cfg(test)]
-    {
-        // SAFETY: read-only credential query.
-        unsafe { libc::geteuid() }
-    }
-    #[cfg(not(test))]
-    {
-        0
+async fn read_tcp_header(tcp: &mut TcpStream, token: &[u8]) -> Result<FlowHeader> {
+    let mut head = [0u8; 16];
+    tcp.read_exact(&mut head).await?;
+    ensure!(
+        head[..12] == PROXY_V2_SIG && head[12] == 0x21 && head[14] == 0,
+        "invalid TCP flow header"
+    );
+    let rem = head[15] as usize;
+    ensure!(rem == 52 || rem == 76, "invalid TCP flow header length");
+    let mut full = [0u8; FLOW_META_MAX_HEADER];
+    full[..16].copy_from_slice(&head);
+    tcp.read_exact(&mut full[16..16 + rem]).await?;
+    let (hdr, _) = decode_flow_header(&full[..16 + rem], false, token)?;
+    Ok(hdr)
+}
+
+async fn tcp_session(mut tcp: TcpStream, opt: Arc<Options>, token: Arc<[u8; 32]>) -> Result<()> {
+    ensure!(
+        tcp.peer_addr()?.ip().is_loopback(),
+        "non-loopback bridge TCP"
+    );
+    tcp.set_nodelay(true)?;
+    let hdr = timeout(SETUP, read_tcp_header(&mut tcp, &token[..])).await??;
+    let mut remote = timeout(SETUP, channel(&opt, hdr.dst, false)).await??;
+    tokio::io::copy_bidirectional(&mut tcp, &mut remote).await?;
+    Ok(())
+}
+
+type UdpKey = (SocketAddr, SocketAddr, SocketAddr);
+
+async fn udp_loop(
+    udp: Arc<UdpSocket>,
+    opt: Arc<Options>,
+    limit: Arc<Semaphore>,
+    token: Arc<[u8; 32]>,
+) -> Result<()> {
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut senders: HashMap<UdpKey, mpsc::Sender<Queued>> = HashMap::new();
+    let mut buf = vec![0u8; 65535];
+    loop {
+        tokio::select! {
+            Some(done) = tasks.join_next() => {
+                if let Ok(key) = done {
+                    senders.remove(&key);
+                }
+            }
+            msg = udp.recv_from(&mut buf) => {
+                let (n, from) = msg?;
+                if !from.ip().is_loopback() {
+                    continue;
+                }
+                let Ok((hdr, hdr_len)) = decode_flow_header(&buf[..n], true, &token[..]) else {
+                    continue;
+                };
+                let payload = &buf[hdr_len..n];
+                let key = (from, hdr.src, hdr.dst);
+                if !senders.contains_key(&key) {
+                    if senders.len() >= 1024 {
+                        continue;
+                    }
+                    let Ok(permit) = limit.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let (tx, mut rx) = mpsc::channel::<Queued>(32);
+                    senders.insert(key, tx);
+                    let (udp, opt, token) = (udp.clone(), opt.clone(), token.clone());
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        let run = async {
+                            let mut upstream = Packet::framed(Box::new(channel(&opt, hdr.dst, true).await?));
+                            let mut reply_buf = vec![0u8; FLOW_META_MAX_HEADER + 65535];
+                            let prefix_len = encode_udp_reply_header(
+                                &mut reply_buf,
+                                hdr.dst,
+                                hdr.src,
+                                &token[..],
+                            )?;
+                            loop {
+                                tokio::select! {
+                                    Some(bytes) = rx.recv() => upstream.send(&bytes).await?,
+                                    n = upstream.recv(&mut reply_buf[prefix_len..]) => {
+                                        let n = n?;
+                                        udp.send_to(&reply_buf[..prefix_len + n], from).await?;
+                                    }
+                                    _ = tokio::time::sleep(IDLE) => break,
+                                }
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        };
+                        if let Err(err) = run.await {
+                            tracing::debug!(%err, "bridge UDP flow closed");
+                        }
+                        key
+                    });
+                }
+                Queued::offer(&senders[&key], bytes::Bytes::copy_from_slice(payload));
+            }
+        }
     }
 }
 
-async fn session(mut tcp: TcpStream, opt: Arc<Options>, limit: Arc<Semaphore>) -> Result<()> {
-    let src = tcp.peer_addr()?;
-    let expected = expected_bridge_uid();
-    ensure!(
-        src.ip().is_loopback()
-            && sockets::owner(src, tcp.local_addr()?, false).is_some_and(|x| x.uid == expected),
-        "bridge uid"
-    );
-    tcp.set_nodelay(true)?;
-    let cmd = timeout(SETUP, async {
-        let mut header = [0; 3];
-        tcp.read_exact(&mut header).await?;
-        ensure!(header == [5, 1, 0], "SOCKS greeting");
-        tcp.write_all(&[5, 0]).await?;
-        tcp.read_exact(&mut header).await?;
-        ensure!(header[0] == 5 && header[2] == 0, "SOCKS command");
-        match header[1] {
-            1 => Ok(Some(wire::Target::read(&mut tcp).await?)),
-            3 => {
-                let mut addr = [0; 7];
-                tcp.read_exact(&mut addr).await?;
-                ensure!(addr == [1, 0, 0, 0, 0, 0, 0], "UDP association");
-                Ok(None)
-            }
-            _ => bail!("unsupported command"),
-        }
-    })
-    .await??;
-    if let Some(t) = cmd {
-        let mut remote = timeout(SETUP, channel(&opt, &t, false)).await??;
-        tcp.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        tokio::io::copy_bidirectional(&mut tcp, &mut remote).await?;
-        return Ok(());
-    }
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
-    let local = socket.local_addr()?;
-    tcp.write_all(&[5, 0, 0, 1, 127, 0, 0, 1]).await?;
-    tcp.write_u16(local.port()).await?;
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut senders: HashMap<wire::Target, mpsc::Sender<Queued>> = HashMap::new();
-    let mut source = None;
-    let mut buf = vec![0; 65535];
-    loop {
-        tokio::select! {
-            _=tcp.read_u8()=>break,
-            _=tokio::time::sleep(IDLE)=>break,
-            Some(_)=tasks.join_next()=>senders.retain(|_,s|!s.is_closed()),
-            msg=socket.recv_from(&mut buf)=>{
-                let(n,from)=msg?;
-                if from.ip()!=src.ip()||n<4||buf[..3]!=[0;3]||source.is_some_and(|v|v!=from){continue}
-                if source.is_none(){
-                    if !sockets::owner(from,local,true).is_some_and(|o|o.uid==expected){continue}
-                    socket.connect(from).await?;source=Some(from);
-                }
-                let mut body=&buf[3..n];
-                let Ok(t)=wire::Target::read(&mut body).await else{continue};
-                if !senders.contains_key(&t){
-                    if senders.len()>=64{continue}
-                    let Ok(permit)=limit.clone().try_acquire_owned() else{continue};
-                    let(tx,mut rx)=mpsc::channel::<Queued>(16);
-                    senders.insert(t.clone(),tx);
-                    let(t,socket,opt)=(t.clone(),socket.clone(),opt.clone());
-                    tasks.spawn(async move{
-                        let _permit=permit;
-                        let mut upstream=Packet::framed(Box::new(channel(&opt,&t,true).await?));
-                        let mut data=vec![0;65535];let prefix=t.binary();let start=3+prefix.len();
-                        data[3..start].copy_from_slice(&prefix);
-                        loop{tokio::select!{
-                            Some(bytes)=rx.recv()=>upstream.send(&bytes).await?,
-                            n=upstream.recv(&mut data[start..])=>{socket.send(&data[..start+n?]).await?;},
-                            _=tokio::time::sleep(IDLE)=>break,
-                        }}
-                        Ok::<_,anyhow::Error>(())
-                    });
-                }
-                Queued::offer(&senders[&t],bytes::Bytes::copy_from_slice(body));
-            }
-        }
-    }
-    Ok(())
-}
 pub(super) async fn serve(
     listener: TcpListener,
+    udp: UdpSocket,
     opt: Arc<Options>,
     limit: Arc<Semaphore>,
+    token: String,
     mut child: tokio::process::Child,
 ) -> Result<()> {
-    let mut tasks = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            _=child.wait()=>bail!("bridge exited"),
-            Some(done)=tasks.join_next()=>{
-                if let Ok(Err(err)) = done {
-                    tracing::debug!(%err, "bridge session closed");
+    let token_bytes: [u8; 32] = token
+        .as_bytes()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid flow metadata token length"))?;
+    let token = Arc::new(token_bytes);
+    let udp_task = udp_loop(Arc::new(udp), opt.clone(), limit.clone(), token.clone());
+    let tcp_task = async {
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(done) = tasks.join_next() => {
+                    if let Ok(Err(err)) = done {
+                        tracing::debug!(%err, "bridge TCP session closed");
+                    }
                 }
-            },
-            result=listener.accept()=>{
-                let(sock,_)=result?;
-                let Ok(permit)=limit.clone().try_acquire_owned() else{continue};
-                let(opt,limit)=(opt.clone(),limit.clone());
-                tasks.spawn(async move{let _permit=permit;session(sock,opt,limit).await});
+                result = listener.accept() => {
+                    let (sock, _) = result?;
+                    let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+                    let (opt, token) = (opt.clone(), token.clone());
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        tcp_session(sock, opt, token).await
+                    });
+                }
             }
         }
+    };
+    tokio::select! {
+        _ = child.wait() => bail!("bridge exited"),
+        r = udp_task => r,
+        r = tcp_task => r,
     }
 }
 
@@ -341,41 +572,35 @@ mod tests {
     use super::*;
     use tokio::net::UnixListener;
 
+    fn encode_test_header(
+        src: SocketAddr,
+        dst: SocketAddr,
+        udp: bool,
+        uid: u32,
+        token: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; FLOW_META_MAX_HEADER];
+        let n = encode_udp_reply_header(&mut buf, src, dst, token).unwrap();
+        if !udp {
+            buf[13] = if src.is_ipv6() { 0x21 } else { 0x11 };
+        }
+        buf[n - 4..n].copy_from_slice(&uid.to_be_bytes());
+        buf.truncate(n);
+        buf
+    }
+
     #[tokio::test]
-    async fn pipelined_socks5_tcp_and_udp_bridge() -> Result<()> {
+    async fn flow_metadata_tcp_and_udp_bridge() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("lyris-bridge-test-{}", rand::random::<u64>()));
         fs::create_dir_all(&dir)?;
         let sock_path = dir.join("guard.sock");
         let ipc = UnixListener::bind(&sock_path)?;
-        let uid = expected_bridge_uid();
-
-        // Mock app-side guard handler echoing TCP and framed UDP payloads.
-        let ipc_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = ipc.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let cmd = s.read_u8().await?;
-                    ensure!(cmd == 2);
-                    let origin: Origin = wire::get(&mut s).await?;
-                    if origin.udp {
-                        let mut p = Packet::framed(Box::new(s));
-                        let mut buf = vec![0u8; 2048];
-                        let n = p.recv(&mut buf).await?;
-                        p.send(&buf[..n]).await?;
-                    } else {
-                        let mut buf = [0u8; 5];
-                        s.read_exact(&mut buf).await?;
-                        s.write_all(&buf).await?;
-                    }
-                    Ok::<_, anyhow::Error>(())
-                });
-            }
-        });
+        let uid = unsafe { libc::geteuid() };
+        let token = generate_token();
+        let token_arr: Arc<[u8; 32]> = Arc::new(token.as_bytes().try_into()?);
 
         let opt = Arc::new(Options {
-            path: sock_path,
+            path: sock_path.clone(),
             uid,
             include: vec![],
             exclude: vec![],
@@ -384,65 +609,91 @@ mod tests {
             bpf2socks: true,
             ipv4_only: false,
         });
+
+        let (tcp_listener, udp_listener) = bind_loopback_pair()?;
+        let port = tcp_listener.local_addr()?.port();
         let limit = Arc::new(Semaphore::new(32));
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let socks_addr = listener.local_addr()?;
 
-        // 1. Pipelined SOCKS5 TCP CONNECT (exact bpf2socks handshake format)
-        let srv_tcp = {
-            let (opt, limit) = (opt.clone(), limit.clone());
-            tokio::spawn(async move {
-                let (sock, _) = listener.accept().await?;
-                session(sock, opt, limit).await
-            })
-        };
-        let mut client = TcpStream::connect(socks_addr).await?;
-        // Pipelined: HELLO [5,1,0] + CONNECT 198.51.100.10:443
-        client
-            .write_all(&[5, 1, 0, 5, 1, 0, 1, 198, 51, 100, 10, 0x01, 0xbb])
+        let ipc_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = ipc.accept().await?;
+                assert_eq!(s.read_u8().await?, 2);
+                let origin: Origin = wire::get(&mut s).await?;
+                if origin.udp {
+                    assert_eq!(origin.dest, "8.8.8.8:53".parse::<SocketAddr>()?);
+                    let q = wire::read(&mut s, 65507).await?;
+                    assert_eq!(&q, b"dns-query");
+                    wire::write(&mut s, b"dns-reply").await?;
+                } else {
+                    assert_eq!(origin.dest, "198.51.100.7:443".parse::<SocketAddr>()?);
+                    let mut buf = [0u8; 5];
+                    s.read_exact(&mut buf).await?;
+                    assert_eq!(&buf, b"hello");
+                    s.write_all(b"world").await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let udp_srv = tokio::spawn(udp_loop(
+            Arc::new(udp_listener),
+            opt.clone(),
+            limit.clone(),
+            token_arr.clone(),
+        ));
+
+        // 1) Invalid token must be rejected on TCP.
+        let bad_token = "0".repeat(32);
+        let bad_stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        let (srv_bad, _) = tcp_listener.accept().await?;
+        let bad_task = tokio::spawn(tcp_session(srv_bad, opt.clone(), token_arr.clone()));
+        let mut bad_stream = bad_stream;
+        bad_stream
+            .write_all(&encode_test_header(
+                "127.0.0.1:40000".parse()?,
+                "198.51.100.7:443".parse()?,
+                false,
+                10200,
+                bad_token.as_bytes(),
+            ))
             .await?;
-        let mut reply = [0u8; 12];
-        client.read_exact(&mut reply).await?;
-        assert_eq!(&reply[..2], &[5, 0]);
-        assert_eq!(&reply[2..6], &[5, 0, 0, 1]);
-        client.write_all(b"hello").await?;
-        let mut echoed = [0u8; 5];
-        client.read_exact(&mut echoed).await?;
-        assert_eq!(&echoed, b"hello");
-        drop(client);
-        let _ = srv_tcp.await;
+        assert!(bad_task.await?.is_err());
 
-        // 2. Pipelined SOCKS5 UDP ASSOCIATE + datagram echo (exact bpf2socks format)
-        let listener2 = TcpListener::bind("127.0.0.1:0").await?;
-        let socks_addr2 = listener2.local_addr()?;
-        let srv_udp = {
-            let (opt, limit) = (opt.clone(), limit.clone());
-            tokio::spawn(async move {
-                let (sock, _) = listener2.accept().await?;
-                session(sock, opt, limit).await
-            })
-        };
-        let mut ctrl = TcpStream::connect(socks_addr2).await?;
-        ctrl.write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-            .await?;
-        let mut ureply = [0u8; 12];
-        ctrl.read_exact(&mut ureply).await?;
-        assert_eq!(&ureply[..6], &[5, 0, 5, 0, 0, 1]);
-        let relay_port = u16::from_be_bytes([ureply[10], ureply[11]]);
-        let relay = SocketAddr::from(([127, 0, 0, 1], relay_port));
+        // 2) Valid flowMetadataToken TCP forwarding.
+        let mut client_tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        let (srv_tcp, _) = tcp_listener.accept().await?;
+        let tcp_task = tokio::spawn(tcp_session(srv_tcp, opt.clone(), token_arr.clone()));
+        let mut req = encode_test_header(
+            "127.0.0.1:40001".parse()?,
+            "198.51.100.7:443".parse()?,
+            false,
+            10200,
+            token.as_bytes(),
+        );
+        req.extend_from_slice(b"hello");
+        client_tcp.write_all(&req).await?;
+        let mut resp = [0u8; 5];
+        client_tcp.read_exact(&mut resp).await?;
+        assert_eq!(&resp, b"world");
+        drop(client_tcp);
+        tcp_task.await??;
 
-        let udp = UdpSocket::bind("127.0.0.1:0").await?;
-        udp.connect(relay).await?;
-        // SOCKS5 UDP packet to 198.51.100.10:53 with payload b"ping"
-        let pkt = [0, 0, 0, 1, 198, 51, 100, 10, 0, 53, b'p', b'i', b'n', b'g'];
-        udp.send(&pkt).await?;
-        let mut out = [0u8; 64];
-        let n = timeout(Duration::from_secs(2), udp.recv(&mut out)).await??;
-        assert_eq!(&out[..n], &pkt);
+        // 3) Valid flowMetadataToken UDP (DNS) forwarding & PROXY v2 reply header.
+        let udp_cli = UdpSocket::bind("127.0.0.1:0").await?;
+        let client_src: SocketAddr = "127.0.0.1:51234".parse()?;
+        let dns_dst: SocketAddr = "8.8.8.8:53".parse()?;
+        let mut pkt = encode_test_header(client_src, dns_dst, true, 0, token.as_bytes());
+        pkt.extend_from_slice(b"dns-query");
+        udp_cli.send_to(&pkt, (Ipv4Addr::LOCALHOST, port)).await?;
+        let mut reply = [0u8; 256];
+        let n = timeout(Duration::from_secs(3), udp_cli.recv(&mut reply)).await??;
+        let (rhdr, rlen) = decode_flow_header(&reply[..n], true, token.as_bytes())?;
+        assert_eq!(rhdr.src, dns_dst);
+        assert_eq!(rhdr.dst, client_src);
+        assert_eq!(&reply[rlen..n], b"dns-reply");
 
-        drop(ctrl);
-        let _ = srv_udp.await;
-        ipc_task.abort();
+        udp_srv.abort();
+        ipc_task.await??;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

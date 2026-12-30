@@ -84,7 +84,7 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                                     when {
                                         mode == option -> Unit
                                         state.running || state.busy -> model.message("切换前请先停止代理", "Stop the current session before switching")
-                                        option == "root_mode" -> show("root")
+                                        option == "root_mode" -> model.save { it.copy(root = true, vpn = false) }
                                         else -> model.save { it.copy(root = false, vpn = option == "vpn_mode") }
                                     }
                                 },

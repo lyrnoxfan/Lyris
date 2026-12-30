@@ -73,7 +73,7 @@ async fn pump(
 
 // Don't release receive credit until the pipe has actually accepted the bytes.
 pub fn h2_pipe(mut tx: h2::SendStream<Bytes>, mut rx: h2::RecvStream) -> Stream {
-    let (app, io) = tokio::io::duplex(65536);
+    let (app, io) = tokio::io::duplex(256 * 1024);
     let (drop_tx, cancel) = tokio::sync::oneshot::channel();
     let (mut r, mut w) = tokio::io::split(io);
     tokio::spawn(async move {
@@ -87,7 +87,7 @@ pub fn h2_pipe(mut tx: h2::SendStream<Bytes>, mut rx: h2::RecvStream) -> Stream 
             Ok::<_, anyhow::Error>(())
         };
         let output = async {
-            let mut buf = vec![0; 32768];
+            let mut buf = vec![0; 65536];
             loop {
                 let n = r.read(&mut buf).await?;
                 if n == 0 {
@@ -122,7 +122,7 @@ macro_rules! pipe {
             stream: h3::$side::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
         ) -> Stream {
             let (mut tx, mut rx) = stream.split();
-            let (app, io) = tokio::io::duplex(65536);
+            let (app, io) = tokio::io::duplex(256 * 1024);
             let (drop_tx, cancel) = tokio::sync::oneshot::channel();
             let (mut r, mut w) = tokio::io::split(io);
             tokio::spawn(async move {
@@ -138,7 +138,7 @@ macro_rules! pipe {
                     Ok::<_, anyhow::Error>(())
                 };
                 let output = async {
-                    let mut buf = vec![0; 32768];
+                    let mut buf = vec![0; 65536];
                     loop {
                         let n = r.read(&mut buf).await?;
                         if n == 0 {
@@ -223,7 +223,8 @@ fn public_tls(h3: bool) -> Result<rustls::ClientConfig> {
     Ok(tls)
 }
 async fn h2_connect(addr: &str, host: &str) -> Result<Session> {
-    let tcp = TcpStream::connect(addr).await?;
+    let addrs = tunnel::resolve_endpoint(addr).await?;
+    let tcp = TcpStream::connect(addrs.as_slice()).await?;
     tcp.set_nodelay(true)?;
     let tls = tokio_rustls::TlsConnector::from(Arc::new(public_tls(false)?))
         .connect(ServerName::try_from(host.to_owned())?, tcp)
@@ -260,8 +261,9 @@ fn authority(addr: &str, host: &str) -> Result<String> {
     Ok(format!("{}:{}", host, wire::Target::parse(addr)?.port))
 }
 async fn h3_connect(node: &Node, settings: &lyris::fec::Settings) -> Result<Session> {
-    let addr = tokio::net::lookup_host(&node.addr)
+    let addr = tunnel::resolve_endpoint(&node.addr)
         .await?
+        .into_iter()
         .next()
         .context("no address")?;
     let mut ep = tunnel::endpoint(

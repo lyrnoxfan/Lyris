@@ -52,6 +52,113 @@ pub fn endpoint(
     )
 }
 
+type DnsCache = HashMap<String, (std::time::Instant, Vec<std::net::IpAddr>)>;
+
+fn direct_dns_cache() -> &'static StdMutex<DnsCache> {
+    static CACHE: std::sync::OnceLock<StdMutex<DnsCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub(crate) fn clear_endpoint_cache() {
+    direct_dns_cache().lock().unwrap().clear();
+}
+
+async fn query_direct_udp(server: SocketAddr, host: &str) -> Option<(Vec<std::net::IpAddr>, u32)> {
+    use hickory_proto::{
+        op::{Message, MessageType, OpCode, Query},
+        rr::{Name, RecordType},
+    };
+    let name = Name::from_ascii(host).ok()?;
+    let id: u16 = rand::random();
+    let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
+    msg.metadata.recursion_desired = true;
+    msg.add_query(Query::query(name, RecordType::A));
+    let wire = msg.to_vec().ok()?;
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    sock.send_to(&wire, server).await.ok()?;
+    let mut buf = [0u8; 1500];
+    let (n, from) = timeout(Duration::from_millis(1200), sock.recv_from(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    if from != server {
+        return None;
+    }
+    let resp = Message::from_vec(&buf[..n]).ok()?;
+    if resp.metadata.id != id {
+        return None;
+    }
+    let mut ips = Vec::new();
+    let mut min_ttl = 300u32;
+    for answer in &resp.answers {
+        if let Some(ip) = answer.data.ip_addr() {
+            ips.push(ip);
+            min_ttl = min_ttl.min(answer.ttl);
+        }
+    }
+    if ips.is_empty() {
+        None
+    } else {
+        Some((ips, min_ttl.clamp(30, 300)))
+    }
+}
+
+/// Resolves a proxy node address without deadlocking on Android netd when
+/// transparent DNS interception (bpf2socks / TPROXY) is active.
+pub(crate) async fn resolve_endpoint(addr: &str) -> Result<Vec<SocketAddr>> {
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        return Ok(vec![sa]);
+    }
+    let target = Target::parse(addr)?;
+    let host_lower = target.host.trim_end_matches('.').to_ascii_lowercase();
+    let is_local = host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".invalid")
+        || host_lower.ends_with(".example")
+        || host_lower.ends_with(".test");
+    if !is_local {
+        if let Some((expires, ips)) = direct_dns_cache().lock().unwrap().get(&host_lower).cloned()
+            && expires > std::time::Instant::now()
+        {
+            return Ok(ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, target.port))
+                .collect());
+        }
+        // Run direct UDP queries from our own process (bypassed by bpf2socks
+        // self_bypass_gid, TPROXY uid-owner, and VPN disallowed-application).
+        let resolvers: [SocketAddr; 3] = [
+            "223.5.5.5:53".parse().expect("static IP"),
+            "119.29.29.29:53".parse().expect("static IP"),
+            "1.1.1.1:53".parse().expect("static IP"),
+        ];
+        let mut set = tokio::task::JoinSet::new();
+        for server in resolvers {
+            let h = host_lower.clone();
+            set.spawn(async move { query_direct_udp(server, &h).await });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some((ips, ttl))) = res {
+                direct_dns_cache().lock().unwrap().insert(
+                    host_lower,
+                    (
+                        std::time::Instant::now() + Duration::from_secs(u64::from(ttl)),
+                        ips.clone(),
+                    ),
+                );
+                return Ok(ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, target.port))
+                    .collect());
+            }
+        }
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.take(4).collect();
+    ensure!(!addrs.is_empty(), "no address");
+    Ok(addrs)
+}
+
 pub fn check_protocol(c: &Connection) -> Result<()> {
     let handshake = c
         .handshake_data()
@@ -386,8 +493,9 @@ impl Peer {
             )
             .into());
         }
-        let addrs = tokio::net::lookup_host(&self.node.addr)
+        let addrs = resolve_endpoint(&self.node.addr)
             .await?
+            .into_iter()
             .take(4)
             .collect::<Vec<_>>();
         for addr in addrs {
@@ -457,6 +565,7 @@ impl Peer {
         Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "QUIC path unavailable").into())
     }
     pub async fn changed(&self) {
+        clear_endpoint_cache();
         self.web.clear().await;
         let mut lock = self.conn.lock().await;
         *self.retry_after.lock().unwrap() = None;
@@ -528,7 +637,8 @@ impl Peer {
         if self.node.transport == "auto" {
             self.stats.quic_fallbacks.fetch_add(1, Relaxed);
         }
-        let tcp = TcpStream::connect(&self.node.addr).await?;
+        let addrs = resolve_endpoint(&self.node.addr).await?;
+        let tcp = TcpStream::connect(addrs.as_slice()).await?;
         tcp.set_nodelay(true)?;
         Ok((self.wrap(Box::new(tcp), request).await?, None))
     }
@@ -702,7 +812,8 @@ pub async fn enroll(uri: &str) -> Result<Node> {
     let socket: Stream = if uri.starts_with("lyris://w/") {
         crate::web::registration(&addr, &host, &token).await?
     } else {
-        let tcp = TcpStream::connect(&addr).await?;
+        let addrs = resolve_endpoint(&addr).await?;
+        let tcp = TcpStream::connect(addrs.as_slice()).await?;
         tcp.set_nodelay(true)?;
         Box::new(tcp)
     };

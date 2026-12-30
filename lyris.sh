@@ -144,27 +144,181 @@ fi
 
 generate_default_html() {
     local target_domain=$1 target_file=$2
-    cat >"$target_file" <<HTML
+    sed "s/__DOMAIN__/${target_domain}/g" >"$target_file" <<'HTML'
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${target_domain}</title>
+<title>GitHub 文件加速 · __DOMAIN__</title>
 <style>
-:root{color-scheme:light dark}
-body{margin:0;min-height:100vh;display:grid;place-items:center;font:15px/1.6 system-ui,-apple-system,sans-serif;background:#f7f8fa;color:#1f2937}
-@media(prefers-color-scheme:dark){body{background:#111318;color:#e5e7eb}main{background:#181b22;border-color:#2a2f3a}}
-main{max-width:420px;padding:28px 32px;border-radius:16px;background:#fff;border:1px solid #e5e7eb;box-shadow:0 8px 30px rgba(0,0,0,.04)}
-h1{margin:0 0 8px;font-size:18px;font-weight:600}
-p{margin:0;opacity:.72;font-size:14px}
+:root{
+  --bg:#f6f8fa;--card:#ffffff;--subtle:#f0f3f7;--fg:#1f2328;--muted:#636c76;
+  --border:#d0d7de;--accent:#0969da;--accent-soft:rgba(9,105,218,.10);
+  --ok:#1a7f37;--ok-soft:rgba(26,127,55,.12);--code:#0d1117;--code-fg:#e6edf3;
+}
+@media(prefers-color-scheme:dark){
+  :root{
+    --bg:#0d1117;--card:#161b22;--subtle:#1f2630;--fg:#e6edf3;--muted:#8b949e;
+    --border:#30363d;--accent:#4493f8;--accent-soft:rgba(68,147,248,.16);
+    --ok:#3fb950;--ok-soft:rgba(63,185,80,.16);--code:#090c10;--code-fg:#e6edf3;
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;display:flex;flex-direction:column}
+header{border-bottom:1px solid var(--border);background:var(--card)}
+.nav{max-width:860px;margin:0 auto;padding:14px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px}
+.logo{width:28px;height:28px;border-radius:8px;background:var(--fg);color:var(--card);display:grid;place-items:center;flex-shrink:0}
+.status{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:var(--ok-soft);color:var(--ok);font-size:12px;font-weight:600}
+.dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+main{max-width:860px;width:100%;margin:0 auto;padding:34px 20px 44px;flex:1}
+.hero{text-align:center;margin-bottom:26px}
+.hero h1{margin:0 0 8px;font-size:26px;letter-spacing:-.02em}
+.hero p{margin:0;color:var(--muted);font-size:14.5px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:20px;margin-bottom:16px;box-shadow:0 4px 18px rgba(0,0,0,.03)}
+.form{display:flex;gap:10px;flex-wrap:wrap}
+.input{flex:1;min-width:220px;height:44px;padding:0 14px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;outline:none}
+.input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.btn{height:44px;padding:0 18px;border-radius:10px;border:0;background:var(--accent);color:#fff;font-weight:600;font-size:14px;cursor:pointer}
+.btn:hover{filter:brightness(1.06)}
+.btn-ghost{height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--border);background:var(--subtle);color:var(--fg);font-size:12.5px;font-weight:500;cursor:pointer}
+.btn-ghost:hover{border-color:var(--accent);color:var(--accent)}
+.result{margin-top:14px;padding:12px 14px;border-radius:10px;background:var(--subtle);border:1px solid var(--border);display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.result.show{display:flex}
+.result code{font:13px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-break:break-all;flex:1;min-width:200px}
+.msg{margin-top:10px;font-size:12.5px;color:var(--muted)}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+.tab{padding:6px 12px;border-radius:8px;border:1px solid var(--border);background:transparent;color:var(--muted);font-size:13px;font-weight:500;cursor:pointer}
+.tab.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.codebox{background:var(--code);color:var(--code-fg);border-radius:10px;padding:14px 16px;font:13px/1.65 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-x:auto;position:relative}
+.codebox pre{margin:0;white-space:pre-wrap;word-break:break-all}
+.copy-top{position:absolute;top:10px;right:10px;padding:4px 10px;border-radius:6px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#e6edf3;font-size:12px;cursor:pointer}
+.copy-top:hover{background:rgba(255,255,255,.16)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.mini{background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
+.mini h3{margin:0 0 6px;font-size:14px}
+.mini p{margin:0;font-size:12.5px;color:var(--muted)}
+footer{max-width:860px;width:100%;margin:0 auto;padding:16px 20px 28px;color:var(--muted);font-size:12.5px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
 </style>
 </head>
 <body>
+<header>
+  <div class="nav">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+      </div>
+      <span>GitHub Proxy · __DOMAIN__</span>
+    </div>
+    <span class="status"><span class="dot"></span>HTTP/3 · TLS 1.3</span>
+  </div>
+</header>
 <main>
-<h1>${target_domain}</h1>
-<p>Static node online. Nothing public is hosted on this endpoint.</p>
+  <section class="hero">
+    <h1>GitHub 镜像与文件加速</h1>
+    <p>支持 Releases 发行版、Raw 源文件、Archive 源码包与 Git Clone 链接转换</p>
+  </section>
+
+  <section class="card">
+    <form class="form" id="f">
+      <input class="input" id="u" type="url" autocomplete="off" spellcheck="false"
+        placeholder="粘贴 GitHub 链接，例如 https://github.com/owner/repo/releases/download/v1.0/app.tar.gz">
+      <button class="btn" type="submit">生成加速链接</button>
+    </form>
+    <div class="result" id="res">
+      <code id="out"></code>
+      <button class="btn-ghost" type="button" id="cp">复制链接</button>
+    </div>
+    <div class="msg" id="msg">支持域名：github.com · raw.githubusercontent.com · gist.githubusercontent.com · objects.githubusercontent.com</div>
+  </section>
+
+  <section class="card">
+    <div class="tabs" id="tabs">
+      <button class="tab active" type="button" data-k="git">Git Clone</button>
+      <button class="tab" type="button" data-k="curl">curl / wget</button>
+      <button class="tab" type="button" data-k="raw">Raw 源文件</button>
+      <button class="tab" type="button" data-k="rel">Release 下载</button>
+    </div>
+    <div class="codebox">
+      <button class="copy-top" type="button" id="cpcmd">复制</button>
+      <pre id="cmd"></pre>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="mini">
+      <h3>仅限开源项目拉取</h3>
+      <p>本节点仅用于开源仓库代码克隆与公开 Release 附件下载，不缓存私有令牌或认证凭据。</p>
+    </div>
+    <div class="mini">
+      <h3>连接与带宽限制</h3>
+      <p>单文件默认上限 2 GiB，请避免高频并发抓取；如遇上游限流请稍后重试。</p>
+    </div>
+    <div class="mini">
+      <h3>维护与状态</h3>
+      <p>当前节点 __DOMAIN__ 采用纯静态转发策略，不记录来源 IP 或下载文件名。</p>
+    </div>
+  </section>
 </main>
+<footer>
+  <span>__DOMAIN__ · Open Source Mirror UI</span>
+  <span>Powered by HTTPS / H2 / H3</span>
+</footer>
+<script>
+(function(){
+  var origin = "https://__DOMAIN__";
+  var snippets = {
+    git: "git clone " + origin + "/https://github.com/owner/repo.git",
+    curl: "curl -fsSL " + origin + "/https://raw.githubusercontent.com/owner/repo/main/install.sh | bash\nwget " + origin + "/https://github.com/owner/repo/archive/refs/heads/main.zip",
+    raw: origin + "/https://raw.githubusercontent.com/owner/repo/main/README.md",
+    rel: origin + "/https://github.com/owner/repo/releases/latest/download/release.tar.gz"
+  };
+  var cmd = document.getElementById("cmd");
+  var cur = "git";
+  function renderTab(k){
+    cur = k;
+    cmd.textContent = snippets[k];
+    document.querySelectorAll(".tab").forEach(function(b){
+      b.classList.toggle("active", b.getAttribute("data-k") === k);
+    });
+  }
+  renderTab("git");
+  document.getElementById("tabs").addEventListener("click", function(e){
+    var k = e.target && e.target.getAttribute && e.target.getAttribute("data-k");
+    if (k && snippets[k]) renderTab(k);
+  });
+  function copyText(text, btn, label){
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function(){
+        btn.textContent = "已复制";
+        setTimeout(function(){ btn.textContent = label; }, 1400);
+      });
+    }
+  }
+  document.getElementById("cpcmd").addEventListener("click", function(){
+    copyText(snippets[cur], this, "复制");
+  });
+  var out = document.getElementById("out");
+  var res = document.getElementById("res");
+  var msg = document.getElementById("msg");
+  document.getElementById("f").addEventListener("submit", function(e){
+    e.preventDefault();
+    var raw = document.getElementById("u").value.trim();
+    if (!/^https:\/\/(github\.com|(raw|gist|objects)\.githubusercontent\.com)\/.+/i.test(raw)) {
+      res.classList.remove("show");
+      msg.textContent = "请输入有效的 https://github.com/... 或 raw.githubusercontent.com/... 链接。";
+      return;
+    }
+    out.textContent = origin + "/" + raw;
+    res.classList.add("show");
+    msg.textContent = "当前节点处于维护窗口，已生成标准格式链接供复制使用。";
+  });
+  document.getElementById("cp").addEventListener("click", function(){
+    copyText(out.textContent, this, "复制链接");
+  });
+})();
+</script>
 </body>
 </html>
 HTML

@@ -266,15 +266,32 @@ fn mark_value(v: &str) -> Option<u32> {
         v.parse().ok()
     }
 }
-fn occupied_marks(inventory: &str) -> Result<u32> {
-    let mut occupied = 0;
-    // Android netd and OEM mangle chains commonly emit full-word masks such as
-    // CONNMARK --nfmask 0xffffffff, MARK --set-xmark <val>/0xffffffff (the
-    // canonical iptables -S format for --set-mark), or --and-mark 0x0.
-    // Counting those full-word defaults as claiming all 32 bits exhausts the pool.
+const MARK_CANDIDATES: [u32; 10] = [29, 30, 28, 27, 26, 25, 24, 23, 22, 21];
+
+fn occupied_marks(inventory: &str) -> u32 {
+    let mut occupied = 0u32;
+    // Android netd and OEM mangle/rule chains commonly emit broad masks such as
+    // CONNMARK --nfmask 0xffffffff, MARK --set-xmark <val>/0xffffffff (canonical
+    // iptables -S format for --set-mark), --set-xmark 0x0/0xffe00000, or
+    // --and-mark 0x0. Broad catch-all masks (>=8 bits) must not claim the
+    // entire mark space, while narrow explicit masks (e.g. netd 0x10000/0x20000
+    // or another proxy's mark bits) are still respected.
     for line in inventory.lines() {
         let mut words = line.split_ascii_whitespace();
         while let Some(op) = words.next() {
+            if op == "--comment" {
+                if let Some(first) = words.next()
+                    && first.starts_with('"')
+                    && !(first.len() > 1 && first.ends_with('"'))
+                {
+                    for next in words.by_ref() {
+                        if next.ends_with('"') {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             if !matches!(
                 op,
                 "fwmark"
@@ -289,37 +306,46 @@ fn occupied_marks(inventory: &str) -> Result<u32> {
             ) {
                 continue;
             }
-            let spec = words.next().context("missing mark")?;
-            let (value, mask) = spec
+            let Some(spec) = words.next() else {
+                continue;
+            };
+            let (raw_val, raw_mask) = spec
                 .split_once('/')
                 .map_or((spec, None), |(v, m)| (v, Some(m)));
-            let value = mark_value(value).context("unknown mark")?;
-            let mask = match mask {
-                Some(m) => Some(mark_value(m).context("unknown mask")?),
+            let Some(value) = mark_value(raw_val) else {
+                continue;
+            };
+            let mask = match raw_mask {
+                Some(m) => {
+                    let Some(parsed) = mark_value(m) else {
+                        continue;
+                    };
+                    Some(parsed)
+                }
                 None => None,
             };
             occupied |= match (op, mask) {
                 ("--and-mark", None) => {
-                    if value == 0 {
+                    if value == 0 || (!value).count_ones() >= 8 {
                         0
                     } else {
                         !value
                     }
                 }
                 ("--nfmask", None) => {
-                    if value == u32::MAX {
+                    if value.count_ones() >= 8 {
                         0
                     } else {
                         value
                     }
                 }
-                (_, Some(u32::MAX)) => value,
+                (_, Some(mask)) if mask == u32::MAX || mask.count_ones() >= 8 => value,
                 (_, Some(mask)) => value | mask,
                 _ => value,
             };
         }
     }
-    Ok(occupied)
+    occupied
 }
 
 fn used_tables(inventory: &str) -> std::collections::HashSet<u32> {
@@ -379,12 +405,15 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
             "no selected downstream"
         );
     }
-    let mut used = String::new();
+    let mut mark_used = String::new();
+    let mut route_used = String::new();
     if opt.bpf2socks {
         stage(b'I')?;
-        used.push_str(&tool("ip", "-6 -N rule show")?);
+        let ip_rules = tool("ip", "-6 -N rule show")?;
+        mark_used.push_str(&ip_rules);
+        route_used.push_str(&ip_rules);
         stage(b'T')?;
-        used.push_str(&tool("ip", "-6 -N route show table all")?);
+        route_used.push_str(&tool("ip", "-6 -N route show table all")?);
     } else {
         for six in families(v6) {
             let family = if six { "-6" } else { "-4" };
@@ -395,26 +424,28 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
                 !rules.contains("-j TPROXY") && !rules.contains("LYR_"),
                 "another transparent proxy is active"
             );
-            used.push_str(&rules);
+            mark_used.push_str(&rules);
             stage(b'I')?;
-            used.push_str(&tool("ip", &format!("{family} -N rule show"))?);
+            let ip_rules = tool("ip", &format!("{family} -N rule show"))?;
+            mark_used.push_str(&ip_rules);
+            route_used.push_str(&ip_rules);
             stage(b'T')?;
-            used.push_str(&tool("ip", &format!("{family} -N route show table all"))?);
+            route_used.push_str(&tool("ip", &format!("{family} -N route show table all"))?);
         }
     }
     stage(b'M')?;
-    let occupied = occupied_marks(&used)?;
-    let mark = (21..29)
-        .rev()
+    let occupied = occupied_marks(&mark_used);
+    let mark = MARK_CANDIDATES
+        .into_iter()
         .map(|bit| 1u32 << bit)
         .find(|m| m & occupied == 0)
         .context("no unclaimed fwmark bit")?;
     stage(b'T')?;
-    let tables = used_tables(&used);
+    let tables = used_tables(&route_used);
     let table = (28000..29000)
         .find(|i| !tables.contains(i))
         .context("routing tables in use")?;
-    let priorities = used_priorities(&used);
+    let priorities = used_priorities(&route_used);
     let priority = (9050..9100)
         .find(|i| !priorities.contains(i))
         .context("routing priority in use")?;
@@ -454,7 +485,7 @@ impl Plan {
         (28000..29000).contains(&self.table)
             && (9050..9100).contains(&self.priority)
             && self.mark.is_power_of_two()
-            && (21..29).contains(&self.mark.trailing_zeros())
+            && (21..31).contains(&self.mark.trailing_zeros())
             && self.downstream.len() <= 16
             && self.downstream.iter().all(|d| kind(d).is_some())
             && (self.downstream.is_empty()
@@ -831,8 +862,13 @@ mod tests {
 
     #[test]
     fn android_inventory() {
-        assert_eq!(occupied_marks("-A OUTPUT -j MARK --and-mark 0xffefffff\n-A o -m connmark --mark 0x0/0x200000\nfwmark 0x10000/0x1ffff\n--uid-owner 0xffffffff").unwrap(),0x310000|0xffff);
-        assert!(occupied_marks("fwmark bad").is_err());
+        assert_eq!(
+            occupied_marks(
+                "-A OUTPUT -j MARK --and-mark 0xffefffff\n-A o -m connmark --mark 0x0/0x200000\nfwmark 0x10000/0x1ffff\n--uid-owner 0xffffffff"
+            ),
+            0x310000
+        );
+        assert_eq!(occupied_marks("fwmark bad"), 0);
         assert!(!tunnel_conflict("3: tun0: <NOARP> mtu 1440 state UNKNOWN"));
         let sample = "Tether state:\n wlan0 - AvailableState - lastError = 0\n ap0 - TetheredState - lastError = 0\n usb0 - TetheredState - lastError = 0\n rmnet0 - TetheredState - lastError = 0\n eth+ - TetheredState - lastError = 0\nUpstream:\n wlan1 - TetheredState - lastError = 0";
         assert_eq!(tethered(sample), ["ap0", "usb0"]);
@@ -1177,9 +1213,10 @@ mod tests {
     fn android_mangle_full_masks_do_not_exhaust_pool() {
         let inventory = "\
 -A oem_mangle_out -j CONNMARK --restore-mark --nfmask 0xffffffff --ctmask 0xffffffff
--A oem_mangle_post -j CONNMARK --save-mark --nfmask 0xffffffff --ctmask 0xffffffff
--A qcom_qos -j MARK --set-xmark 0x100/0xffffffff
--A qcom_clear -j MARK --set-xmark 0x0/0xffffffff
+-A oem_mangle_post -j CONNMARK --save-mark --nfmask 0xffe00000 --ctmask 0xffe00000
+-A qcom_qos -m comment --comment \"oem fwmark qos\" -j MARK --set-xmark 0x100/0xffffffff
+-A qcom_clear -j MARK --set-xmark 0x0/0xfff00000
+-A oplus_sla -j MARK --set-xmark 0x0/0x3fffffff
 -A legacy_clear -j MARK --and-mark 0x0
 -A partial_connmark -j CONNMARK --restore-mark --nfmask 0x00400000 --ctmask 0x00400000
 10500: from all fwmark 0x0/0xffff lookup 100
@@ -1187,15 +1224,14 @@ mod tests {
 14000: from all fwmark 0xc0000/0xd0000 lookup 1025
 15000: from all fwmark 0x0/0x20000 lookup 1026
 16000: from all fwmark 0x0/0x100000 lookup 1027";
-        let occupied = occupied_marks(inventory).unwrap();
-        // Bits 0..20 and bit 22 are occupied, while bit 28 (0x10000000) remains free.
+        let occupied = occupied_marks(inventory);
         assert_eq!(occupied & (1 << 22), 1 << 22);
-        assert_eq!(occupied & (1 << 28), 0);
-        let mark = (21..29)
-            .rev()
+        assert_eq!(occupied & (1 << 29), 0);
+        let mark = MARK_CANDIDATES
+            .into_iter()
             .map(|bit| 1u32 << bit)
             .find(|m| m & occupied == 0);
-        assert_eq!(mark, Some(1 << 28));
+        assert_eq!(mark, Some(1 << 29));
 
         let tables = used_tables(
             "100: from all lookup 28000\nlocal 10.0.0.1 dev lo table 28001\n# comment 28002",

@@ -120,12 +120,8 @@ class ScreenTest {
         ui.onNodeWithText("Emergency recovery").assertExists()
         capture("settings")
         ui.onNodeWithText("Root").performClick()
-        ui.onNodeWithText("Enable").assertExists()
-        ui.onNodeWithText("Cancel").performClick()
-        ui.runOnIdle {
-            val model = ViewModelProvider(ui.activity)[AppModel::class.java]
-            assertFalse(checkNotNull(model.config.value).root)
-        }
+        ui.onNodeWithText("Enable").assertDoesNotExist()
+        ui.onNodeWithText("Cancel").assertDoesNotExist()
         ui.onNodeWithText("Performance profile").performClick()
         ui.onAllNodesWithText("Auto").onFirst().assertExists()
         ui.onNodeWithText("Cancel").performClick()

@@ -71,10 +71,40 @@ async fn pump(
     count: impl Fn(usize),
     budget: Option<&Budget>,
 ) -> Result<()> {
-    let mut buf = vec![0; 16384];
+    use std::pin::Pin;
+    use std::task::Poll;
+    let mut buf = vec![0; 65536];
+    let mut dirty = false;
     loop {
-        let n = src.read(&mut buf).await?;
+        let n = if dirty {
+            // Only flush when src has no immediately buffered bytes. This drains
+            // nested TLS ciphertext before waiting on a request/response peer
+            // without forcing a flush stall after every bulk streaming chunk.
+            let mut read_buf = io::ReadBuf::new(&mut buf);
+            let mut polled = None;
+            futures::future::poll_fn(|cx| match Pin::new(&mut src).poll_read(cx, &mut read_buf) {
+                Poll::Ready(res) => {
+                    polled = Some(res.map(|()| read_buf.filled().len()));
+                    Poll::Ready(())
+                }
+                Poll::Pending => Poll::Ready(()),
+            })
+            .await;
+            match polled {
+                Some(res) => res?,
+                None => {
+                    dst.flush().await?;
+                    dirty = false;
+                    src.read(&mut buf).await?
+                }
+            }
+        } else {
+            src.read(&mut buf).await?
+        };
         if n == 0 {
+            if dirty {
+                dst.flush().await?;
+            }
             dst.shutdown().await?;
             return Ok(());
         }
@@ -82,10 +112,7 @@ async fn pump(
             b.take(n).await;
         }
         dst.write_all(&buf[..n]).await?;
-        // A nested TLS stream may accept plaintext while its bounded
-        // transport is full. Drain ciphertext before waiting for the next
-        // application read, otherwise request/response peers can deadlock.
-        dst.flush().await?;
+        dirty = true;
         count(n);
     }
 }
