@@ -46,6 +46,23 @@ impl DnsRelay for Relay {
             "wrong" => answer.queries[0].name = Name::from_ascii("other.test.")?,
             "proxy" => {}
             "large" => answer.answers = vec![answer.answers[0].clone(); 70],
+            "many" => {
+                let q = &answer.queries[0];
+                if q.query_type == RecordType::A {
+                    answer.answers = (1..=16)
+                        .flat_map(|n| {
+                            std::iter::repeat_n(
+                                Record::from_rdata(
+                                    q.name.clone(),
+                                    30,
+                                    RData::A(A(Ipv4Addr::new(192, 0, 2, n))),
+                                ),
+                                2,
+                            )
+                        })
+                        .collect();
+                }
+            }
             "empty" => {
                 answer.answers.clear();
                 answer.metadata.response_code = ResponseCode::NXDomain;
@@ -227,6 +244,7 @@ fn ttl_and_negative_soa_expire_on_monotonic_time() {
         dnssec: false,
         rd: true,
         cd: false,
+        route: None,
         generation: 0,
     };
     let mut answer = response(&query("example.test.", RecordType::A).to_vec().unwrap());
@@ -450,4 +468,186 @@ async fn system_resolves_loopback_without_a_remote_fixture() {
     let dns = Dns::new(DnsConfig::default()).unwrap();
     let ips = dns.resolve("localhost").await.unwrap();
     assert!(ips.iter().all(|ip| ip.is_loopback()));
+}
+
+#[tokio::test]
+async fn in_flight_results_are_shared_without_caching_or_storing_failures() {
+    for (via, code) in [
+        ("proxy", ResponseCode::NoError),
+        ("empty", ResponseCode::NXDomain),
+        ("broken", ResponseCode::ServFail),
+    ] {
+        let mut cfg = DnsConfig::tunnel();
+        cfg.cache_capacity = 0;
+        cfg.servers[0].address = format!("lyris://{via}");
+        let dns = Dns::new(cfg).unwrap().with_relay(Arc::new(Relay));
+        let (first, second, third) = tokio::join!(
+            ask(&dns, "dup.test.", RecordType::A),
+            ask(&dns, "dup.test.", RecordType::A),
+            ask(&dns, "dup.test.", RecordType::A)
+        );
+        for msg in [first, second, third] {
+            assert_eq!(msg.metadata.response_code, code);
+        }
+        assert_eq!(dns.stats().upstream_attempts, 1);
+        assert_eq!(
+            ask(&dns, "dup.test.", RecordType::A)
+                .await
+                .metadata
+                .response_code,
+            code
+        );
+        assert_eq!(dns.stats().upstream_attempts, 2);
+    }
+}
+
+#[derive(Default)]
+struct Suspended {
+    first_started: Notify,
+    count: AtomicU64,
+}
+#[async_trait::async_trait]
+impl DnsRelay for Suspended {
+    async fn exchange(&self, via: &str, wire: &[u8]) -> Result<Vec<u8>> {
+        assert_eq!(via, "private", "old query reached fallback");
+        if self.count.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.first_started.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(response(wire).to_vec()?)
+    }
+}
+
+#[tokio::test]
+async fn network_change_cancels_stale_query_and_leader_cancellation_allows_takeover() {
+    for change in [false, true] {
+        let relay = Arc::new(Suspended::default());
+        let dns = Arc::new(
+            Dns::new(config(json!({
+                "servers": [{"tag":"p","address":"lyris://private"},
+                            {"tag":"f","address":"lyris://other"}],
+                "default":["p","f"],"timeout_ms":15000
+            })))
+            .unwrap()
+            .with_relay(relay.clone()),
+        );
+        let engine = dns.clone();
+        let leader = tokio::spawn(async move { ask(&engine, "wait.test", RecordType::A).await });
+        relay.first_started.notified().await;
+        let waiter = ask(&dns, "wait.test", RecordType::A);
+        tokio::pin!(waiter);
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("duplicate query did not join"),
+            _ = tokio::task::yield_now() => (),
+        }
+        if change {
+            dns.network_changed();
+            let first = timeout(Duration::from_secs(2), leader)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.metadata.response_code, ResponseCode::ServFail);
+            let second = timeout(Duration::from_secs(2), waiter).await.unwrap();
+            assert_eq!(second.metadata.response_code, ResponseCode::ServFail);
+            assert_eq!(dns.stats().upstream_attempts, 1);
+            assert_eq!(ask(&dns, "wait.test", RecordType::A).await.answers.len(), 1);
+        } else {
+            leader.abort();
+            assert!(leader.await.unwrap_err().is_cancelled());
+            let second = timeout(Duration::from_secs(2), waiter).await.unwrap();
+            assert_eq!(second.answers.len(), 1);
+        }
+        assert_eq!(dns.stats().upstream_attempts, 2);
+        assert_eq!(dns.permits.available_permits(), 256);
+    }
+}
+
+struct SplitAlias;
+#[async_trait::async_trait]
+impl DnsRelay for SplitAlias {
+    async fn exchange(&self, via: &str, wire: &[u8]) -> Result<Vec<u8>> {
+        let mut msg = response(wire);
+        let q = &msg.queries[0];
+        msg.answers = vec![match (via, canonical(&q.name).as_str()) {
+            ("private", "alias.corp") => Record::from_rdata(
+                q.name.clone(),
+                30,
+                RData::CNAME(CNAME(Name::from_ascii("target.other.")?)),
+            ),
+            ("private", "target.other") => address(q.name.clone(), q.query_type),
+            ("public", "target.other") => Record::from_rdata(
+                q.name.clone(),
+                30,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 55))),
+            ),
+            _ => bail!("unexpected resolver"),
+        }];
+        Ok(msg.to_vec()?)
+    }
+}
+
+#[tokio::test]
+async fn cname_continuations_stay_on_the_originating_path_and_cache_partition() {
+    let dns = Dns::new(config(json!({
+        "servers": [{"tag":"ordinary","address":"lyris://public"},
+                    {"tag":"restricted","address":"lyris://private"}],
+        "rules":[{"suffix":"corp","servers":["restricted"]}],
+        "strategy":"ipv4_only"
+    })))
+    .unwrap()
+    .with_relay(Arc::new(SplitAlias));
+    for _ in 0..2 {
+        assert_eq!(
+            dns.resolve("target.other").await.unwrap(),
+            [Ipv4Addr::new(192, 0, 2, 55)]
+        );
+        assert_eq!(
+            dns.resolve("alias.corp").await.unwrap(),
+            [Ipv4Addr::new(192, 0, 2, 1)]
+        );
+    }
+    assert_eq!(dns.stats().upstream_attempts, 3);
+}
+
+#[tokio::test]
+async fn synthetic_reverse_names_never_leave_and_real_answers_cannot_alias_leases() {
+    let dns = Dns::new(DnsConfig::tunnel()).unwrap();
+    for ip in ["198.18.9.7", "2001:2::af", "::ffff:198.19.3.4"] {
+        let address: IpAddr = ip.parse().unwrap();
+        let reverse = Name::from(address).to_ascii().to_ascii_uppercase();
+        let msg = ask(&dns, &reverse, RecordType::PTR).await;
+        assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
+        assert!(msg.answers.is_empty());
+        let q = query(
+            "other.test.",
+            if address.is_ipv4() {
+                RecordType::A
+            } else {
+                RecordType::AAAA
+            },
+        );
+        let mut answer = reply(&q);
+        let data = match address {
+            IpAddr::V4(ip) => RData::A(A(ip)),
+            IpAddr::V6(ip) => RData::AAAA(AAAA(ip)),
+        };
+        answer.add_answer(Record::from_rdata(q.queries[0].name.clone(), 30, data));
+        assert!(check_response(&q, &answer.to_vec().unwrap()).is_err());
+    }
+    assert_eq!(dns.stats().upstream_attempts, 0);
+}
+
+#[tokio::test]
+async fn both_families_survive_the_dial_candidate_limit() {
+    for strategy in [Strategy::Auto, Strategy::Ipv4First, Strategy::Ipv6First] {
+        let mut cfg = DnsConfig::tunnel();
+        cfg.servers[0].address = "lyris://many".into();
+        cfg.strategy = strategy;
+        let dns = Dns::new(cfg).unwrap().with_relay(Arc::new(Relay));
+        let ips = dns.resolve("many.test").await.unwrap();
+        assert_eq!(ips.len(), 17);
+        assert!(ips.iter().take(8).any(IpAddr::is_ipv4));
+        assert!(ips.iter().take(8).any(IpAddr::is_ipv6));
+    }
 }

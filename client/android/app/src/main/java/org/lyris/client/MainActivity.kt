@@ -1,7 +1,6 @@
 package org.lyris.client
 
 import android.app.Application
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
@@ -43,7 +42,7 @@ class MainActivity : ComponentActivity() {
             val saving by model.busy.collectAsStateWithLifecycle()
             val options = value ?: Profile()
             LyrisTheme(options) { dark ->
-                SideEffect {
+                LaunchedEffect(dark) {
                     val bars = if (dark) SystemBarStyle.dark(0) else SystemBarStyle.light(0, 0)
                     enableEdgeToEdge(bars, bars)
                 }
@@ -53,15 +52,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        Engine.visible = true
-    }
 
-    override fun onStop() {
-        Engine.visible = false
-        super.onStop()
-    }
 }
 
 fun Profile.isChinese() = language == "zh" || (language == "system" && Locale.getDefault().language == "zh")
@@ -83,6 +74,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 .onFailure { locked.value = true }
         }
     }
+
+    internal fun observeRoot(mode: Sampling, power: Boolean) =
+        viewModelScope.launch { DetachedRoot.observe(ctx, mode, power) }
 
     fun message(zh: String, en: String) {
         notices.trySend(if (config.value?.isChinese() == true) zh else en)
@@ -119,16 +113,18 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             }
             Vault.save(ctx, profile)
         }
+        if (config.value?.nodes != profile.nodes) probes.value = emptyMap()
         config.value = profile
         if (network && Engine.state.value.running) {
             Engine.action(ctx, if (profile.mode != "direct" && profile.nodes.isEmpty()) "stop" else "restart")
         }
     }
 
-    fun save(network: Boolean = true, update: (Profile) -> Profile) {
+    fun save(network: Boolean = true, completed: (() -> Unit)? = null, update: (Profile) -> Profile) {
         perform("配置无效或无法安全保存", "Invalid configuration or secure storage error") {
             val profile = update(checkNotNull(config.value))
             commit(profile, network)
+            completed?.invoke()
             message("已保存", "Saved")
         }
     }
@@ -144,6 +140,16 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             if (image) decodeQr(bytes) else bytes.decodeToString(throwOnInvalidSequence = true)
         }
         result(raw)
+    }
+
+    fun paste(): String? {
+        val clip = ctx.getSystemService(android.content.ClipboardManager::class.java).primaryClip
+        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
+        if (text.isNullOrBlank() || text.length > MAX_CONFIG) {
+            message("剪贴板为空或内容过长", "Clipboard empty or too large")
+            return null
+        }
+        return text
     }
 
     fun importNodes(text: String, group: String, subscription: Boolean, success: () -> Unit) =
@@ -178,8 +184,12 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             val data = requireNotNull(ctx.contentResolver.openInputStream(uri)).use { it.bounded(MAX_CONFIG + 48) }
             Vault.restore(data, password)
         }
-        commit(p, true)
-        message("已恢复，Root 和开机启动已关闭", "Restored with root and auto-start off")
+        if (p.reviewRequired && Engine.state.value.running) {
+            message("请先停止当前连接", "Stop the current connection first")
+            return@perform
+        }
+        commit(p, !p.reviewRequired)
+        message("已恢复，Root、VPN 和开机启动已关闭", "Restored with root, VPN and auto-start off")
     }
 
     fun recover() = perform("恢复失败，请检查 Root 权限与系统规则", "Check root access and system rules") {
@@ -212,11 +222,4 @@ fun qr(text: String): Bitmap {
     val m = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
     val pixels = IntArray(size * size) { if (m[it % size, it / size]) 0xff102523.toInt() else -1 }
     return Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
-}
-
-fun packages(app: Application): List<Pair<String, String>> {
-    val pm = app.packageManager
-    return pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
-        .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
-        .filterNot { it.first == app.packageName }.distinctBy { it.first }.sortedBy { it.second.lowercase() }
 }

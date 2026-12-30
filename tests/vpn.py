@@ -1,0 +1,176 @@
+"""Real TUN + SCM_RIGHTS in a private network namespace. No host route changes."""
+
+import array
+import fcntl
+import os
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+from client_chain import bind, node_fixture
+from e2e import (
+    IP,
+    fixture,
+    local_tls_contexts,
+    cli,
+    launch,
+    port,
+    read,
+    save,
+    stop,
+    thread,
+    udp_fixture,
+)
+
+
+def ip(*args):
+    subprocess.run(["ip", *args], check=True)
+
+
+def attach(tmp, proc, fd):
+    path = tmp / "tun.sock"
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        assert proc.poll() is None and time.monotonic() < deadline
+        time.sleep(0.02)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect(str(path))
+        if fd is None:
+            sock.sendall(b"\x01")
+            assert sock.recv(1) == b""
+        else:
+            sock.sendmsg(
+                [b"\x01"],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))],
+            )
+            assert sock.recv(1) == b"\x01"
+
+
+def resolve(host, tcp):
+    query = (
+        secrets.token_bytes(2)
+        + bytes.fromhex("01000001000000000000")
+        + b"\4echo\4test\0"
+        + struct.pack("!HH", 28 if ":" in host else 1, 1)
+    )
+    if tcp:
+        with socket.create_connection((host, 53), timeout=10) as s:
+            s.sendall(struct.pack("!H", len(query)) + query)
+            answer = read(s, int.from_bytes(read(s, 2), "big"))
+    else:
+        with socket.socket(
+            socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM
+        ) as s:
+            s.settimeout(8)
+            s.sendto(query, (host, 53))
+            answer, source = s.recvfrom(4096)
+            assert source[:2] == (host, 53)
+    assert answer[:2] == query[:2] and answer[7] == 1
+    if ":" in host:
+        return socket.inet_ntop(socket.AF_INET6, answer[-16:])
+    return socket.inet_ntoa(answer[-4:])
+
+
+def run(tmp, stack):
+    if (
+        os.geteuid() != 0
+        or os.readlink("/proc/self/ns/net") == os.environ["LYRIS_PARENT_NET"]
+    ):
+        raise RuntimeError("private test network required")
+    ip("link", "set", "lo", "up")
+    fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
+    stack.callback(os.close, fd)
+    fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH", b"lvpn", 0x1001))
+    ip("addr", "add", "10.77.0.2/24", "dev", "lvpn")
+    ip("-6", "addr", "add", "fd77:1975::2/64", "dev", "lvpn", "nodad")
+    ip("link", "set", "dev", "lvpn", "mtu", "1500", "up")
+    ip("route", "add", "198.18.0.0/15", "dev", "lvpn")
+    ip("-6", "route", "add", "2001:2::/48", "dev", "lvpn")
+    _, stream = bind(stack, socket.SOCK_STREAM)
+    context, trust = local_tls_contexts(tmp)
+    https = stack.enter_context(socket.socket())
+    https.bind((IP, 0))
+    https.listen()
+    thread(fixture, https, context)
+    packets, packet = bind(stack)
+    thread(udp_fixture, packets, [], False)
+    node, logs, _ = node_fixture(tmp, stack, "vpn")
+    mixed = port()
+    save(
+        tmp / "client.json",
+        {
+            "listen": f"{IP}:{mixed}",
+            "nodes": [node],
+            "mode": "rules",
+            "dns": {"fake_ip": {}},
+        },
+    )
+    bad = launch(tmp, "vpn", "client.json")
+    stack.callback(stop, bad)
+    attach(tmp, bad, None)
+    assert bad.wait(6) != 0
+    proc = launch(tmp, "vpn", "client.json")
+    stack.callback(stop, proc)
+    attach(tmp, proc, fd)
+    with socket.socket() as check:
+        assert check.connect_ex((IP, mixed)) != 0
+    for host in ("10.77.0.1", "fd77:1975::1"):
+        fake = resolve(host, False)
+        assert fake.startswith("2001:2:" if ":" in host else ("198.18.", "198.19."))
+        assert fake == resolve(host, True)
+        # The first application flow after DNS must carry the TLS handshake.
+        with trust.wrap_socket(
+            socket.create_connection((fake, https.getsockname()[1]), timeout=10),
+            server_hostname="echo.test",
+        ) as s:
+            s.sendall(b"cold TLS")
+            assert read(s, 8) == b"cold TLS"
+        with socket.create_connection((fake, stream), timeout=10) as s:
+            data = secrets.token_bytes(131072)
+            s.sendall(data)
+            assert read(s, len(data)) == data
+        with socket.socket(
+            socket.AF_INET6 if ":" in fake else socket.AF_INET, socket.SOCK_DGRAM
+        ) as s:
+            s.settimeout(8)
+            for n in (8, 1100, 1452):
+                data = secrets.token_bytes(n)
+                s.sendto(data, (fake, packet))
+                response, remote = s.recvfrom(2048)
+                assert response == data and remote[:2] == (fake, packet)
+        cli("network", "control.sock", cwd=tmp)
+    assert logs
+    cli("stop", "control.sock", cwd=tmp)
+    assert proc.wait(7) == 0
+    assert not (tmp / "tun.sock").exists() and not (tmp / "control.sock").exists()
+    print(
+        "PASS TUN descriptor, mixed-port isolation, dual-stack DNS and cold TLS, FakeIP TCP/UDP, network reset, cleanup"
+    )
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--worker"]:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            run(Path(tmp), stack)
+    else:
+        subprocess.run(
+            [
+                "unshare",
+                "--user",
+                "--map-root-user",
+                "--net",
+                sys.executable,
+                __file__,
+                "--worker",
+            ],
+            env={**os.environ, "LYRIS_PARENT_NET": os.readlink("/proc/self/ns/net")},
+            check=True,
+            timeout=90,
+        )

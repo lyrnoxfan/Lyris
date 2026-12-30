@@ -10,7 +10,7 @@ pub use encoder::Encoder;
 pub use settings::{Congestion, Custom, Mode, Settings};
 
 use anyhow::Result;
-use reed_solomon_erasure::galois_8::ReedSolomon;
+use reed_solomon_turbo::ReedSolomon;
 
 const RAW: u8 = 0;
 const SOURCE: u8 = 1;
@@ -23,17 +23,27 @@ const FRAGMENT_HEADER: usize = 12;
 
 /// Reuse the hot code matrix without an unbounded cache keyed by peer input.
 #[derive(Default)]
-struct Codec(Option<ReedSolomon>);
+struct Codec {
+    matrix: Option<ReedSolomon>,
+    patterns: Vec<u32>,
+}
 
 impl Codec {
-    fn get(&mut self, k: usize, p: usize) -> Result<&ReedSolomon> {
-        if self
-            .0
+    fn get(&mut self, k: usize, p: usize, erasures: u32) -> Result<&ReedSolomon> {
+        // The backend memoizes distinct recovery plans. Never let peer-selected
+        // loss masks retain an unbounded number of plans, even for k=16.
+        let rebuild = self
+            .matrix
             .as_ref()
-            .is_none_or(|rs| rs.data_shard_count() != k || rs.parity_shard_count() != p)
-        {
-            self.0 = Some(ReedSolomon::new(k, p).map_err(anyhow::Error::msg)?);
+            .is_none_or(|rs| rs.data_shards() != k || rs.parity_shards() != p)
+            || (self.patterns.len() >= 32 && !self.patterns.contains(&erasures));
+        if rebuild {
+            self.matrix = Some(ReedSolomon::new(k, p)?.with_max_threads(1));
+            self.patterns.clear();
         }
-        Ok(self.0.as_ref().expect("codec initialized"))
+        if erasures != 0 && !self.patterns.contains(&erasures) {
+            self.patterns.push(erasures);
+        }
+        Ok(self.matrix.as_ref().expect("codec initialized"))
     }
 }

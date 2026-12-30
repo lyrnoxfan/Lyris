@@ -1,5 +1,6 @@
 //! Root owns only marked loopback interception, sockets and the reversible rule set.
 //! Routing, credentials, TLS and parsing of remote data stay in the unprivileged app.
+mod daemon;
 mod rules;
 mod sockets;
 use crate::{
@@ -9,6 +10,7 @@ use crate::{
     wire::{self, Target},
 };
 use anyhow::{Result, bail, ensure};
+pub use daemon::{daemon, validate_daemon_client};
 pub use rules::{recover, watch};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -47,6 +49,16 @@ struct Origin {
     udp: bool,
 }
 impl Options {
+    fn accepts(&self, uid: Option<u32>) -> bool {
+        match uid {
+            Some(id) => {
+                ((cfg!(test) && self.uid == 0) || (id != self.uid && id != 0))
+                    && !self.exclude.contains(&id)
+                    && (self.include.is_empty() || self.include.contains(&id))
+            }
+            None => self.include.is_empty() && self.exclude.is_empty(),
+        }
+    }
     async fn connect(&self) -> Result<UnixStream> {
         let s = UnixStream::connect(&self.path).await?;
         ensure!(s.peer_cred()?.uid() == self.uid, "unexpected app identity");
@@ -65,8 +77,11 @@ pub async fn run(opt: Options) -> Result<()> {
         !cfg!(target_os = "android") || !opt.ipv4_only,
         "dual stack required"
     );
+    let session = opt.connect().await?;
+    run_connected(opt, session).await
+}
+async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     let opt = Arc::new(opt);
-    let mut session = opt.connect().await?;
     session.write_u8(1).await?;
     let response = timeout(SETUP, session.read_u8()).await??;
     ensure!((1..=2).contains(&response), "guard handshake failed");
@@ -91,6 +106,7 @@ pub async fn run(opt: Options) -> Result<()> {
     let result = async {
         rules::apply(&lock)?;
         session.write_u8(3).await?;
+        let (mut health, network) = session.into_split();
         let limit = Arc::new(Semaphore::new(256));
         let v6 = async {
             let Some((tcp, udp)) = six else {
@@ -108,7 +124,8 @@ pub async fn run(opt: Options) -> Result<()> {
         };
         tokio::select! {
             _=crate::shutdown()=>Ok(()),
-            _=session.read_u8()=>Ok(()),
+            _=health.read_u8()=>Ok(()),
+            r=daemon::network_events(network)=>r,
             r=tcp_loop(tcp4,opt.clone(),limit.clone())=>r,
             r=sockets::udp_loop(udp4,opt.clone(),limit.clone(),verify_uid)=>r,
             r=v6=>r,
@@ -156,7 +173,8 @@ async fn forward_tcp(
     dest: SocketAddr,
 ) -> Result<()> {
     let mut local = opt.connect().await?;
-    let uid = sockets::owner(src, dest, false);
+    let uid = sockets::owner(src, dest, false).map(|owner| owner.uid);
+    ensure!(opt.accepts(uid), "unexpected TCP application identity");
     local.write_u8(2).await?;
     wire::send(
         &mut local,
@@ -201,7 +219,20 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>) -> Result<(
                 !app.stats.transparent.swap(true, Relaxed),
                 "duplicate guard"
             );
-            let _ = local.read_u8().await;
+            let changes = tokio::sync::Notify::new();
+            let incoming = async {
+                while matches!(local.read_u8().await, Ok(4)) {
+                    changes.notify_one();
+                }
+            };
+            let refresh = async {
+                loop {
+                    changes.notified().await;
+                    app.changed().await;
+                }
+            };
+            tokio::select! { _=incoming=>{}, _=refresh=>{} }
+
             app.stats.transparent.store(false, Relaxed);
             return Ok(());
         }
@@ -218,9 +249,12 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>) -> Result<(
     match (origin.udp, t.port) {
         (false, 53) => app.dns_tcp(Box::new(local)).await,
         (true, 53) => loop {
-            let q = timeout(IDLE, wire::read(&mut local, 4096)).await??;
-            let answer = timeout(SETUP * 2, app.dns.query_udp(&q)).await??;
-            wire::write(&mut local, &answer).await?;
+            // Datagram boundaries are explicit. One malformed query must
+            // not discard an unrelated, valid query queued on the same socket.
+            let q = timeout(IDLE, wire::read(&mut local, 65507)).await??;
+            if let Ok(Ok(answer)) = timeout(SETUP * 2, app.dns.query_udp(&q)).await {
+                wire::write(&mut local, &answer).await?;
+            }
         },
         (false, _) => {
             let (up, live) = timeout(SETUP * 2, app.tcp(t, "tproxy", origin.uid)).await??;

@@ -47,3 +47,9 @@ The exact TCP HELLO below can be reproduced with `json.dumps(obj,separators=(","
 
 `{"code":0,"datagram":false}`<br>
 `0000001b7b22636f6465223a302c22646174616772616d223a66616c73657d`
+
+### Client-managed chains since 0.2
+
+Store two to four distinct node names. Connect and complete HELLO at the first node using its configured transport. For each subsequent node send TCP to the current peer with the next address as target and hops starting at zero, incrementing at each layer. After a successful reply, establish fresh mutual TLS 1.3 inside that byte stream. Verify the next peer's CA, name, client credential and ALPN independently and exchange HELLO with datagram=false. The final TCP, UDP or DNS request carries chain length minus one as hops. UDP uses length-framed streams. No private credential is transferred to the preceding hop. Abort on failure without fallback to another node or a direct route.
+
+These are composed protocol 1 operations. Intermediate nodes must permit TCP to their successor. All nodes after entry need a TLS/TCP listener. Use standalone servers without extra next settings to avoid additional forwarding and depth limits. TCP nesting, head-of-line blocking and traffic metadata remain relevant.

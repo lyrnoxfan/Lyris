@@ -11,11 +11,14 @@ android {
         applicationId = "org.lyris.client"
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         ndk { abiFilters += "arm64-v8a" }
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     packaging.jniLibs {
         useLegacyPackaging = true
         keepDebugSymbols += "**/liblyris.so"
@@ -75,4 +78,15 @@ tasks.configureEach {
             }
         }
     }
+}
+
+// Preserve all sources, license notices and indexes as one independent data set.
+val offlineAssets = layout.buildDirectory.dir("generated/lyris/assets")
+val stageMainland by tasks.registering(Sync::class) {
+    from(rootProject.file("../../rules/mainland"))
+    into(offlineAssets.map { it.dir("rules/mainland") })
+}
+android.sourceSets.getByName("main").assets.srcDir(offlineAssets.get().asFile)
+tasks.configureEach {
+    if (name.startsWith("merge") && name.endsWith("Assets")) dependsOn(stageMainland)
 }

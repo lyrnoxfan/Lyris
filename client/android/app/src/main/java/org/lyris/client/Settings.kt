@@ -41,13 +41,23 @@ import org.json.JSONObject
         Heading(t("设置", "Settings"))
         Subhead(t("连接", "Connection"))
         Option(Icons.Rounded.Speed, t("性能预设", "Performance profile"), label(p.preset)) { show("preset") }
-        Toggle(Icons.Rounded.AdminPanelSettings, "Root · TPROXY",
-            if (p.root) t("双栈透明代理", "Dual-stack transparent proxy")
-            else t("当前仅提供本地代理", "Local proxy only"), p.root) {
-            if (it) show("root") else model.save { v -> v.copy(root = false) }
+        Subhead(t("接管方式", "Network mode"))
+        val mode = if (p.root) "root_mode" else if (p.vpn) "vpn_mode" else "local_mode"
+        Choices(listOf("local_mode", "root_mode", "vpn_mode"), mode) { next ->
+            when {
+                mode == next -> Unit
+                state.running || state.busy -> model.message("切换前请先停止代理", "Stop the current session before switching")
+                next == "root_mode" -> show("root")
+                else -> model.save { it.copy(root = false, vpn = next == "vpn_mode") }
+            }
         }
+        Hint(when {
+            p.root -> t("Root · TPROXY，退出应用后独立运行", "Root · TPROXY continues after closing the app")
+            p.vpn -> t("启动时请求 VPN 权限，关闭其他 VPN 后使用", "Requests VPN permission on start. Disconnect other VPNs first.")
+            else -> t("本地代理不会修改系统网络", "Local mode leaves system networking unchanged")
+        })
         Option(Icons.Rounded.Tune, t("端口与连接上限", "Ports and connection limits"),
-            if (p.root) t("透明模式关闭本地入口", "Local listeners are off in transparent mode")
+            if (p.root || p.vpn) t("已关闭本地入口", "Local listeners are off")
             else "127.0.0.1:${p.localPort}  ·  DNS ${p.dnsPort}") { show("limits") }
         Option(Icons.Rounded.MonitorHeart, t("内核与诊断", "Core and diagnostics"), label(state.phase.name)) {
             show("diagnostics")
@@ -84,7 +94,7 @@ import org.json.JSONObject
         Subhead(t("安全与备份", "Security and backup"))
         Option(Icons.Rounded.Lock, t("导出加密备份", "Encrypted backup")) { show("backup") }
         Option(Icons.Rounded.Restore, t("从备份恢复", "Restore backup")) { show("restore") }
-        Option(Icons.Rounded.Info, "Lyris · 0.1.0", t("原生 ARM64 · 凭据由 Android Keystore 保护 · 无遥测",
+        Option(Icons.Rounded.Info, "Lyris · ${BuildConfig.VERSION_NAME}", t("原生 ARM64 · 凭据由 Android Keystore 保护 · 无遥测",
             "Native ARM64 · Credentials protected by Android Keystore · No telemetry"))
     }
 }
@@ -160,8 +170,8 @@ import org.json.JSONObject
                 Hint(t("端口仅在本地模式监听。请选择两个不同的端口，范围 1024–65535。", "Ports apply only in local mode. Choose two different ports within 1024–65535."))
             }
             "upstreams" -> {
-                Hint(t("键是规则引用的出站名，值为 http://IP:端口 或 socks5://IP:端口。Lyris 多跳需在中继端配置 next。",
-                    "Map outbound names to http://IP:port or socks5://IP:port. For Lyris multi-hop set next on the relay."))
+                Hint(t("键是规则引用的出站名，值为 http://IP:端口 或 socks5://IP:端口。客户端多跳请在节点页选择已有节点。",
+                    "Map outbound names to http://IP:port or socks5://IP:port. Build a Lyris chain from existing nodes in Nodes."))
                 JsonField(text, { text = it }, "JSON")
             }
             else -> {

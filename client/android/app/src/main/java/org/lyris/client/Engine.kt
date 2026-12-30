@@ -4,20 +4,18 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.Service
+import android.net.VpnService
+import android.os.ParcelFileDescriptor
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
-import android.net.Network
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.net.NetworkCapabilities
-import android.net.LinkProperties
 import android.os.Build
-import android.os.IBinder
 import android.os.Process
 import android.os.SystemClock
 import android.service.quicksettings.Tile
@@ -37,7 +35,7 @@ import java.util.concurrent.TimeUnit
 enum class Phase { OFF, STARTING, RUNNING, STOPPING, ERROR }
 data class Link(
     val id: Long?, val target: String, val network: String, val outbound: String, val rule: Int?,
-    val inbound: String?, val peer: String?, val uid: Int?, val ageMs: Long?,
+    val inbound: String?, val peer: String?, val ageMs: Long?,
     val tx: Long?, val rx: Long?, val speed: Sample?,
 )
 private fun JSONObject.counter(key: String) = optLong(key, -1L).takeIf { it >= 0L }
@@ -50,6 +48,7 @@ data class Reading(
     val history: List<Sample> = emptyList(), val at: Long = 0,
     val rss: Long = 0, val cpuMs: Long? = null, val version: String = "", val cpuPct: Long? = null,
     val sendDrops: Long? = null, val queueDrops: Long? = null,
+    val quicFallbacks: Long? = null, val fecSent: Long? = null, val fecSkipped: Long? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
         val sent = j.getLong("tx")
@@ -59,6 +58,7 @@ data class Reading(
         val sample = Sample((sent - tx).coerceAtLeast(0) * 1000 / elapsed,
             (received - rx).coerceAtLeast(0) * 1000 / elapsed)
         val a = j.getJSONArray("connections")
+        require(a.length() <= 512)
         val old = if (elapsed <= 5000) links.associateBy { it.id } else emptyMap()
         return Reading(j.getLong("uptime"), sent, received, j.getInt("active"),
             j.getLong("rtt_ms"), j.getLong("lost_packets"), j.getLong("recovered"),
@@ -74,17 +74,18 @@ data class Reading(
                 } else null
                 Link(id, c.getString("target"), c.getString("network"), c.getString("outbound"),
                     c.optInt("rule", -1).takeIf { v -> v >= 0 }, c.valueOrNull("inbound"),
-                    c.valueOrNull("peer"), c.optInt("uid", -1).takeIf { v -> v >= 0 },
+                    c.valueOrNull("peer"),
                     c.counter("age_ms"), tx, rx, speed)
             }, if (at == 0L || elapsed > 5000) emptyList() else (history + sample).takeLast(60), time,
             j.optLong("rss_kib", 0), cpu, j.optString("version", ""),
             if (at != 0L && elapsed <= 5000 && cpu != null && cpuMs != null) {
                 (cpu - cpuMs).coerceAtLeast(0) * 100 / elapsed
-            } else null, j.counter("send_drops"), j.counter("queue_drops"))
+            } else null, j.counter("send_drops"), j.counter("queue_drops"),
+            j.counter("quic_fallbacks"), j.counter("fec_sent"), j.counter("fec_skipped"))
     }
 }
 
-data class EngineState(val phase: Phase = Phase.OFF, val stats: Reading = Reading(), val problem: String = "") {
+data class EngineState(val phase: Phase = Phase.OFF, val stats: Reading = Reading(), val problem: String = "", val detached: Boolean = false) {
     val busy get() = phase == Phase.STARTING || phase == Phase.STOPPING
     val running get() = phase == Phase.RUNNING
 }
@@ -95,16 +96,24 @@ object Engine {
     val state = MutableStateFlow(EngineState())
     val events = MutableStateFlow(emptyList<Event>())
     val resumed = Channel<Unit>(Channel.CONFLATED)
-    @Volatile var visible = false
-        set(value) {
-            field = value
-            if (value) resumed.trySend(Unit)
+    internal val sampling = ScreenDemand { resumed.trySend(Unit) }
+
+    internal fun observe(token: Any, demand: Sampling) {
+        sampling.update(token, demand)
+        if (sampling.current != Sampling.CONNECTIONS) {
+            state.update { current ->
+                if (current.stats.links.isEmpty()) current
+                else current.copy(stats = current.stats.copy(links = emptyList()))
+            }
         }
+    }
+
     fun log(code: String, error: Boolean = false) {
         events.update { (listOf(Event(System.currentTimeMillis(), code, error)) + it).take(100) }
     }
 
     fun action(ctx: Context, action: String) {
+        if (state.value.problem == "recover") return
         runCatching {
             ContextCompat.startForegroundService(ctx, Intent(ctx, ProxyService::class.java).setAction(action))
         }.onFailure {
@@ -116,61 +125,63 @@ object Engine {
 
 private fun shellWord(value: String) = "'" + value.replace("'", "'\\''") + "'"
 
-class Native(private val ctx: Context) {
-    val dir: File get() = ctx.noBackupFilesDir
+class Native(private val ctx: Context, private val dir: File = ctx.noBackupFilesDir) {
     val binary get() = File(ctx.applicationInfo.nativeLibraryDir, "liblyris.so")
     val control get() = File(dir, "control.sock")
     val guard get() = File(dir, "guard.sock")
     private val uid = Process.myUid()
 
-    private fun launch(args: List<String>, input: String?, privileged: Boolean, capture: Boolean): java.lang.Process {
+    private fun launch(args: List<String>, privileged: Boolean, capture: Boolean): java.lang.Process {
         require(binary.canExecute())
         val argv = listOf(binary.absolutePath) + args
         val command = if (privileged) listOf("su", "-c", "exec " + argv.joinToString(" ", transform = ::shellWord)) else argv
-        val proc = ProcessBuilder(command).directory(dir)
+        return ProcessBuilder(command).directory(ctx.noBackupFilesDir)
             .redirectError(ProcessBuilder.Redirect.to(File("/dev/null")))
             .apply { if (!capture) redirectOutput(ProcessBuilder.Redirect.to(File("/dev/null"))) }
             .start()
+    }
+
+    private fun runtime(profile: Profile): String {
+        if (profile.mode == "mainland") OfflineRules.install(ctx)
+        return profile.runtime(dir)
+    }
+
+    fun client(profile: Profile): java.lang.Process {
+        require(!profile.root)
+        val input = runtime(profile)
+        val proc = launch(listOf(if (profile.vpn) "vpn" else "client", "-"), false, false)
         try {
-            proc.outputStream.use { if (input != null) it.write(input.toByteArray()) }
+            proc.outputStream.use { it.write(input.toByteArray()) }
             return proc
         } catch (e: Exception) {
-            proc.destroy()
+            proc.destroyForcibly()
             throw e
         }
     }
 
-    private fun runtime(profile: Profile): String {
-        val raw = profile.runtime(dir)
-        if (!profile.root || !profile.rules.contains("package")) return raw
-        val known = JSONObject()
-        val pm = ctx.packageManager
-        for ((name, _) in packages(ctx.applicationContext as android.app.Application)) {
-            val appUid = runCatching { pm.getPackageUid(name, 0) }.getOrNull() ?: continue
-            // Shared UIDs cannot be attributed to a unique package.
-            if (pm.getPackagesForUid(appUid)?.singleOrNull() == name) known.put(appUid.toString(), name)
-        }
-        return JSONObject(raw).put("packages", known).toString().also { require(it.toByteArray().size <= MAX_CONFIG) }
-    }
-
-    fun client(profile: Profile) = launch(listOf("client", "-"), runtime(profile), false, false)
-
-    fun guard(profile: Profile): java.lang.Process {
+    suspend fun daemon(profile: Profile) {
+        require(profile.root && dir == ctx.noBackupFilesDir)
+        android.system.Os.chmod(dir.absolutePath, 0x1c0) // private 0700
         val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        // Snapshot before granting root. A live VPN callback covers later changes.
+        @Suppress("DEPRECATION")
         require(cm.allNetworks.none { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true })
-        val ids = if (profile.appMode == "all") emptySet() else profile.packages.map {
-            ctx.packageManager.getPackageUid(it, 0)
-        }.toSet()
-        return launch(listOf("guard", guard.absolutePath, "$uid") + profile.guardArgs(ids, uid), null, true, false)
+        val args = listOf("daemon", guard.absolutePath, "$uid") + if (profile.lan) listOf("--lan") else emptyList()
+        invoke(args,
+            runtime(profile), privileged = true, seconds = 45)
     }
 
     private suspend fun invoke(
         args: List<String>, input: String? = null, privileged: Boolean = false, seconds: Long = 5,
     ): String = withContext(Dispatchers.IO) {
-        val proc = launch(args, input, privileged, true)
+        val proc = launch(args, privileged, true)
+        // A root permission dialog may block readers. Include stdin pipe
+        // backpressure in the deadline, even for a profile larger than a pipe.
+        val writer = async { proc.outputStream.use { if (input != null) it.write(input.toByteArray()) } }
         val output = async { proc.inputStream.use { it.bounded() } }
         try {
-            check(proc.waitFor(seconds, TimeUnit.SECONDS) && proc.exitValue() == 0)
+            check(runInterruptible { proc.waitFor(seconds, TimeUnit.SECONDS) } && proc.exitValue() == 0)
+            writer.await()
             output.await().decodeToString(throwOnInvalidSequence = true).trim()
         } finally {
             if (proc.isAlive) proc.destroyForcibly()
@@ -181,41 +192,29 @@ class Native(private val ctx: Context) {
     suspend fun probe(node: Node): Long =
         JSONObject(invoke(listOf("probe", "-"), node.fields().toString(), seconds = 20)).getLong("rtt_ms")
 
-    suspend fun route(profile: Profile, host: String, port: Int, network: String, app: String): JSONObject =
+    suspend fun route(profile: Profile, host: String, port: Int, network: String): JSONObject =
         withContext(Dispatchers.IO) {
             require(host.length in 1..253 && !host.startsWith('-') && port in 1..65535)
             val args = mutableListOf("route", "-", host, "$port", network)
-            if (profile.root) {
-                args += listOf("--inbound", "tproxy")
-                if (app.isNotEmpty()) {
-                    val target = ctx.packageManager.getPackageUid(app, 0)
-                    args += listOf("--uid", target.toString(), "--package", app)
-                }
+            if (profile.root || profile.vpn) {
+                args += listOf("--inbound", if (profile.root) "tproxy" else "vpn")
             }
             JSONObject(invoke(args, runtime(profile)))
         }
 
-    suspend fun dns(profile: Profile, host: String): JSONObject {
+    suspend fun dns(profile: Profile, host: String): JSONObject = withContext(Dispatchers.IO) {
         require(host.length in 1..253 && !host.startsWith('-'))
-        return JSONObject(invoke(listOf("dns", "-", host), profile.runtime(dir), seconds = 15))
+        JSONObject(invoke(listOf("dns", "-", host), runtime(profile), seconds = 15))
     }
 
-    suspend fun control(cmd: String): String = withContext(Dispatchers.IO) {
-        require(cmd == "status" || cmd == "stop" || cmd == "network")
+    suspend fun control(cmd: String): JSONObject = withContext(Dispatchers.IO) {
+        require(cmd == "status" || cmd == "summary" || cmd == "stop" || cmd == "network")
         LocalSocket().use { socket ->
             socket.connect(LocalSocketAddress(control.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
             check(socket.peerCredentials.uid == uid)
             socket.soTimeout = 3000
             socket.outputStream.write((cmd + "\n").toByteArray())
-            val input = socket.inputStream.buffered()
-            val result = java.io.ByteArrayOutputStream()
-            while (result.size() <= MAX_CONFIG) {
-                val c = input.read()
-                if (c == -1 || c == 10) break
-                result.write(c)
-            }
-            require(result.size() in 1..MAX_CONFIG)
-            result.toByteArray().decodeToString(throwOnInvalidSequence = true)
+            JSONObject(socket.inputStream.controlLine())
         }
     }
     suspend fun enroll(uri: String): Node {
@@ -225,64 +224,26 @@ class Native(private val ctx: Context) {
     suspend fun recover() = invoke(listOf("recover", uid.toString()), privileged = true, seconds = 35)
 }
 
-class ProxyService : Service() {
+class ProxyService : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val native by lazy { Native(this) }
     private val cm by lazy { getSystemService(ConnectivityManager::class.java) }
     private val lock = Mutex()
-    @Volatile private var core: java.lang.Process? = null
-    @Volatile private var helper: java.lang.Process? = null
-    private var session: Job? = null
+    @Volatile private var session: Job? = null
     @Volatile private var lastRequest = 0
     @Volatile private var sessionRequest = 0
-    private var registered = false
+    @Volatile private var recoveryRequired = false
     private var zh = false
-    @Volatile private var network: Network? = null
-    @Volatile private var properties: LinkProperties? = null
-    private var change: Job? = null
 
-    private fun notifyNetworkChange() {
-        change?.cancel()
-        change = scope.launch {
-            delay(300)
-            if (Engine.state.value.running) {
-                runCatching { native.control("network") }
-                    .onSuccess { Engine.log("network") }.onFailure { Engine.log("network", true) }
-            }
+    @Volatile private var vpnActive = false
+
+    override fun onRevoke() {
+        if (vpnActive) {
+            Engine.log("vpn_permission", true)
+            session?.cancel()
+            stopSelf()
         }
     }
 
-    private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(available: Network) {
-            val changed = network != available
-            network = available
-            if (changed) {
-                properties = null
-                notifyNetworkChange()
-            }
-        }
-        override fun onLinkPropertiesChanged(current: Network, link: LinkProperties) {
-            if (current != network) return
-            val old = properties
-            properties = link
-            if (old != null && (old.mtu != link.mtu || old.linkAddresses != link.linkAddresses ||
-                    old.dnsServers != link.dnsServers || old.isPrivateDnsActive != link.isPrivateDnsActive)) {
-                notifyNetworkChange()
-            }
-        }
-        override fun onCapabilitiesChanged(current: Network, caps: NetworkCapabilities) {
-            if (helper != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                Engine.state.value.running) {
-                Engine.log("vpn", true)
-                Engine.action(this@ProxyService, "stop")
-            }
-        }
-        override fun onLost(lost: Network) {
-            if (network == lost) network = null
-        }
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
     override fun onCreate() {
         super.onCreate()
         getSystemService(NotificationManager::class.java)
@@ -300,15 +261,15 @@ class ProxyService : Service() {
             .addAction(0, if (zh) "停止" else "Stop", stop).build()
     }
 
-    private fun publish(phase: Phase, error: String = "") {
-        Engine.state.value = EngineState(phase, problem = error)
+    private fun publish(phase: Phase, error: String = "", first: Reading = Reading(), detached: Boolean = false) {
+        Engine.state.value = EngineState(phase, first, error, detached)
         Engine.log(error.ifEmpty { phase.name }, error.isNotEmpty())
         runCatching { TileService.requestListeningState(this, ComponentName(this, LyrisTile::class.java)) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: "stop"
-        if (action == "start") {
+        if (action == "start" && session?.isActive == true) {
             sessionRequest = startId
             if (Engine.state.value.running) {
                 lastRequest = startId
@@ -322,16 +283,29 @@ class ProxyService : Service() {
         scope.launch {
             lock.withLock {
                 if (startId != lastRequest) return@withLock
+                if (Engine.state.value.problem == "recover") {
+                    stopSelfResult(startId)
+                    return@withLock
+                }
                 if (action == "stop" || action == "restart") {
+                    val detached = Engine.state.value.detached
                     publish(Phase.STOPPING)
                     session?.cancelAndJoin()
                     session = null
-                    cleanup()
+                    if (detached && !DetachedRoot.stop(this@ProxyService)) recoveryRequired = true
+                    if (startId != lastRequest) return@withLock
+                    if (recoveryRequired) {
+                        publish(Phase.ERROR, "recover")
+                        stopSelfResult(startId)
+                        return@withLock
+                    }
                 }
                 if (action == "stop") {
                     publish(Phase.OFF)
                     stopSelfResult(startId)
                 } else if (session?.isActive != true) {
+                    session?.join()
+                    if (startId != lastRequest) return@withLock
                     sessionRequest = startId
                     session = scope.launch { runSession() }
                 }
@@ -340,134 +314,189 @@ class ProxyService : Service() {
         return START_NOT_STICKY
     }
 
+    // Local and Android VPN sessions own a child, its sockets and callbacks.
+    // A late callback can only address the old session, never the next one.
     private suspend fun runSession() {
         publish(Phase.STARTING)
         var problem = "vault"
         var failure = false
+        var files: SessionFiles? = null
+        var native: Native? = null
+        var core: java.lang.Process? = null
+        var tunnel: ParcelFileDescriptor? = null
+        var monitor: SessionNetworks? = null
+        val watchers = mutableListOf<Job>()
         try {
             val profile = Vault.load(this)
             zh = profile.isChinese()
             problem = "config"
+            require(!profile.reviewRequired)
             require(profile.mode == "direct" || profile.nodes.isNotEmpty())
-            problem = "core"
-            core = native.client(profile)
             if (profile.root) {
                 problem = "guard"
-                withTimeoutOrNull(10_000) {
-                    while (!native.guard.exists()) {
-                        check(core?.isAlive == true)
-                        delay(100)
-                    }
-                    true
-                } ?: error("guard socket")
-                helper = native.guard(profile)
+                val first = DetachedRoot.start(this, profile)
+                publish(Phase.RUNNING, first = first, detached = true)
+                stopSelfResult(sessionRequest)
+                return
             }
-            val first = withTimeoutOrNull(if (profile.root) 45_000 else 12_000) {
+            if (profile.vpn) {
+                problem = "vpn_permission"
+                check(VpnService.prepare(this) == null)
+                vpnActive = true
+            }
+            problem = "core"
+            files = SessionFiles(noBackupFilesDir)
+            val child = Native(this, files.dir)
+            native = child
+            val status = StatusReader(child::control)
+            val networks = SessionNetworks(cm, scope, profile.root,
+                reset = { check(child.control("network").optBoolean("ok")) },
+                alert = { Engine.resumed.trySend(Unit) })
+            monitor = networks
+            currentCoroutineContext().ensureActive()
+            core = child.client(profile)
+            if (profile.vpn) {
+                problem = "vpn_tunnel"
+                tunnel = attachTunnel(files.dir)
+            }
+            val first = withTimeoutOrNull(12_000L) {
                 var stats: Reading? = null
+                var pause = 100L
                 while (stats == null) {
-                    check(core?.isAlive == true && helper?.isAlive != false)
-                    if (native.control.exists()) {
-                        stats = runCatching { reading(Reading()) }.getOrNull()
-                            ?.takeIf { !profile.root || it.transparent }
+                    check(core.isAlive)
+                    if (child.control.exists()) {
+                        stats = status.reading(Reading(), Sampling.SUMMARY)
                     }
-                    if (stats == null) delay(180)
+                    if (stats == null) {
+                        delay(pause)
+                        pause = (pause * 3 / 2).coerceAtMost(500L)
+                    }
                 }
                 stats
             } ?: error("startup")
-            network = cm.activeNetwork
-            properties = network?.let { cm.getLinkProperties(it) }
-            cm.registerDefaultNetworkCallback(callback)
-            registered = true
-            publish(Phase.RUNNING)
-            Engine.state.value = EngineState(Phase.RUNNING, first)
-            val label = if (profile.root) "Root · TPROXY" else "SOCKS5 + HTTP · 127.0.0.1:${profile.localPort}"
+            networks.register()
+            publish(Phase.RUNNING, first = first)
+            val label = if (profile.vpn) "VPN · Lyris" else "SOCKS5 + HTTP · 127.0.0.1:${profile.localPort}"
             getSystemService(NotificationManager::class.java).notify(70, notification(label))
-            // Waiting for process exit blocks in the OS and needs no periodic
-            // health timer while the UI is hidden.
-            listOfNotNull(core, helper).forEach { process ->
-                scope.launch {
-                    process.waitFor()
-                    Engine.resumed.trySend(Unit)
-                }
+            // Child exit and VPN conflicts wake the supervisor even without a
+            // visible UI. Suspending in receive() has no periodic wakeup.
+            watchers += scope.launch {
+                runInterruptible { core.waitFor() }
+                Engine.resumed.trySend(Unit)
             }
             var miss = 0
             problem = "exit"
             while (currentCoroutineContext().isActive) {
-                if (Engine.visible) withTimeoutOrNull(1_000L) { Engine.resumed.receive() }
-                else Engine.resumed.receive()
-                check(core?.isAlive == true && helper?.isAlive != false)
-                if (!Engine.visible) continue
-                val stats = runCatching { reading(Engine.state.value.stats) }.getOrNull()
+                val interval = Engine.sampling.current.delayMs(profile.preset == "power")
+                if (interval == null) Engine.resumed.receive()
+                else withTimeoutOrNull(interval) { Engine.resumed.receive() }
+                if (networks.conflict) {
+                    problem = "vpn"
+                    error("VPN conflict")
+                }
+                check(core.isAlive)
+                val mode = Engine.sampling.current
+                if (mode == Sampling.PAUSED) continue
+                val stats = status.reading(Engine.state.value.stats, mode)
                 if (stats == null) {
                     check(++miss < 3)
                 } else {
-                    check(!profile.root || stats.transparent)
                     miss = 0
-                    Engine.state.value = EngineState(Phase.RUNNING, stats)
+                    // A screen may have been hidden while a large response was in flight.
+                    if (Engine.sampling.current == mode) {
+                        Engine.state.update { if (it.running) it.copy(stats = stats) else it }
+                    }
                 }
             }
+        } catch (_: RecoveryNeeded) {
+            recoveryRequired = true
+            failure = true
+        } catch (_: TimeoutCancellationException) {
+            failure = true
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             failure = true
         } finally {
             withContext(NonCancellable) {
-                cleanup()
-                if (failure) {
-                    publish(Phase.ERROR, problem)
+                monitor?.close()
+                watchers.forEach { it.cancel() }
+                val clean = runCatching { cleanup(native, core) }.getOrDefault(false)
+                runCatching { tunnel?.close() }
+                vpnActive = false
+                if (core?.isAlive != true) runCatching { files?.removeAfterExit() }
+                if (failure || !clean) {
+                    publish(Phase.ERROR, if (recoveryRequired) "recover" else problem)
                     stopSelfResult(sessionRequest)
                 }
             }
         }
     }
 
-    private suspend fun reading(last: Reading) =
-        last.next(JSONObject(native.control("status")), SystemClock.elapsedRealtime())
+    private suspend fun StatusReader.reading(last: Reading, mode: Sampling): Reading? = try {
+        last.next(fetch(mode), SystemClock.elapsedRealtime())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
 
-    private suspend fun cleanup() {
-        change?.cancel()
-        if (registered) {
-            runCatching { cm.unregisterNetworkCallback(callback) }
-            registered = false
-        }
-        core?.let { p ->
-            if (p.isAlive) {
-                runCatching { native.control("stop") }
-                if (!p.waitFor(2, TimeUnit.SECONDS)) p.destroy()
-                if (!p.waitFor(2, TimeUnit.SECONDS)) p.destroyForcibly()
+    private suspend fun cleanup(
+        native: Native?, core: java.lang.Process?,
+    ): Boolean {
+        if (core != null && core.isAlive) {
+            runCatching { native?.control("stop") }
+            if (!core.waitFor(2, TimeUnit.SECONDS)) core.destroy()
+            if (!core.waitFor(2, TimeUnit.SECONDS)) {
+                core.destroyForcibly()
+                core.waitFor(2, TimeUnit.SECONDS)
             }
         }
-        core = null
-        helper?.let {
-            // A guard owns live firewall state. Never SIGKILL it during rollback.
-            if (!it.waitFor(10, TimeUnit.SECONDS) || it.exitValue() != 0) Engine.log("recover", true)
-        }
-        helper = null
+        return core?.isAlive != true
     }
 
     override fun onDestroy() {
         scope.cancel()
-        core?.destroy()
-        if (Engine.state.value.phase != Phase.ERROR) Engine.state.value = EngineState()
+        Engine.state.update { if (it.phase == Phase.ERROR || it.detached) it else EngineState() }
         super.onDestroy()
     }
-
 }
 
 class LyrisTile : TileService() {
+    private val ui = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var listening: Job? = null
+
     override fun onStartListening() {
         super.onStartListening()
+        listening?.cancel()
+        listening = ui.launch {
+            DetachedRoot.discover(this@LyrisTile)
+            refresh()
+        }
+    }
+    private fun refresh() {
         qsTile?.apply {
             state = if (Engine.state.value.running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             updateTile()
         }
+    }
+    override fun onStopListening() {
+        listening?.cancel()
+        super.onStopListening()
+    }
+    override fun onDestroy() {
+        ui.cancel()
+        super.onDestroy()
     }
     override fun onClick() {
         super.onClick()
         if (isLocked) unlockAndRun { toggle() } else toggle()
     }
     private fun toggle() {
-        if (!Engine.state.value.busy) Engine.action(this, if (Engine.state.value.running) "stop" else "start")
+        ui.launch {
+            DetachedRoot.discover(this@LyrisTile)
+            if (!Engine.state.value.busy) Engine.action(this@LyrisTile, if (Engine.state.value.running) "stop" else "start")
+        }
     }
 }
 

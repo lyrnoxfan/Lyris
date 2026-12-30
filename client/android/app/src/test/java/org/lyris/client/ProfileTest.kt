@@ -52,14 +52,89 @@ class ProfileTest {
         assertTrue(runCatching { node("block") }.isFailure)
     }
 
-    @Test fun uidRulesCannotBecomeGlobalByAccident() {
-        val p = Profile(appMode = "include", root = true)
-        assertTrue(runCatching { p.guardArgs(emptySet(), 10123) }.isFailure)
-        assertTrue(runCatching { p.guardArgs(setOf(10123), 10123) }.isFailure)
-        assertEquals(listOf("--include", "10002,10003", "--lan"),
-            p.guardArgs(setOf(10003, 10002), 10123))
-        assertEquals(listOf("--exclude", "10005"), p.copy(lan = false, appMode = "exclude")
-            .guardArgs(setOf(10005), 10123))
+    @Test fun vpnModeDoesNotEnterRootOrExposeControlSettingsFromImports() {
+        val p = Profile(nodes = listOf(node("test")), vpn = true, startOnBoot = true)
+        val saved = Profile.deserialize(p.serialize())
+        assertTrue(saved.vpn)
+        assertFalse(saved.root)
+        val config = JSONObject(saved.runtime(File("/private/session")))
+        assertFalse(config.getBoolean("transparent"))
+        assertFalse(config.has("guard") || config.has("vpn") || config.has("packages"))
+        assertEquals("/private/session/control.sock", config.getString("control"))
+        assertTrue(runCatching { p.copy(root = true) }.isFailure)
+        val password = key()
+        val restored = Vault.restore(Vault.backup(p, password), password)
+        assertFalse(restored.vpn || restored.root || restored.startOnBoot)
+    }
+
+    @Test fun legacyRestrictedProfilesNeverExpandCaptureSilently() {
+        val old = JSONObject(Profile(nodes = listOf(node("test")), root = true, startOnBoot = true)
+            .serialize().decodeToString())
+        for (mode in listOf("include", "exclude")) {
+            old.put("appMode", mode).put("packages", JSONArray().put("org.example"))
+            val restored = Profile.deserialize(old.toString().toByteArray())
+            assertTrue(restored.reviewRequired)
+            assertFalse(restored.root || restored.vpn || restored.startOnBoot)
+            assertTrue(runCatching { restored.runtime(File("/private")) }.isFailure)
+            assertTrue(Profile.deserialize(restored.serialize()).reviewRequired)
+        }
+        old.put("appMode", "all")
+        assertTrue(Profile.deserialize(old.toString().toByteArray()).root)
+        old.put("rules", """[{"all":[{"uid":12000}],"outbound":"proxy"}]""")
+        assertTrue(Profile.deserialize(old.toString().toByteArray()).reviewRequired)
+        val current = JSONObject(Profile().serialize().decodeToString())
+        assertFalse(current.has("appMode") || current.has("packages"))
+        assertTrue(runCatching { Profile(vpn = true, root = true) }.isFailure)
+    }
+
+    @Test fun chainsAreOrderedAndNeverBecomeImplicitFailover() {
+        val paris = node("Paris").edited("Paris", "entry.example:443", "quic", "Lab")
+        val berlin = node("Berlin").edited("Berlin", "relay.example:443", "tcp", "Lab")
+        val oslo = node("Oslo").edited("Oslo", "exit.example:443", "quic", "Lab")
+        val initial = Profile(nodes = listOf(paris, berlin, oslo), mode = "direct")
+        val hops = NodeChain("North", listOf("Paris", "Berlin", "Oslo"))
+        val saved = initial.saveChain(null, hops, false)
+        assertNull(saved.chain)
+        val p = saved.activate("North")
+        assertEquals("proxy", p.mode)
+        val runtime = JSONObject(p.runtime(File("/private")))
+        assertEquals(3, runtime.getJSONArray("chain").length())
+        assertEquals("Berlin", runtime.getJSONArray("chain").get(1))
+        assertFalse(runtime.has("chains"))
+        assertEquals(hops, Profile.deserialize(p.serialize()).chain)
+        val changed = p.edited("Oslo", oslo.edited("Nord", "end.example:443", "auto", "", "end.example"))
+        assertEquals("Nord", changed.chain?.hops?.last())
+        val order = hops.hops.moveHop(2, 0)
+        assertEquals(listOf("Oslo", "Paris", "Berlin"), order)
+        val reordered = p.saveChain("North", NodeChain("West", order), false)
+        assertEquals("West", reordered.activeChain)
+        assertTrue(runCatching { p.selected(oslo) }.isFailure)
+        assertTrue(runCatching { p.copy(nodes = listOf(paris, oslo)) }.isFailure)
+        assertTrue(runCatching { p.copy(chains = emptyList()) }.isFailure)
+        assertTrue(runCatching { NodeChain("repeat", listOf("Paris", "Paris")) }.isFailure)
+        assertTrue(runCatching { NodeChain("short", listOf("Paris")) }.isFailure)
+        assertTrue(runCatching { NodeChain("long", listOf("a", "b", "c", "d", "e")) }.isFailure)
+        assertTrue(runCatching { p.edited("Berlin", berlin.edited("Berlin", "ENTRY.example:443", "quic", "")) }.isFailure)
+        assertTrue(runCatching { p.saveChain(null, NodeChain("Unknown", listOf("Oslo", "Rome")), false) }.isFailure)
+        val off = p.activate(null)
+        assertEquals(0, JSONObject(off.runtime(File("/private"))).getJSONArray("chain").length())
+        assertEquals(hops, off.chains.single())
+        assertEquals("mainland", JSONObject(p.copy(mode = "mainland").runtime(File("/private"))).getString("mode"))
+    }
+
+    @Test fun dnsFormValidatesBootstrapAndPreservesAdvancedOptions() {
+        fun endpoint(type: String, host: String = "", ip: String = "") = JSONObject(
+            dnsForm(type, host, ip, "ipv6_only", true, "{}")).getJSONArray("servers").getJSONObject(0)
+        assertEquals("lyris://proxy", endpoint("dns_proxy").getString("address"))
+        assertEquals("system", endpoint("dns_system").getString("address"))
+        assertEquals("tls://dns.example", endpoint("dot", "dns.example", "192.0.2.3").getString("address"))
+        assertEquals("192.0.2.3", endpoint("doh", "https://dns.example/query", "192.0.2.3").getString("bootstrap"))
+        assertTrue(runCatching { endpoint("doh", "http://dns.example/query") }.isFailure)
+        assertTrue(runCatching { endpoint("dot", "dns.example") }.isFailure)
+        val advanced = JSONObject(dnsForm("custom", "", "", "auto", true,
+            """{"fake_ip":{"ttl":90},"cache_capacity":64}"""))
+        assertEquals(90, advanced.getJSONObject("fake_ip").getInt("ttl"))
+        assertEquals(64, advanced.getInt("cache_capacity"))
     }
 
     @Test fun backupAuthenticatedAndPrivilegesReset() {
@@ -91,11 +166,12 @@ class ProfileTest {
 
     @Test fun connectionRatesSurviveReorderingWithoutCrossingIds() {
         fun link(id: Int, counter: Int) = JSONObject().put("id", id).put("target", "test.example:443")
-            .put("network", "tcp").put("outbound", "proxy").put("uid", 10004)
+            .put("network", "tcp").put("outbound", "proxy")
             .put("peer", "preferred").put("rule", JSONObject.NULL).put("inbound", "tproxy")
             .put("age_ms", 5600).put("tx", counter).put("rx", counter * 2)
         val j = JSONObject().put("uptime", 42).put("tx", 1000).put("rx", 2000)
             .put("active", 2).put("rtt_ms", 3).put("lost_packets", 1).put("recovered", 2)
+            .put("fec_sent", 21).put("fec_skipped", 2).put("quic_fallbacks", 1)
             .put("queue_drops", 3).put("send_drops", 4).put("cpu_ms", 200).put("transparent", true)
         j.put("connections", JSONArray().put(link(0, 100)).put(link(1, 15)))
         val first = Reading().next(j, 1000)
@@ -105,12 +181,14 @@ class ProfileTest {
         assertEquals(Sample(5, 10), next.links.first().speed)
         assertNull(next.links[1].speed)
         assertNull(next.links.first().rule)
-        assertEquals(10004, next.links.first().uid)
         assertEquals("preferred", next.links.first().peer)
         assertEquals(5600L, next.links.first().ageMs)
         assertEquals(10L, next.cpuPct)
         assertEquals(3L, next.queueDrops)
         assertEquals(4L, next.sendDrops)
+        assertEquals(21L, next.fecSent)
+        assertEquals(2L, next.fecSkipped)
+        assertEquals(1L, next.quicFallbacks)
         assertNull(next.next(j.put("cpu_ms", JSONObject.NULL), 4000).cpuPct)
         assertNull(next.next(j, 10_000).links.first().speed)
     }

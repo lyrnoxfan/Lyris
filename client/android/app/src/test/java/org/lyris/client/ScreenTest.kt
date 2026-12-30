@@ -13,6 +13,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import org.json.JSONObject
+import java.util.Base64
+import java.security.SecureRandom
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [37], qualifiers = "en-rUS-w411dp-h890dp-normal-long-notround-port-notnight-xhdpi")
@@ -37,19 +40,19 @@ class ScreenTest {
     }
 
     @Test fun firstRunNavigationAndLifecycle() {
-        ui.waitUntil(30_000) { ui.onAllNodesWithText("Get started").fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(30_000) { ui.onAllNodesWithText("Proxy nodes").fetchSemanticsNodes().isNotEmpty() }
         capture("home")
-        ui.onNodeWithText("Add node").performClick()
+        ui.onNodeWithContentDescription("Add node").performClick()
         ui.onNodeWithText("I trust this source").assertExists()
         ui.onNodeWithText("Cancel").performClick()
-        val pages = listOf("Nodes" to "Add a trusted node", "Routing" to "Traffic mode",
+        val pages = listOf("Overview" to "Get started", "Routing" to "Traffic mode",
             "Activity" to "This session", "Settings" to "Connection")
         for ((page, target) in pages) {
             ui.onNodeWithText(page).performClick()
             ui.onNodeWithText(target).assertExists()
             capture(page.lowercase())
         }
-        ui.onNodeWithText("Root · TPROXY").performClick()
+        ui.onNodeWithText("Root").performClick()
         ui.onNodeWithText("Enable").assertExists()
         ui.onNodeWithText("Cancel").performClick()
         ui.runOnIdle {
@@ -61,17 +64,61 @@ class ScreenTest {
         ui.onNodeWithText("Cancel").performClick()
         ui.activityRule.scenario.recreate()
         ui.waitUntil(30_000) { ui.onAllNodesWithText("Connection").fetchSemanticsNodes().isNotEmpty() }
-        ui.onNodeWithText("Home").performClick()
-        ui.onNodeWithText("Get started").assertExists()
+        ui.onNodeWithText("Nodes").performClick()
+        ui.onNodeWithText("Proxy nodes").assertExists()
         ui.runOnIdle {
             val model = ViewModelProvider(ui.activity)[AppModel::class.java]
             model.config.value = Profile(theme = "black", language = "zh", accent = "blue")
         }
-        ui.onNodeWithText("开始使用").assertExists()
+        ui.onNodeWithText("代理节点").assertExists()
         capture("home-zh-black")
         ui.onNodeWithText("设置").performClick()
         ui.onNodeWithText("性能预设").assertExists()
         capture("settings-zh-black")
+        ui.onNodeWithText("节点").performClick()
+        // Ephemeral UI fixtures use reserved example names and random invalid DER.
+        // No networking, provisioning, simulated latency or stored key material.
+        val fixture = fixture()
+        ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java].config.value = fixture }
+        ui.onNodeWithText("双跳示例").assertExists()
+        capture("nodes")
+        ui.onNodeWithContentDescription("编辑 双跳示例").performClick()
+        ui.onNodeWithText("添加中继").performScrollTo().performClick()
+        ui.onNodeWithText("选择节点").performClick()
+        ui.onNodeWithText("中继示例").performClick()
+        ui.onNodeWithContentDescription("上移第 2 跳").performClick()
+        ui.onNodeWithContentDescription("下移第 1 跳").performClick()
+        ui.onNodeWithText("保存并启用").assertIsEnabled()
+        capture("chain-editor")
+        ui.onNodeWithContentDescription("返回").performClick()
+        ui.onNodeWithText("停用链路").assertExists()
+        capture("chains")
+        ui.onNodeWithContentDescription("返回").performClick()
+        ui.onNodeWithText("路由").performClick()
+        ui.onNodeWithText("大陆直连").assertExists()
+        ui.onNodeWithText("DNS").performClick()
+        ui.onNodeWithText("DoH").performClick()
+        ui.onNodeWithText("HTTPS URL").assertExists()
+        ui.onNodeWithText("取消").performClick()
+        ui.runOnIdle {
+            ViewModelProvider(ui.activity)[AppModel::class.java].config.value = fixture.copy(reviewRequired = true)
+        }
+        ui.onNodeWithText("旧版配置需要确认").assertExists()
+        ui.onNodeWithText("仅本地模式").assertExists()
+        ui.onNodeWithText("启动").assertDoesNotExist()
         assertEquals(Phase.OFF, Engine.state.value.phase)
+    }
+
+    private fun fixture(): Profile {
+        val random = SecureRandom()
+        fun material() = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(48).also(random::nextBytes))
+        fun node(name: String, host: String, transport: String, group: String) =
+            Node(JSONObject().put("name", name).put("addr", "$host.example:443")
+                .put("server_name", "$host.example").put("ca", material()).put("cert", material())
+                .put("key", material()).put("transport", transport).toString(), group)
+        val nodes = listOf(node("入口示例", "entry", "quic", "测试"),
+            node("中继示例", "relay", "tcp", "测试"), node("出口示例", "exit", "quic", "测试"))
+        return Profile(nodes = nodes, language = "zh", theme = "light", mode = "mainland")
+            .saveChain(null, NodeChain("双跳示例", listOf("入口示例", "出口示例")), true)
     }
 }

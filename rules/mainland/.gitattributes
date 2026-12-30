@@ -1,0 +1,3 @@
+*.idx text eol=lf
+pins.json text eol=lf
+update.py text eol=lf

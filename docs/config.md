@@ -57,13 +57,13 @@ lyris dns device/client.json localhost
 | `listen` | `127.0.0.1:1080` | 数字回环地址。混合入口接受 SOCKS5 CONNECT、UDP ASSOCIATE、HTTP/1.x CONNECT 和绝对 HTTP URL。明文 HTTP 升级或分块请求需要使用 CONNECT。 |
 | `dns_listen` | 关闭 | 可选数字回环地址，同时监听 TCP 和 UDP。生成的用户配置写入 `127.0.0.1:1053`。 |
 | `control` | `control.sock` | 本地 Unix 流套接字路径，父目录必须存在。 |
-| `nodes` | 空数组 | 全局代理需要至少一个节点。直连或下述本地规则可留空。数组顺序决定候选顺序，名称非空且唯一。 |
-| `mode`、`rules` | `proxy`、空数组 | 支持 `direct`、`proxy`（别名 `global`）和 `rule`（别名 `rules`），规则模式首条命中。详见[路由](routing.md)。 |
+| `nodes` | 空数组 | 全局代理和中国大陆直连模式需要至少一个节点。直连或下述本地规则可留空。数组顺序决定候选顺序，名称非空且唯一。 |
+| `mode`、`rules` | `proxy`、空数组 | 支持 `direct`、`proxy`（别名 `global`）、`rule`（别名 `rules`）和 `mainland`。后两者按自定义规则首条命中，`mainland` 再按离线大陆表判断。详见[路由](routing.md)。 |
 | `upstreams` | 空对象 | 名称到 `socks5://127.0.0.1:1081` 或 `http://127.0.0.1:8080` 形式地址的映射。使用数字地址和端口，不含认证信息。HTTP 上游限 TCP。 |
 | `dns` | 直连或无节点用系统，其余经出口 | 见 [DNS](dns.md)。默认系统路径超时为 3000 ms。使用隐式出口路径时默认超时为 15000 ms。节点自身地址的引导解析使用操作系统，使用数字地址可避免引导依赖。 |
 | `max_connections` | 256 | 1 至 65536 的并发上限。更改后需要重启。低内存设备先保持默认值并观察资源。 |
 | `preset`、`custom` | `auto`、未设置 | 与服务端共用的 QUIC 参数，见下文。 |
-| `transparent`、`guard` | false、未设置 | 启用时需要独立的守护进程套接字路径。客户端只通过 guard 接收流量，关闭独立 mixed 和 DNS 监听器，避免本机应用绕过 UID 分流。仅设置布尔值不会安装转发规则。 |
+| `transparent`、`guard` | false、未设置 | 启用时需要独立的守护进程套接字路径。客户端只通过 guard 接收流量，关闭独立 mixed 和 DNS 监听器，避免本机应用绕过透明接管。仅设置布尔值不会安装转发规则。 |
 | `packages` | 空对象 | 字符串形式 UID 到包名的映射，例如 `{"10234":"org.example.app"}`。 |
 
 如果 `rule` 或 `rules` 模式不配置节点，所有规则的出站必须为 `direct` 或 `block`，末条必须为无条件的 `{"outbound":"block"}`，可附 `name`。[本机示例](../configs/loopback.json)只放行目标地址为 `127.0.0.1` 或 `::1` 的请求，并优先拒绝代理自身端口。没有节点时，DNS 不能引用 `lyris://` 出站。
@@ -154,7 +154,7 @@ lyris renew-server --dir authority --out server-new.json
 
 `send_drops` 统计 QUIC 数据报发送等待超时，`queue_drops` 统计本地有界队列拒收的数据报。`lost_packets` 由 QUIC 路径统计采样，`recovered` 统计 FEC 解码恢复的源分片。单位不同，不能用两者直接相除作为恢复率。
 
-在有授权和独立恢复方式的设备上，Root 辅助命令为 `lyris guard ABSOLUTE_SOCKET APP_UID`，可用 `--include` 或 `--exclude` 指定逗号分隔的 UID，`--lan` 允许局域网绕行。Android 要求双栈。紧急恢复使用同一二进制的 `lyris recover APP_UID`，以 Root 身份执行，只清理对应 UID 的托管规则。测试机以外不要手工试装系统规则。
+在有授权和独立恢复方式的设备上，Android 使用 [独立守护](daemon.md) 启动 `lyris daemon ABSOLUTE_GUARD_SOCKET APP_UID`，通过标准输入接收配置。默认接管本机应用，排除 Root 与 Lyris 自身。`--lan` 允许局域网绕行。已有 CLI 集成可继续使用 `lyris guard ABSOLUTE_SOCKET APP_UID` 对接单独启动的内核，兼容原有 UID 参数。Android 要求双栈。紧急恢复使用同一二进制的 `lyris recover APP_UID`，以 Root 身份执行，只清理对应 UID 的托管规则。测试机以外不要手工试装系统规则。
 
 结束本机示例时在原 shell 中停止两端，保管或销毁本次生成的私密目录。
 

@@ -27,14 +27,23 @@ import androidx.compose.ui.window.SecureFlagPolicy
 val Chinese = staticCompositionLocalOf { false }
 @Composable fun t(zh: String, en: String): String = if (Chinese.current) zh else en
 @Composable fun label(value: String) = when (value) {
+    "dns_system" -> t("系统", "System")
+    "dns_proxy" -> t("代理", "Proxy")
+    "doh" -> "DoH"
+    "dot" -> "DoT"
+    "vpn_tunnel" -> t("VPN 接口无法启动，请检查系统设置", "VPN interface unavailable. Check system settings.")
+    "vpn_permission" -> t("请从首页启动并允许系统 VPN 权限", "Start from Home to grant VPN access")
+    "local_mode" -> t("本地代理", "Local")
+    "root_mode" -> "Root"
+    "vpn_mode" -> "VPN"
+    "mainland" -> t("大陆直连", "Mainland China")
     "vpn" -> t("检测到其他 VPN，已停止接管", "Stopped interception after detecting a VPN")
     "export" -> t("日志导出", "Report export")
     "suffix" -> t("域名后缀", "Suffix")
     "domain" -> t("域名", "Domain")
     "keyword" -> t("关键词", "Keyword")
     "port" -> t("端口", "Port")
-    "package" -> t("包名", "Package")
-    "ip", "cidr", "uid", "udp" -> value.uppercase()
+    "ip", "cidr", "udp" -> value.uppercase()
     "ipv4_first" -> t("优先 IPv4", "IPv4 first")
     "ipv6_first" -> t("优先 IPv6", "IPv6 first")
     "ipv4_only" -> t("仅 IPv4", "IPv4 only")
@@ -53,9 +62,6 @@ val Chinese = staticCompositionLocalOf { false }
     "direct" -> t("全局直连", "Direct")
     "rules" -> t("规则分流", "Rules")
     "block" -> t("拦截", "Block")
-    "all" -> t("全部应用", "All apps")
-    "include" -> t("仅所选应用", "Include only")
-    "exclude" -> t("排除所选应用", "Exclude")
     "auto" -> t("自动", "Auto")
     "balanced" -> t("均衡", "Balanced")
     "latency" -> t("低延迟", "Low latency")
@@ -66,7 +72,7 @@ val Chinese = staticCompositionLocalOf { false }
     "quic" -> "QUIC"
     "tcp" -> "TCP"
     "core" -> t("内核无法启动，请检查配置和端口", "Check the configuration and ports")
-    "guard" -> t("检查 Root、VPN 冲突、双栈 TPROXY 与应用列表", "Check root access, VPN conflicts, dual-stack TPROXY and app selection")
+    "guard" -> t("检查 Root、VPN 冲突和双栈 TPROXY", "Check root access, VPN conflicts and dual-stack TPROXY")
     "exit" -> t("内核失去响应，请检查网络并按需恢复", "Core stopped responding. Check networking and recover if needed.")
     "vault" -> t("无法解密配置", "Cannot decrypt settings")
     "foreground" -> t("系统限制后台启动，请从首页连接", "Background launch restricted. Connect from Home.")
@@ -94,7 +100,7 @@ val Chinese = staticCompositionLocalOf { false }
             if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
         } else {
             val base = when (profile.accent) {
-                "blue" -> Color(0xff4554ab)
+                "blue" -> Color(0xff145fb9)
                 "rose" -> Color(0xff9b415a)
                 "jade", "dynamic" -> Color(0xff126454)
                 else -> Color(android.graphics.Color.parseColor(profile.accent))
@@ -104,17 +110,17 @@ val Chinese = staticCompositionLocalOf { false }
                 if (dark && primary.luminance() < .45f) primary = lerp(primary, Color.White, .18f)
                 if (!dark && primary.luminance() > .16f) primary = lerp(primary, Color.Black, .2f)
             }
-            val bg = if (dark) Color(0xff101716) else Color(0xfff6f8f4)
-            val fg = if (dark) Color(0xffeff6f1) else Color(0xff142825)
-            val faint = if (dark) Color(0xffb2c4be) else Color(0xff516560)
+            val bg = if (dark) Color(0xff12141b) else Color(0xfffcfcff)
+            val fg = if (dark) Color(0xfff2f4fd) else Color(0xff11151d)
+            val faint = if (dark) Color(0xffbac1d0) else Color(0xff606776)
             val tint = lerp(bg, primary, if (dark) .22f else .14f)
             (if (dark) darkColorScheme() else lightColorScheme()).copy(
-                primary = primary, onPrimary = if (dark) Color(0xff101716) else Color.White,
+                primary = primary, onPrimary = if (dark) Color(0xff12141b) else Color.White,
                 primaryContainer = tint, onPrimaryContainer = fg,
                 secondary = primary, secondaryContainer = tint, onSecondaryContainer = fg,
                 background = bg, onBackground = fg, surface = bg, onSurface = fg,
                 surfaceContainerLowest = if (dark) Color(0xff111a18) else Color.White,
-                surfaceContainerLow = if (dark) Color(0xff182321) else Color.White,
+                surfaceContainerLow = if (dark) Color(0xff1b2029) else Color.White,
                 surfaceContainer = bg, surfaceContainerHigh = lerp(bg, fg, .055f),
                 surfaceContainerHighest = lerp(bg, fg, .085f), surfaceVariant = lerp(bg, fg, .07f),
                 onSurfaceVariant = faint, outlineVariant = lerp(bg, fg, .14f), outline = faint,

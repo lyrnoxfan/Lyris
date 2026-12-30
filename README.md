@@ -4,7 +4,11 @@
 
 Lyris 是一套独立实现的网络代理。一个 Rust 可执行文件可运行客户端、Linux 出口或中继，也负责身份管理。Android 客户端用 Kotlin 和 Jetpack Compose 编写，APK 内置 ARM64 内核。转发协议使用相互认证的 TLS 1.3、原生 QUIC 双向流和 DATAGRAM。没有对其他代理程序的运行依赖。
 
-**0.1 是工程测试版。** 请先在授权的本地环境验证。Android 17、KernelSU、双栈 TPROXY、休眠恢复和长期耗电尚未在目标设备上验收。弱网实验中，极端丢包时数据报交付率很低。请勿把调试签名的 APK 当作日常唯一网络入口。
+[0.2 使用指南](docs/0.2.md) · [中国大陆规则来源](rules/mainland/README.md) · [独立 Root 会话](docs/daemon.md)
+
+从「节点」搜索或导入设备配置。选取已有节点即可按入口到出口保存一条链路。路由可选择中国大陆直连，未识别的目标默认走代理。Android 已移除应用分流。
+
+**0.2.0 仍需真机验收。** 请先在授权的本地环境验证。Android 17、KernelSU、双栈 TPROXY、休眠恢复和长期耗电尚未在目标设备上验收。弱网实验中，极端丢包时数据报交付率很低。请勿把调试签名的 APK 当作日常唯一网络入口。
 
 ## 从本机开始
 
@@ -13,6 +17,7 @@ Linux 需要稳定版 Rust、C 编译器、Python 3.10+ 和 OpenSSL。锁文件�
 ```sh
 cargo build --locked
 python3 tests/e2e.py
+python3 tests/client_chain.py
 ```
 
 测试使用临时目录和独立 CA，启动本地客户端、中继、出口、受限出口、HTTPS、DNS 与回显服务。它验证数据内容、错误凭据、策略重载、故障和重连。测试中的内网放行参数仅用于回环环境。若已有本机可执行文件，设置 `LYRIS_BIN` 指向它可跳过编译。只需检查本机规则时，也可使用[无凭据的回环示例](configs/README.md)。
@@ -33,7 +38,7 @@ admin="$HOME/lyris-authority"
 ```
 
 3. 按 [Linux 教程](docs/deploy.md) 启动前台进程、systemd 或 Docker Compose 服务。按需允许获授权客户端访问 UDP 和 TCP 4433。默认拒绝本机、私网和常见云元数据目标。请先核对出口防火墙。
-4. 安装 `lyris-arm64-test.apk`。从可信渠道导入设备专属的 `phone.json`，或使用[一次性邀请](docs/config.md)。上面的 SVG 是含设备私钥的敏感导出，宜在可信离线设备上展示或转为位图。先验证本地代理，再按 [Android 指南](client/android/README.md) 准备恢复脚本和开启 Root。正常运行无需 Termux、额外模块或 VpnService。
+4. 安装 `Lyris-v0.2.0-arm64-v8a.apk`。从可信渠道导入设备专属的 `phone.json`，或使用[一次性邀请](docs/config.md)。上面的 SVG 是含设备私钥的敏感导出，宜在可信离线设备上展示或转为位图。先验证本地代理，再按 [Android 指南](client/android/README.md) 准备恢复脚本和开启 Root。Root 接管无需 Termux 或额外模块。免 Root 设备可选择 VPN 并允许系统授权。
 5. Linux 客户端将个人配置放入独立 0700 目录并设置为 0600。进入该目录运行 `lyris client phone.json`。默认混合代理为 `127.0.0.1:1080`，DNS 为 `127.0.0.1:1053`。用 `lyris status control.sock` 查看真实连接、`lyris stop control.sock` 停止。透明模式会关闭上述两个独立端口。
 
 ## 设计和使用

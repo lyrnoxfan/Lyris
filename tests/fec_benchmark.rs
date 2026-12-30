@@ -251,10 +251,8 @@ impl Path {
                         );
                     }
                 }
-                for frame in
-                    encoder.encode(&payload, client.max_datagram_size().context("no DATAGRAM")?)?
-                {
-                    if frame[0] == 2 && client.datagram_send_buffer_space() < frame.len() {
+                for frame in encoder.encode_for(client, &payload)? {
+                    if frame[0] == 2 && !encoder.admit_repair(client, frame.len()) {
                         continue;
                     }
                     // Preserve the fixed offered load even if a sender queue fills.
@@ -415,6 +413,10 @@ async fn run(
             )
         }
     };
+    let (source_drops, skipped_repairs) = match &path {
+        Path::Udp { .. } => (0, 0),
+        Path::Quic { encoder, .. } => encoder.queue_drops(),
+    };
     let rebuilt = seen.decoder.recovered();
     let limited = seen.decoder.limited();
     {
@@ -464,7 +466,7 @@ async fn run(
         "goodput_mbps":goodput,"forward_datagrams":counter.datagrams,"forward_bytes":counter.bytes,
         "forward_dropped":counter.dropped,"physical_sources_missing":missing,"repaired_missing":saved,
         "reconstructed_symbols":rebuilt,"limited":limited,"repair_bytes_generated":repair_bytes,
-        "repair_packets_generated":repair_packets,"quinn_lost_packets":quinn_lost,"quinn_rtt_ms":rtt,
+        "source_queue_drops":source_drops,"skipped_repairs":skipped_repairs,"repair_packets_generated":repair_packets,"quinn_lost_packets":quinn_lost,"quinn_rtt_ms":rtt,
         "cpu_ms":cpu_end-cpu_start,"cpu_wall_ms":elapsed,"rss_kib":rss,"recovery_ms":recovery,
         "suspended_ms":ms(resumed-outage),"outage_drops":counter.blackout_drops
     }))

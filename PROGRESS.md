@@ -1,11 +1,7 @@
-# Working state / 开发状态
+# 开发状态 · Working state
 
-Local main, repository-local identity `lyrnoxfan <114891841+lyrnoxfan@users.noreply.github.com>`. GitHub rejected private repository creation for the current integration. No remote changes or publication. All credential-bearing fixtures are temporary.
-
-Verified on Linux x86-64 with Rust 1.101.0. The current core passed 41 regular Rust tests, isolated IPv4 TPROXY, the complete process suite, encrypted DNS, transparent-only listener and IPC checks, schema comparisons, connection churn and a simulated two-sided UDP rebind. The separate FEC and weak-network experiments are in benchmarks. Extreme loss results are a release risk. See TEST_REPORT.md for the final per-artifact verification matrix.
-
-Linux AMD64 release ran in three isolated distribution images. The Linux ARM64 ELF passed end-to-end tests via QEMU. Both Linux artifacts passed independent Python TLS and QUIC interoperability tests. Android ARM64 PIE, a debug-signed APK and two rounds of native host renders were produced. Gradle recorded 8 passing tests. No hardware was used.
-
-Resume with git status, PLAN.md and TEST_REPORT.md. Re-run scripts/verify.sh with Python validation dependencies, then scripts/test-tproxy.sh on a capable Linux host. Run client/android/scripts/build.sh with the specified SDK and verify the embedded binary. Privileged device work requires an authorized target and recovery path. ADB reported no attached device during development. No KVM.
-
-当前状态和剩余工作见测试报告与验收计划。保留现有分支和提交，不在仓库内存放签发密钥或测试凭据，不向外部发布。
+- 私有仓库 `lyrnoxfan/Lyris` 的 `main` 保留 0.1.0 历史和发布标签。签发目录、签名密钥与备份均不得放进仓库。提交身份仅用本仓库的 `lyrnoxfan <114891841+lyrnoxfan@users.noreply.github.com>`。
+- 0.2.0 增加节点首屏、已有节点链、离线大陆路由、独立 Root 会话和免 Root VPN。Android 应用分流已按要求移除，旧配置检测到范围限制时禁止自动接管，CLI 仍兼容已有配置。原用户截图仅作交互参考。
+- 先读 [验收与限制](TEST_REPORT.md) 和 [计划](PLAN.md)，核对工作树及提交记录。执行 `scripts/verify.sh`，在支持用户命名空间的 Linux 上补跑 `scripts/test-tproxy.sh` 与 `python3 tests/vpn.py`，再用一次性隔离容器执行 `python3 tests/daemon.py`。禁止把网络接管测试直接运行在宿主网络。
+- The private main branch preserves the 0.1.0 release history. 0.2.0 adds saved chains, offline mainland routing, a detached Root supervisor and an Android VPN adapter. The Android app no longer lists or routes individual packages. Keep credentials and signing material outside the checkout.
+- Recheck [device acceptance](PLAN.md) before a 1.0 decision. Linux namespace and container tests exercise real forwarding, but cannot establish Android 17 compatibility, background survival or battery impact.

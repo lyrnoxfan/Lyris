@@ -11,7 +11,11 @@ use std::{
     sync::Weak,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::OnceCell;
+
+// The cell exists only while a batch of callers awaits the same reply. A
+// failure or zero-TTL answer may be shared, but must never become a cache hit.
+type Flight = OnceCell<Option<Message>>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Key {
@@ -20,6 +24,7 @@ pub struct Key {
     pub dnssec: bool,
     pub cd: bool,
     pub rd: bool,
+    pub route: Option<usize>,
     pub generation: u64,
 }
 
@@ -34,7 +39,7 @@ pub struct Cache {
     capacity: usize,
     entries: HashMap<Key, Entry>,
     deadlines: BTreeSet<(Instant, Key)>,
-    pending: HashMap<Key, Weak<Mutex<()>>>,
+    pending: HashMap<Key, Weak<Flight>>,
     pub generation: u64,
 }
 
@@ -56,16 +61,20 @@ impl Cache {
         self.pending.clear();
     }
 
-    pub fn coalesce(&mut self, key: &Key) -> Arc<Mutex<()>> {
+    pub fn coalesce(&mut self, key: &Key) -> Arc<Flight> {
         if let Some(existing) = self.pending.get(key).and_then(Weak::upgrade) {
             return existing;
         }
         if self.pending.len() >= 256 {
             self.pending.retain(|_, weak| weak.strong_count() > 0);
         }
-        let gate = Arc::new(Mutex::new(()));
+        let gate = Arc::new(Flight::new());
         self.pending.insert(key.clone(), Arc::downgrade(&gate));
         gate
+    }
+
+    pub fn finish(&mut self, key: &Key) {
+        self.pending.remove(key);
     }
 
     pub fn names_for(&self, ip: IpAddr, now: Instant) -> Vec<String> {

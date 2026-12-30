@@ -1,6 +1,6 @@
 # 运行、排障与验证 · Operations and troubleshooting
 
-[配置](config.md) · [Configuration](config.en.md) · [Android](../client/android/README.md) · [Security](../SECURITY.md)
+[配置](config.md) · [Configuration](config.en.md) · [Android](../client/android/README.md) · [独立守护](daemon.md) · [Supervisor](daemon.en.md) · [Security](../SECURITY.md)
 
 ## 链式代理 · Relay setup
 
@@ -47,7 +47,7 @@ Deploy the checked file atomically as the relay runtime server.json with mode 06
 
 1. 只连接已授权的测试机，确认独立的 USB ADB 恢复通道、受信 APK、可用 KernelSU 授权和紧急脚本。保留设备原网络设置。禁止关闭 SELinux。Set `ANDROID_SERIAL` to an authorized device. Keep USB access and [recovery instructions](../client/android/README.md) available even when offline.
 2. `client/android/scripts/device-smoke.sh` 安装测试包并启动界面，`scripts/device-check.sh before` 检查测试前状态，后者需要 ADB shell 的 Root 读取权限。先在本地模式验证授权节点，再从应用启用接管。The observer reads firewall state without modifying it. It requires shell Root in addition to the app's own grant.
-3. `scripts/device-check.sh running` 验证两个地址族的 TCP 与 UDP 挂钩。用授权端点验证真实流量，测试应用白名单和排除规则、系统 Private DNS、唤醒与切网。Repeat with one app included and another excluded. Observe the exit and device together. An installed hook alone proves no traffic behavior.
+3. `scripts/device-check.sh running` 验证两个地址族的 TCP 与 UDP 挂钩。用两个普通应用访问授权端点，核对默认接管与内核自身防环。关闭界面后复测连通性与系统 Private DNS，测试唤醒、切网及重开界面后的状态同步。Test two regular apps and verify that the core’s own traffic is exempt. Close the UI, exercise handoff and wake, then reopen the UI to check the same session. Observe the exit and device together. An installed hook alone proves no traffic behavior.
 4. 正常停止后执行 `scripts/device-check.sh after`，核对本地与外部连接。重复启停，再在可恢复的测试设备上检查进程退出、授权失效及重启。Stop normally and verify cleanup, connectivity and repeatability. Test abrupt exit and permission loss only with independent recovery ready. Do not uninstall before cleanup succeeds.
 
 以上为设备验收步骤。本地测试覆盖情况见 [测试报告](../TEST_REPORT.md)。Device results must be recorded separately from namespace or host-side UI tests.

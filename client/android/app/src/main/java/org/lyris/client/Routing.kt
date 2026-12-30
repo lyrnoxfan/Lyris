@@ -25,14 +25,16 @@ import org.json.JSONObject
         Subhead(t("流量处理", "Traffic mode"))
         Choices(MODES, p.mode) { mode -> model.save { it.copy(mode = mode) } }
         Hint(when (p.mode) {
+            "mainland" -> t("中国大陆直连，其他流量走代理。默认 DNS 经代理查询。", "Mainland China goes direct. Other traffic and default DNS use the proxy.")
             "rules" -> t("自上而下首次匹配。未命中时使用代理。", "First match wins. Unmatched traffic uses the proxy.")
             "direct" -> t("访问目标时不经过代理节点。", "Connect to destinations without a proxy node.")
-            else -> t("默认通过首选节点转发。", "Send traffic through the preferred node.")
+            else -> if (p.chain == null) t("默认通过首选节点转发。", "Send traffic through the preferred node.")
+                else p.chain!!.path
         })
-        Subhead(t("接管范围", "Interception"))
-        Option(Icons.Rounded.Apps, t("应用分流", "Per-app access"),
-            if (!p.root) t("需要 Root 模式", "Requires root mode")
-            else label(p.appMode) + if (p.appMode != "all") " · ${p.packages.size}" else "") { show("apps") }
+        if (p.mode == "mainland") TextButton(onClick = { show("notices") }) {
+            Text(t("离线规则与许可证", "Offline rules and licenses"))
+        }
+        Subhead(t("网络", "Network"))
         if (p.root) Toggle(Icons.Rounded.Lan, t("跳过局域网", "Bypass LAN"),
             t("Root 接管时保留私有网络访问", "Preserve access to private networks in root mode"), p.lan) { v ->
             model.save { it.copy(lan = v) }
@@ -66,53 +68,20 @@ import org.json.JSONObject
     }
 }
 
-@Composable fun AppsPanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
-    var selection by remember { mutableStateOf(p.packages) }
-    var mode by remember { mutableStateOf(p.appMode) }
-    var search by remember { mutableStateOf("") }
-    val apps by produceState<List<Pair<String, String>>?>(null) {
-        value = withContext(Dispatchers.IO) { packages(model.ctx) }
-    }
-    Panel(t("应用分流", "Per-app access"), dismiss, onApply = {
-        model.save { it.copy(appMode = mode, packages = selection) }
-        dismiss()
-    }, enabled = mode == "all" || selection.isNotEmpty()) {
-        Hint(t("仅 Root 生效。显示本用户可见的启动器应用，共享 UID 的应用一起处理。",
-            "Root only. Shows visible launcher apps for this user. Apps sharing a UID are handled together."))
-        Hint(t("UDP 的 UID 路由要求守护进程能读取内核连接表。", "UDP routing by UID needs access to the kernel connection table."))
-        Choices(listOf("all", "include", "exclude"), mode) { mode = it }
-        if (mode != "all") {
-            OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text(t("搜索应用", "Search apps") + " · ${selection.size}") })
-            val installed = apps
-            if (installed == null) LinearProgressIndicator()
-            else {
-                val candidates = installed + (selection - installed.map { it.first }.toSet()).map { it to it }
-                candidates.filter { it.first.contains(search, true) || it.second.contains(search, true) }
-                    .forEach { (id, name) ->
-                        Option(Icons.Rounded.Android, name, id, trailing = { Checkbox(id in selection, null) }) {
-                            selection = if (id in selection) selection - id else selection + id
-                        }
-                    }
-            }
-        }
-    }
-}
-
 @Composable fun RulePanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
     var kind by remember { mutableStateOf("suffix") }
     var value by remember { mutableStateOf("") }
     var target by remember { mutableStateOf("proxy") }
     Panel(t("添加路由规则", "Add routing rule"), dismiss, onApply = {
         model.save {
-            val test: Any = if (kind == "port" || kind == "uid") value.toInt() else value.trim()
+            val test: Any = if (kind == "port") value.toInt() else value.trim()
             val rule = JSONObject().put(kind, test).put("outbound", target)
             it.copy(mode = "rules", rules = JSONArray(it.rules).put(rule).toString())
         }
         dismiss()
     }, enabled = value.isNotBlank()) {
         Hint(t("追加到末尾，并切换到规则分流。", "Append to the list and switch to rules mode."))
-        Choices(listOf("suffix", "domain", "keyword", "ip", "cidr", "port", "network", "uid", "package"), kind) {
+        Choices(listOf("suffix", "domain", "keyword", "ip", "cidr", "port", "network"), kind) {
             kind = it
             value = ""
         }
@@ -124,30 +93,131 @@ import org.json.JSONObject
     }
 }
 
+internal fun dnsForm(
+    resolver: String, address: String, bootstrap: String, strategy: String, fake: Boolean, advanced: String,
+): String {
+    val config = if (resolver == "custom") JSONObject(boundedJson(advanced)) else {
+        val endpoint = when (resolver) {
+            "dns_system" -> "system"
+            "dns_proxy" -> "lyris://proxy"
+            "doh" -> address.trim().also { require(it.startsWith("https://")) }
+            "dot" -> address.trim().let { if ("://" in it) it else "tls://$it" }
+                .also { require(it.startsWith("tls://")) }
+            else -> error("Unsupported resolver")
+        }
+        val server = JSONObject().put("tag", "default").put("address", endpoint)
+        if (resolver == "doh" || resolver == "dot") {
+            val url = java.net.URI(endpoint)
+            require(!url.host.isNullOrBlank() && url.userInfo == null && url.fragment == null)
+            require(bootstrap.isNotBlank() || url.host.matches(Regex("[0-9.]+")) || ':' in url.host)
+            if (bootstrap.isNotBlank()) server.put("bootstrap", bootstrap.trim())
+        }
+        JSONObject().put("servers", JSONArray().put(server))
+    }
+    config.put("strategy", strategy)
+    if (fake && config.optJSONObject("fake_ip") == null) config.put("fake_ip", JSONObject())
+    if (!fake) config.remove("fake_ip")
+    return config.toString()
+}
+
 @Composable fun DnsPanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
-    val defaults = if (p.mode == "direct") "{}" else
-        """{"servers":[{"tag":"exit","address":"lyris://proxy"}]}"""
+    val defaults = if (p.mode == "direct") """{"servers":[{"tag":"default","address":"system"}]}"""
+        else """{"servers":[{"tag":"default","address":"lyris://proxy"}]}"""
     val initial = remember { JSONObject(p.dns.ifBlank { defaults }) }
+    val first = initial.optJSONArray("servers")?.optJSONObject(0)
+    val address = first?.optString("address").orEmpty()
+    val simple = first?.optString("tag") == "default" && initial.getJSONArray("servers").length() == 1 &&
+        initial.keys().asSequence().all { it == "strategy" || it == "servers" || it == "fake_ip" } &&
+        first.keys().asSequence().all { it == "tag" || it == "address" || it == "bootstrap" } &&
+        (initial.optJSONObject("fake_ip")?.length() ?: 0) == 0
+    var resolver by remember {
+        mutableStateOf(when {
+            !simple -> "custom"
+            address == "system" -> "dns_system"
+            address == "lyris://proxy" -> "dns_proxy"
+            address.startsWith("https://") -> "doh"
+            address.startsWith("tls://") -> "dot"
+            else -> "custom"
+        })
+    }
+    var host by remember { mutableStateOf(if (resolver == "doh" || resolver == "dot") address else "") }
+    var bootstrap by remember { mutableStateOf(first?.optString("bootstrap").orEmpty()) }
     var mode by remember { mutableStateOf(initial.optString("strategy", "auto")) }
     var fake by remember { mutableStateOf(initial.optJSONObject("fake_ip") != null) }
-    var edit by remember { mutableStateOf(initial.apply { remove("strategy") }.toString(2)) }
-    Panel(t("解析策略", "DNS strategy"), dismiss, onApply = {
-        model.save {
-            val dns = JSONObject(boundedJson(edit)).put("strategy", mode)
-            if (fake && dns.optJSONObject("fake_ip") == null) dns.put("fake_ip", JSONObject())
-            if (!fake) dns.remove("fake_ip")
-            it.copy(dns = dns.toString())
+    var edit by remember { mutableStateOf(JSONObject(initial.toString()).apply { remove("strategy") }.toString(2)) }
+    val prepared = remember(resolver, host, bootstrap, mode, fake, edit) {
+        runCatching { dnsForm(resolver, host, bootstrap, mode, fake, edit) }.getOrNull()
+    }
+    Panel(t("DNS 配置", "DNS settings"), dismiss, onApply = {
+        model.save(completed = dismiss) { it.copy(dns = requireNotNull(prepared)) }
+    }, enabled = prepared != null) {
+        Subhead(t("解析服务", "Resolver"))
+        Choices(listOf("dns_proxy", "dns_system", "doh", "dot", "custom"), resolver) { next ->
+            if (next != resolver) {
+                if (next == "custom" && prepared != null && simple) {
+                    edit = JSONObject(prepared).apply { remove("strategy") }.toString(2)
+                }
+                if (next != "custom") {
+                    host = ""
+                    bootstrap = ""
+                }
+                resolver = next
+            }
         }
-        dismiss()
-    }) {
+        when (resolver) {
+            "dns_proxy" -> Hint(p.chain?.path ?: t("使用代理出站解析", "Resolve through the proxy"))
+            "dns_system" -> Hint(t("系统解析可能暴露查询域名。", "The system resolver may see your queries."))
+            "doh", "dot" -> {
+                OutlinedTextField(host, { host = it.trim() }, Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text(if (resolver == "doh") "HTTPS URL" else t("TLS 主机", "TLS host")) },
+                    placeholder = { Text(if (resolver == "doh") "https://resolver.example/dns-query" else "resolver.example") })
+                OutlinedTextField(bootstrap, { bootstrap = it.trim() }, Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text(t("引导 IP", "Bootstrap IP")) })
+                Hint(t("直连加密解析器。域名地址必须填写引导 IP。", "Connects directly with TLS. A resolver hostname requires a bootstrap IP."))
+            }
+            else -> {
+                JsonField(edit, { edit = it }, t("解析器与规则", "Resolvers and rules"))
+                Hint(t("可设置 system、lyris://proxy、udp://、tcp://、tls:// 和 https://。",
+                    "Supports system, lyris://proxy, udp://, tcp://, tls:// and https://."))
+            }
+        }
+        if (!simple && resolver != "custom") {
+            Hint(t("保存将替换原有的自定义解析规则。", "Saving replaces your custom resolver rules."), true)
+        }
+        Subhead(t("地址策略", "Address policy"))
         Choices(listOf("auto", "ipv4_first", "ipv6_first", "ipv4_only", "ipv6_only"), mode) { mode = it }
-        Toggle(Icons.Rounded.Link, "FakeIP", t("仅对由内核接管的 DNS 查询生效。", "Applies to DNS handled by the core."), fake) { fake = it }
-        if (p.root) Hint(t("系统私人 DNS 或应用内 DoH 可能绕过 53 端口。", "Private DNS and app-level DoH may bypass port 53."))
-        JsonField(edit, { edit = it }, t("解析器与规则", "Resolvers and rules"))
-        Hint(t("支持 system、lyris://proxy、udp://、tcp://、tls:// 和 https://。域名解析器需指定 bootstrap IP。",
-            "Supports system, lyris://proxy, udp://, tcp://, tls:// and https://. Named resolvers require a bootstrap IP."))
-        TextButton(onClick = { model.save { it.copy(dns = "") }; dismiss() }) {
+        Toggle(Icons.Rounded.Link, "FakeIP", t("仅对内核接管的 DNS 生效。", "Only for DNS handled by Lyris."), fake) { fake = it }
+        if (p.root || p.vpn) Hint(t("私人 DNS 或应用内 DoH 可能绕过 53 端口。", "Private DNS and app-level DoH may bypass port 53."))
+        TextButton(onClick = { model.save(completed = dismiss) { it.copy(dns = "") } }) {
             Text(t("恢复自动选择", "Restore automatic selection"))
+        }
+    }
+}
+
+@Composable fun RuleNotices(dismiss: () -> Unit) {
+    val assets = androidx.compose.ui.platform.LocalContext.current.assets
+    val notices by produceState<List<String>>(emptyList(), assets) {
+        value = withContext(Dispatchers.IO) {
+            assets.list("rules/mainland").orEmpty().filter {
+                it == "README.md" || it == "pins.json" || it.matches(Regex("LICENSE-[A-Za-z0-9.-]+\\.txt"))
+            }.sortedBy { if (it == "README.md") "" else it }
+        }
+    }
+    var selection by remember { mutableStateOf<String?>(null) }
+    val body by produceState("", selection) {
+        value = withContext(Dispatchers.IO) {
+            val source = selection
+            if (source == null || source !in notices) "" else runCatching {
+                assets.open("rules/mainland/$source").use { it.bounded().decodeToString() }
+            }.getOrDefault("")
+        }
+    }
+    Panel(t("离线规则与许可证", "Offline rules and licenses"), dismiss) {
+        if (selection == null) notices.forEach { name ->
+            TextButton(onClick = { selection = name }) { Text(name) }
+        } else {
+            TextButton(onClick = { selection = null }) { Text(t("返回列表", "Back to list")) }
+            Text(body, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -163,18 +233,15 @@ import org.json.JSONObject
     var port by remember { mutableStateOf("443") }
     var network by remember { mutableStateOf("tcp") }
     var result by remember { mutableStateOf("") }
-    var app by remember { mutableStateOf("") }
     Panel(t("路由与 DNS 诊断", "Route and DNS diagnostics"), dismiss) {
         OutlinedTextField(host, { host = it.trim(); result = "" }, singleLine = true, modifier = Modifier.fillMaxWidth(),
             label = { Text(t("域名或 IP", "Domain or IP")) })
         OutlinedTextField(port, { port = it.filter(Char::isDigit); result = "" }, singleLine = true, modifier = Modifier.fillMaxWidth(),
             label = { Text(t("端口", "Port")) })
-        if (p.root) OutlinedTextField(app, { app = it.trim(); result = "" }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-            label = { Text(t("应用包名（可选）", "Package (optional)")) })
         Choices(listOf("tcp", "udp"), network) { network = it; result = "" }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(onClick = {
-                model.perform { result = model.native.route(p, host, port.toInt(), network, app).toString(2) }
+                model.perform { result = model.native.route(p, host, port.toInt(), network).toString(2) }
             }, enabled = host.isNotBlank()) { Text(t("匹配", "Match")) }
             FilledTonalButton(onClick = {
                 model.perform { result = model.native.dns(p, host).toString(2) }

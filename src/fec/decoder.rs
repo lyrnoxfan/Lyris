@@ -31,7 +31,7 @@ impl<T> Default for Table<T> {
         Self {
             active: HashMap::new(),
             expiry: VecDeque::new(),
-            closed: vec![0; REPLAY].into_boxed_slice(),
+            closed: vec![0; REPLAY / 64].into_boxed_slice(),
             high: 0,
         }
     }
@@ -39,13 +39,36 @@ impl<T> Default for Table<T> {
 
 impl<T> Table<T> {
     fn closed(&self, id: u64) -> bool {
-        self.high.saturating_sub(id) >= REPLAY as u64 || self.closed[id as usize % REPLAY] == id
+        self.high.saturating_sub(id) >= REPLAY as u64
+            || (id <= self.high && self.closed[id as usize % REPLAY / 64] & (1 << (id % 64)) != 0)
+    }
+
+    // Advance a circular bitmap. Clear only slots newly entering the window,
+    // including at word boundaries. A very large jump costs at most one fill.
+    fn advance(&mut self, id: u64) {
+        if id <= self.high {
+            return;
+        }
+        let mut delta = (id - self.high) as usize;
+        if id - self.high >= REPLAY as u64 {
+            self.closed.fill(0);
+        } else {
+            let mut slot = self.high.wrapping_add(1) as usize % REPLAY;
+            while delta > 0 {
+                let bit = slot % 64;
+                let n = delta.min(64 - bit);
+                self.closed[slot / 64] &= !((u64::MAX >> (64 - n)) << bit);
+                slot = (slot + n) % REPLAY;
+                delta -= n;
+            }
+        }
+        self.high = id;
     }
 
     fn close(&mut self, id: u64) -> Option<T> {
-        self.high = self.high.max(id);
+        self.advance(id);
         if self.high - id < REPLAY as u64 {
-            self.closed[id as usize % REPLAY] = id;
+            self.closed[id as usize % REPLAY / 64] |= 1 << (id % 64);
         }
         self.active.remove(&id)
     }
@@ -61,7 +84,7 @@ impl<T> Table<T> {
     }
 
     fn open(&mut self, id: u64, deadline: Instant, max: usize, init: impl FnOnce() -> T) -> &mut T {
-        self.high = self.high.max(id);
+        self.advance(id);
         if !self.active.contains_key(&id) {
             // The queue includes tombstones behind an older, incomplete group.
             // Limit queue size as well as map size, even under continual churn.
@@ -268,7 +291,7 @@ impl Decoder {
         Ok(out)
     }
 
-    fn recover(&mut self, mut g: Group, now: Instant, out: &mut Vec<Bytes>) -> Result<()> {
+    fn recover(&mut self, g: Group, now: Instant, out: &mut Vec<Bytes>) -> Result<()> {
         let k = g.k;
         let width = g.width.ok_or_else(|| anyhow::anyhow!("missing repair"))?;
         let charge = (width * (k - g.sources) * k + 2 * k.pow(3)) as u64;
@@ -283,22 +306,29 @@ impl Decoder {
             return Ok(());
         }
         self.budget -= charge;
-        let mut missing = Vec::with_capacity(k - g.sources);
-        for (i, slot) in g.slots[..k].iter_mut().enumerate() {
-            if let Some(shard) = slot {
-                shard.resize(width, 0);
-            } else {
-                missing.push(i);
-            }
-        }
+        let mut missing = 0u32;
+        let mut shards: Vec<_> = g
+            .slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let present = slot.is_some();
+                if !present {
+                    missing |= 1 << i;
+                }
+                let mut data = slot.unwrap_or_default();
+                data.resize(width, 0);
+                (data, present)
+            })
+            .collect();
         self.codec
-            .get(k, g.slots.len() - k)?
-            .reconstruct_data(&mut g.slots)
-            .map_err(anyhow::Error::msg)?;
-        for i in missing {
-            let body = g.slots[i]
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("unrecovered symbol"))?;
+            .get(k, shards.len() - k, missing)?
+            .reconstruct_data(&mut shards)?;
+        for (i, (body, present)) in shards.iter().take(k).enumerate() {
+            if missing & (1 << i) == 0 {
+                continue;
+            }
+            ensure!(*present, "unrecovered symbol");
             let f = Fragment::parse(body, true)?;
             self.deliver(f, now, out)?;
             self.recovered = self.recovered.saturating_add(1);
@@ -467,4 +497,35 @@ mod tests {
         assert!(dec.messages.active.is_empty());
         assert!(dec.messages.closed(1));
     }
+}
+
+#[test]
+fn bitmap_matches_window_across_rollover_reorder_and_large_gaps() {
+    let mut table = Table::<()>::default();
+    for id in 1..=8200 {
+        if id % 3 != 0 {
+            table.close(id);
+        } else {
+            table.advance(id);
+        }
+        for check in [
+            id,
+            id.saturating_sub(1),
+            id.saturating_sub(4095),
+            id.saturating_sub(4096),
+            id + 1,
+        ] {
+            if check != 0 {
+                assert_eq!(
+                    table.closed(check),
+                    check <= id && (id - check >= 4096 || check % 3 != 0)
+                );
+            }
+        }
+    }
+    table.close(u64::MAX);
+    table.close(u64::MAX - 4096);
+    assert!(table.closed(u64::MAX));
+    assert!(!table.closed(u64::MAX - 1));
+    assert!(table.closed(u64::MAX - 4096));
 }

@@ -1,5 +1,5 @@
 //! Routes are compiled as one immutable generation. No file reads, DNS lookups or
-//! regex interpretation occur in the decision path.
+//! pattern compilation occur in the decision path.
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
 use maxminddb::{Reader, geoip2};
@@ -76,6 +76,7 @@ pub struct Router {
     requires_uid: bool,
     requires_package: bool,
     forced: Option<&'static str>,
+    mainland: Option<Arc<crate::mainland::Rules>>,
     rules: Vec<Predicate>,
 }
 
@@ -189,6 +190,12 @@ impl Compiler<'_> {
         if let Some(port) = &rule.port {
             let (lo, hi) = port.bounds();
             ensure!(lo != 0 && lo <= hi, "invalid port range");
+        }
+        if let Some(IpNet::V6(net)) = rule.cidr
+            && net.prefix_len() >= 96
+            && let Some(v4) = net.addr().to_ipv4_mapped()
+        {
+            rule.cidr = Some(IpNet::new(IpAddr::V4(v4), net.prefix_len() - 96)?);
         }
         if let Some(network) = &rule.network {
             ensure!(matches!(network.as_str(), "tcp" | "udp"), "invalid network");
@@ -346,7 +353,7 @@ impl Router {
         let forced = match mode {
             "global" | "proxy" => Some("proxy"),
             "direct" => Some("direct"),
-            "rule" | "rules" => None,
+            "rule" | "rules" | "mainland" => None,
             _ => bail!("invalid routing mode"),
         };
         let mut compiler = Compiler {
@@ -362,6 +369,7 @@ impl Router {
         };
         Ok(Self {
             forced,
+            mainland: (mode == "mainland").then(|| crate::mainland::Rules::shared(dir)),
             rules: compiler.group(rules, 0)?,
             requires_package: forced.is_none() && compiler.requires_package,
             requires_uid: forced.is_none() && compiler.requires_uid,
@@ -424,6 +432,20 @@ impl Router {
                 };
             }
         }
+        if let Some(rules) = &self.mainland {
+            let direct = rules.matches(&cx.host, cx.ip);
+            let reason = match (rules.ready(), direct, cx.ip) {
+                (false, _, _) => "mainland: data unavailable",
+                (_, true, Some(_)) => "mainland: CN address",
+                (_, true, None) => "mainland: CN domain",
+                _ => "mainland: unknown or excluded",
+            };
+            return Decision {
+                outbound: if direct { "direct" } else { "proxy" }.into(),
+                rule_index: None,
+                reason: reason.into(),
+            };
+        }
         Decision {
             outbound: "proxy".into(),
             rule_index: None,
@@ -476,16 +498,47 @@ mod tests {
             rules(json!([
                 {"ip":"10.0.0.1","outbound":"block"},
                 {"cidr":"2001:db8::/40","outbound":"sink"},
+                {"cidr":"::ffff:192.0.2.0/120","outbound":"mapped"},
                 {"lan":true,"outbound":"direct"}
             ])),
         )
         .unwrap();
         assert_eq!(r.decide(&flow("::ffff:10.0.0.1")), "block");
         assert_eq!(r.decide(&flow("2001:db8::1")), "sink");
+        assert_eq!(r.decide(&flow("::ffff:192.0.2.1")), "mapped");
+        assert_eq!(r.decide(&flow("192.0.2.1")), "mapped");
+        assert_eq!(r.decide(&flow("192.0.3.1")), "proxy");
         for host in ["fd00::1", "fe80::a", "127.0.0.1", "192.168.10.20"] {
             assert_eq!(r.decide(&flow(host)), "direct");
         }
         assert_eq!(r.decide(&flow("localhost")), "proxy");
+    }
+
+    #[test]
+    fn mainland_respects_custom_policy_and_has_a_proxy_default() {
+        let r = Router::new(
+            "mainland",
+            rules(json!([
+                {"domain":"deny.baidu.com","outbound":"block"},
+                {"domain":"intranet.test","outbound":"direct"},
+                {"uid":12345,"outbound":"other"}
+            ])),
+        )
+        .unwrap();
+        assert!(r.requires_uid());
+        assert_eq!(r.decide(&flow("deny.baidu.com")), "block");
+        assert_eq!(r.decide(&flow("intranet.test")), "direct");
+        assert_eq!(r.decide(&flow("www.baidu.com")), "direct");
+        assert_eq!(r.decide(&flow("223.5.5.5")), "direct");
+        assert_eq!(r.decide(&flow("2400:3200::1")), "direct");
+        assert_eq!(r.decide(&flow("unknown.invalid")), "proxy");
+        assert_eq!(r.decide(&flow("google.cn")), "proxy");
+        assert_eq!(r.decide(&flow("8.8.8.8")), "proxy");
+        let mut f = flow("www.baidu.com");
+        f.uid = Some(12345);
+        assert_eq!(r.decide(&f), "other");
+        f.uid = None;
+        assert_eq!(r.decide(&f), "block");
     }
 
     #[test]

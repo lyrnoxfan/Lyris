@@ -25,6 +25,10 @@ pub struct Encoder {
     parity: u8,
     repairs: u64,
     repair_bytes: u64,
+    queue_target: usize,
+    sampled: Option<Instant>,
+    source_drops: u64,
+    skipped_repairs: u64,
 }
 
 impl Encoder {
@@ -44,6 +48,10 @@ impl Encoder {
             parity,
             repairs: 0,
             repair_bytes: 0,
+            queue_target: 0,
+            sampled: None,
+            source_drops: 0,
+            skipped_repairs: 0,
         }
     }
 
@@ -84,6 +92,61 @@ impl Encoder {
 
     pub fn repair_bytes(&self) -> u64 {
         self.repair_bytes
+    }
+
+    // Keep queued unreliable data near 60 ms of the current congestion window.
+    // The floor permits short bursts. Quinn remains the only packet scheduler.
+    fn target(window: u64, rtt: Duration, capacity: usize) -> usize {
+        let estimated = u128::from(window) * 60_000 / rtt.as_micros().max(1_000);
+        // On short paths the first flight and scheduler bursts can exceed
+        // the bandwidth estimate even with zero loss. Allow a bounded burst.
+        let floor = if rtt <= Duration::from_millis(60) {
+            capacity.min(64 * 1024)
+        } else {
+            4096
+        };
+        estimated.clamp(floor as u128, capacity as u128) as usize
+    }
+
+    pub fn queue_drops(&self) -> (u64, u64) {
+        (self.source_drops, self.skipped_repairs)
+    }
+
+    pub fn encode_for(&mut self, conn: &quinn::Connection, data: &[u8]) -> Result<Vec<Bytes>> {
+        let mtu = conn
+            .max_datagram_size()
+            .ok_or_else(|| anyhow::anyhow!("datagrams unavailable"))?;
+        let capacity = usize::from(self.settings.datagram_buffer_kib) << 10;
+        if self
+            .sampled
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(50))
+        {
+            let stats = conn.stats().path;
+            self.queue_target = Self::target(stats.cwnd, stats.rtt, capacity);
+            self.sampled = Some(Instant::now());
+        }
+        if capacity.saturating_sub(conn.datagram_send_buffer_space()) >= self.queue_target {
+            // Never create source shards for a rejected message. Advance the ID
+            // so local skips can be distinguished from erasures in diagnostics.
+            self.message = self
+                .message
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("message ID exhausted"))?;
+            self.source_drops = self.source_drops.saturating_add(1);
+            self.feedback(0., 0, true);
+            return Ok(Vec::new());
+        }
+        self.encode(data, mtu)
+    }
+
+    pub fn admit_repair(&mut self, conn: &quinn::Connection, bytes: usize) -> bool {
+        let capacity = usize::from(self.settings.datagram_buffer_kib) << 10;
+        let space = conn.datagram_send_buffer_space();
+        if bytes > space || capacity.saturating_sub(space) + bytes > self.queue_target / 2 {
+            self.skipped_repairs = self.skipped_repairs.saturating_add(1);
+            return false;
+        }
+        true
     }
 
     /// max_size is QUIC's *application* datagram limit, after transport overhead.
@@ -183,9 +246,11 @@ impl Encoder {
         // Systematic Vandermonde generator rows are independent of the
         // number of trailing repair rows, so only compute the funded prefix.
         let mut repairs = vec![vec![0; width]; allowed];
+        let sources: Vec<_> = g.sources.iter().map(Vec::as_slice).collect();
+        let mut parity: Vec<_> = repairs.iter_mut().map(Vec::as_mut_slice).collect();
         self.codec
-            .get(k, allowed)?
-            .encode_sep(&g.sources, &mut repairs)
+            .get(k, allowed, 0)?
+            .encode_sep(&sources, &mut parity)
             .map_err(anyhow::Error::msg)?;
         for (i, body) in repairs.into_iter().enumerate() {
             let mut frame = BytesMut::with_capacity(GROUP_HEADER + width);
@@ -207,6 +272,27 @@ impl Encoder {
 mod tests {
     use super::*;
     use crate::fec::Custom;
+
+    #[test]
+    fn queue_budget_follows_path_and_is_bounded() {
+        assert_eq!(
+            Encoder::target(12000, Duration::from_millis(30), 262144),
+            65536
+        );
+        assert_eq!(
+            Encoder::target(12000, Duration::from_millis(30), 16384),
+            16384
+        );
+        assert_eq!(
+            Encoder::target(12000, Duration::from_millis(120), 65536),
+            6000
+        );
+        assert_eq!(
+            Encoder::target(1000, Duration::from_millis(300), 65536),
+            4096
+        );
+        assert_eq!(Encoder::target(u64::MAX, Duration::ZERO, 65536), 65536);
+    }
 
     #[test]
     fn mtu_shrink_or_old_group_abandons_parity_not_sources() {

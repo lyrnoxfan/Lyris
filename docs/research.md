@@ -57,3 +57,10 @@ Kanade dynamically loads Cronet and bridges Android with JNI. Its license adds r
 此表记录被研究的源码及该提交的上游许可，不替代实际依赖清单。没有执行第三方安装脚本，也未从这些参考程序移植内核或界面代码。上游实测声明未记入 Lyris 的基准结果。
 
 This inventory records reviewed code and licenses at the specified revisions. It is separate from the dependency inventory. No third-party installer scripts were executed for this review. Upstream performance claims are excluded from Lyris measurements.
+
+## 移动端交互补充 · Mobile interaction review
+
+- [v2rayNG 49a17b3](https://github.com/2dust/v2rayNG/blob/49a17b3da81381fd7e22a23617f71a6bb4988831/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/MainActivity.kt)（[GPL v3](https://github.com/2dust/v2rayNG/blob/49a17b3da81381fd7e22a23617f71a6bb4988831/LICENSE)）的移动端主活动区分选择、编辑和编辑完成后重启服务的处理。
+- [NekoBoxForAndroid 5768494](https://github.com/MatsuriDayo/NekoBoxForAndroid/blob/5768494d8ae3c74a057bb6d46c0f8dc071b0d821/app/src/main/java/io/nekohasekai/sagernet/ui/MainActivity.kt)（[GPL v3 或更新](https://github.com/MatsuriDayo/NekoBoxForAndroid/blob/5768494d8ae3c74a057bb6d46c0f8dc071b0d821/LICENSE)）的主活动将连接进度放在悬浮按钮附近，分开处理单个配置和订阅分组。
+- [AsteriskNG Bpf2SocksMode.kt](https://github.com/Asterisk4Magisk/AsteriskNG/blob/3adff80b761f0fc36416d8173087a5d4db1d5ad6/app/src/main/kotlin/engine/root/mode/Bpf2SocksMode.kt) 为独立桥接进程准备两个不同端口并启用 eBPF 规则。其 Root 模式目录还有 TPROXY 与 Tun2Socks。仅检测到 CONFIG_BPF 无法确认程序装载、挂接权限和回收行为。Lyris 未集成该助手。
+- Lyris independently implements profile-first navigation, saved hop names and explicit network controls. The links above document the inspected paths, decisions and licenses. No UI code, icons, sample endpoints or bridge executables were copied. These are source observations only.

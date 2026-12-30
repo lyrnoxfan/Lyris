@@ -13,6 +13,16 @@ install -m755 target/aarch64-linux-android/release/lyris "$out/lyris-android-arm
 install -m644 client/android/app/build/outputs/apk/debug/app-debug.apk "$out/lyris-arm64-test.apk"
 install -m755 client/android/scripts/recover-android.sh "$out/"
 unzip -p "$out/lyris-arm64-test.apk" lib/arm64-v8a/liblyris.so | cmp - "$out/lyris-android-arm64"
+if [[ -n "${LYRIS_RELEASE_TAG:-}" ]]; then
+    tag=$LYRIS_RELEASE_TAG
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    apk="Lyris-$tag-arm64-v8a.apk"
+    (cd "dist/$tag" && sha256sum -c SHA256SUMS)
+    client/android/scripts/verify-apk.sh ../../target/aarch64-linux-android/release/lyris "../../dist/$tag/$apk"
+    cert=$("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "dist/$tag/$apk" | awk '/certificate SHA-256 digest:/ {print $NF}')
+    [[ $cert == "$(cat client/android/signing-sha256.txt)" ]]
+    install -m644 "dist/$tag/$apk" "$out/$apk"
+fi
 git rev-parse HEAD > "$out/REVISION"
 git archive --format=tar.gz --prefix=lyris/ -o "$out/source.tar.gz" HEAD
 git bundle create "$out/lyris.bundle" refs/heads/main HEAD

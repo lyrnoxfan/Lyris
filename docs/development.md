@@ -59,11 +59,12 @@ Local packages use opt-level 1 with the locked release profile. Linux linking us
 | Quinn, quinn-proto, rustls, tokio-rustls, rcgen | 传输和证书 / Transport and PKI | MIT or Apache-2.0 options, see inventory |
 | ring, webpki-roots | 密码学和受信根 / Crypto and trust anchors | Component-specific licenses and CDLA-Permissive-2.0 |
 | hickory-proto, reqwest, maxminddb | 解析、HTTPS 和地理库 / DNS, HTTPS, geography | See exact expressions in Cargo inventory |
-| reed-solomon-erasure, qrcode | 纠删码和 SVG / Erasure coding and QR | See Cargo inventory |
+| reed-solomon-turbo, qrcode | 纠删码和 SVG / Erasure coding and QR | See Cargo inventory |
 | AndroidX Activity, Core, Compose, Material 3, Lifecycle, Kotlin | 原生界面和生命周期 / Native UI and lifecycle | Apache-2.0 |
 | ZXing core | 二维码 / QR | Apache-2.0 |
 | Gradle wrapper, Android Gradle Plugin | 构建 / Build | Apache-2.0 |
 | aioquic 1.10.0, cryptography | 独立 QUIC 测试 / Test only | BSD-3-Clause, Apache-2.0 or BSD-3-Clause respectively |
+| netstack-smoltcp, smoltcp | TUN 用户态栈 / TUN stack | MIT OR Apache-2.0, 0BSD |
 | JUnit 4, Robolectric, AndroidX Test | 宿主测试 / Host testing | EPL-1.0, MIT, Apache-2.0 respectively |
 
 `python3 scripts/sbom.py` generates CycloneDX from the Cargo graph, including target-specific dependencies. `python3 scripts/notices.py` collects crate-root license files and identifies entries without a bundled standalone text. The Android direct dependency versions are in [app/build.gradle.kts](../client/android/app/build.gradle.kts). Run `./gradlew :app:dependencies --configuration debugRuntimeClasspath` from client/android for the resolved Android tree. The Cargo inventory does not include this JVM graph. Check transitive license obligations before redistribution, including any separately obtained GeoIP or site data. No geography database ships here.
@@ -90,3 +91,10 @@ LYRIS_SECONDS=90 python3 tests/constrained.py
 - 独立 QUIC 客户端按协议文档自行编码，测试三个并发 TCP 操作、半关闭、带高位的关联号、丢失首片、修复片先到及重复数据。The Python peer implements framing and the two-source parity vector independently. The Rust executable only provides credentials and runs the server.
 - MTU 实验要求 Linux 用户和网络命名空间。分别在三个独立回环环境设置 1280、1400 和 1500 并完整运行端到端测试。It does not emulate an ICMP black hole, a carrier NAT or a mid-flow PMTU change.
 - 限额实验需 util-linux 的 taskset、prlimit。服务端限制单个逻辑 CPU、512 MiB 虚拟地址空间和 256 个文件描述符。8 条 TCP 流各自通过同一 QUIC 连接，定时投入 16 KiB 回显。发送加接收目标共 100 Mbps，逐字节验证数据并比对计数器。The server affinity and both hard limits are read back before starting. The client and echo fixture share the host outside the server limits. This short loopback check has no traffic shaper or dedicated CPU and cannot establish VPS capacity.
+
+
+## 0.2 隔离测试 · Additional isolated tests
+
+- `python3 tests/client_chain.py` 在回环上启动四个独立签发的服务端，核对重排、出口解析与错误认证。Four independently issued servers exercise client-managed chains and fail-closed authentication.
+- `python3 tests/vpn.py` 需要 Linux 用户命名空间、iproute2、/dev/net/tun 与 OpenSSL。脚本验证新命名空间后才配置测试网卡，检查 SCM_RIGHTS、双栈 DNS、首次 TLS、TCP 和 UDP。No system VPN grant is exercised.
+- `python3 tests/daemon.py` uses an isolated local container for the supervisor and cleanup checks. See [daemon](daemon.en.md) for prerequisites. 这些测试不代表 Android 真机验证。

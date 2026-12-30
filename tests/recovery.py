@@ -29,12 +29,13 @@ def stage(root, src, dest):
 
 
 def exercise(root):
-    def run(*args):
+    def run(*args, stderr=None):
         return subprocess.check_output(
             args,
             text=True,
             timeout=10,
             input="",
+            stderr=stderr,
             env={"PATH": "/usr/sbin:/usr/bin", "LANG": "C"},
         )
 
@@ -79,6 +80,15 @@ def exercise(root):
         assert "28001" not in ip("rule", "show")
         assert "table 28001" not in ip("route", "show", "table", "all")
 
+    def reject(reason):
+        try:
+            run("/lyris", "recover", "10123", stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as exc:
+            assert exc.returncode == 1 and reason in exc.stderr
+        else:
+            raise AssertionError("unsafe cleanup accepted")
+        assert journal.exists(), "failed recovery must retain the journal"
+
     ns = os.readlink("/proc/self/ns/net")
     if ns == os.environ["LYRIS_PARENT_NET"] or os.geteuid() != 0 or os.getuid() != 0:
         raise RuntimeError("isolated network and uid mapping required")
@@ -118,6 +128,50 @@ def exercise(root):
     run("/lyris", "recover", "10123")
     run("/lyris", "recover", "10123")
     clean()
+    # Invalid ownership metadata must not trigger a partial teardown.
+    seed()
+    before = xt("-S"), ip("rule", "show"), ip("route", "show", "table", "all")
+    for bad in ({"table": 254}, {"uid": 10124}, {"mark": 3}, {"priority": 0}):
+        journal.write_text(json.dumps({**plan, **bad}))
+        reject("invalid recovery plan")
+        assert (
+            xt("-S"),
+            ip("rule", "show"),
+            ip("route", "show", "table", "all"),
+        ) == before
+    journal.write_text(json.dumps(plan))
+    # Inject an unrelated rule into a tagged chain. Recovery must detach
+    # hooks and policy routes, retain this rule and report incomplete cleanup.
+    xt("-A", "LYR_O01020304", "-j", "RETURN")
+    reject("cleanup incomplete")
+    assert "-A LYR_O01020304 -j RETURN" in xt("-S")
+    assert "OUTPUT -j LYR_O01020304" not in xt("-S")
+    assert "28001" not in ip("rule", "show")
+    assert "table 28001" not in ip("route", "show", "table", "all")
+    xt("-D", "LYR_O01020304", "-j", "RETURN")
+    run("/lyris", "recover", "10123")
+    clean()
+    # Reuse the table and rule number for an independent owner after a
+    # partial install. Its selector and local route protocol are different.
+    foreign_rule = [
+        "priority",
+        "9051",
+        "fwmark",
+        "0x4000000/0x4000000",
+        "lookup",
+        "28001",
+    ]
+    foreign_route = ["local", "default", "dev", "lo", "proto", "241", "table", "28001"]
+    ip("rule", "add", *foreign_rule)
+    ip("route", "add", *foreign_route)
+    before = ip("rule", "show"), ip("route", "show", "table", "all")
+    journal.write_text(json.dumps(plan))
+    run("/lyris", "recover", "10123")
+    assert not journal.exists()
+    assert (ip("rule", "show"), ip("route", "show", "table", "all")) == before
+    ip("rule", "del", *foreign_rule)
+    ip("route", "del", *foreign_route)
+    clean()
     # A stale journal from a prior boot must never delete a new owner's route.
     seed()
     before = xt("-S")
@@ -126,7 +180,8 @@ def exercise(root):
     assert not journal.exists() and xt("-S") == before
     assert "28001" in ip("rule", "show")
     print(
-        "PASS watchdog EOF, stale generation, repeated recovery, boot boundary, unrelated chain retained"
+        "PASS watchdog EOF, stale generation, repeated recovery, boot boundary, "
+        "invalid plans rejected, unrelated hooks, rules and routes retained"
     )
 
 

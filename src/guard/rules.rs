@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Plan {
     uid: u32,
     tag: u32,
@@ -87,6 +88,17 @@ fn lock(uid: u32) -> Result<File> {
         .mode(0o600)
         .open(root().join("guard.lock"))?)
 }
+pub(super) async fn wait_until_free(uid: u32) -> Result<()> {
+    let file = lock(uid)?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while file.try_lock().is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("another guard is running")?;
+    Ok(())
+}
 fn tool(program: &str, args: &str) -> Result<String> {
     let dir = if cfg!(target_os = "android") {
         "/system/bin"
@@ -121,6 +133,15 @@ fn families(v6: Option<u16>) -> impl Iterator<Item = bool> {
         .into_iter()
         .filter(move |six| !*six || v6.is_some())
 }
+pub(super) fn check_tunnel() -> Result<()> {
+    ensure!(
+        !tool("ip", "link show")?
+            .lines()
+            .any(|l| l.contains(": tun") || l.contains(": wg")),
+        "VPN or tunnel interface active"
+    );
+    Ok(())
+}
 pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> {
     let file = lock(opt.uid)?;
     file.try_lock().context("active supervisor")?;
@@ -141,15 +162,10 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
             "another transparent proxy is active"
         );
         used.push_str(&rules);
-        used.push_str(&tool("ip", &format!("{family} rule show"))?);
-        used.push_str(&tool("ip", &format!("{family} route show table all"))?);
+        used.push_str(&tool("ip", &format!("{family} -N rule show"))?);
+        used.push_str(&tool("ip", &format!("{family} -N route show table all"))?);
     }
-    ensure!(
-        !tool("ip", "link show")?
-            .lines()
-            .any(|l| l.contains(": tun") || l.contains(": wg")),
-        "VPN or tunnel interface active"
-    );
+    check_tunnel()?;
     // Reject any bit used by another explicit selector, including masked zero tests.
     let mut occupied = 0u32;
     for word in used.split_ascii_whitespace() {
@@ -201,6 +217,41 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
     })
 }
 impl Plan {
+    fn valid(&self) -> bool {
+        (28000..29000).contains(&self.table)
+            && (9050..9100).contains(&self.priority)
+            && self.mark.is_power_of_two()
+            && (21..29).contains(&self.mark.trailing_zeros())
+            && self.v4 > 0
+            && self.v6 != Some(0)
+            && self.include.len() + self.exclude.len() <= 512
+            && (self.include.is_empty() || self.exclude.is_empty())
+    }
+
+    // Numeric iproute2 output avoids aliases supplied by a local rt_tables
+    // or rt_protos file. A table number alone does not establish ownership.
+    fn policy_present(&self, rules: &str) -> bool {
+        let priority = format!("{}:", self.priority);
+        let mark = format!("{0:#x}/{0:#x}", self.mark);
+        let table = self.table.to_string();
+        rules.lines().any(|line| {
+            line.split_ascii_whitespace().eq([
+                &*priority, "from", "all", "fwmark", &*mark, "lookup", &*table,
+            ])
+        })
+    }
+
+    fn route_present(&self, routes: &str) -> bool {
+        let table = self.table.to_string();
+        routes.lines().any(|line| {
+            let fields: Vec<_> = line.split_ascii_whitespace().collect();
+            // RTN_LOCAL is printed as 2 with ip -N. Some builds still print "local".
+            matches!(&*fields, ["2" | "local", "default", "dev", "lo", ..])
+                && fields.windows(2).any(|v| v == ["table", &*table])
+                && fields.windows(2).any(|v| v == ["proto", "242"])
+        })
+    }
+
     fn chains(&self) -> (String, String) {
         (
             format!("LYR_O{:08x}", self.tag),
@@ -224,7 +275,14 @@ impl Plan {
     fn entries(&self, six: bool, port: u16) -> Vec<String> {
         let (out, pre) = self.chains();
         let m = self.mark;
-        let mut rules = vec![format!("-N {out}"), format!("-N {pre}")];
+        // The original egress device is known before MARK reroutes a packet.
+        // Exempt all local destinations, including the phone's own Wi-Fi/
+        // cellular addresses, without depending on an extra xt_addrtype module.
+        let mut rules = vec![
+            format!("-N {out}"),
+            format!("-N {pre}"),
+            format!("-A {out} -o lo -j RETURN"),
+        ];
         for uid in [0, self.uid]
             .into_iter()
             .chain(self.exclude.iter().copied())
@@ -232,9 +290,10 @@ impl Plan {
             rules.push(format!("-A {out} -m owner --uid-owner {uid} -j RETURN"));
         }
         let skip: &[&str] = if six {
-            &["::1/128", "fe80::/10", "ff00::/8"]
+            &["::/128", "::1/128", "fe80::/10", "ff00::/8"]
         } else {
             &[
+                "0.0.0.0/8",
                 "127.0.0.0/8",
                 "169.254.0.0/16",
                 "224.0.0.0/4",
@@ -287,6 +346,12 @@ pub(super) fn apply(l: &Lease) -> Result<()> {
         for route in p.route(six, "add") {
             tool("ip", &route)?;
         }
+        let family = if six { "-6" } else { "-4" };
+        ensure!(
+            p.policy_present(&tool("ip", &format!("{family} -N rule show"))?)
+                && p.route_present(&tool("ip", &format!("{family} -N route show table all"))?),
+            "policy routing verification failed"
+        );
         tool(
             xt(six),
             &format!("-w 2 -t mangle -I PREROUTING 1 -i lo -j {pre}"),
@@ -302,7 +367,7 @@ fn remove(uid: u32) -> Result<()> {
         return Ok(());
     }
     let p: Plan = serde_json::from_reader(File::open(path(uid))?)?;
-    ensure!(p.uid == uid, "ownership mismatch");
+    ensure!(p.uid == uid && p.valid(), "invalid recovery plan");
     if p.boot != boot_id()? {
         // iptables and policy routes are ephemeral. Never target new-boot resources.
         fs::remove_file(path(uid))?;
@@ -321,25 +386,30 @@ fn remove(uid: u32) -> Result<()> {
                 failed = true;
             }
         }
-        for op in p.route(six, "del").iter().rev() {
-            let _ = tool("ip", op);
+        let family = if six { "-6" } else { "-4" };
+        let rules = || tool("ip", &format!("{family} -N rule show"));
+        let routes = || tool("ip", &format!("{family} -N route show table all"));
+        let [route, rule] = p.route(six, "del");
+        if rules().is_ok_and(|s| p.policy_present(&s)) {
+            let _ = tool("ip", &rule);
         }
-        for chain in [&out, &pre] {
-            if call(&format!("-S {chain}")).is_ok()
-                && (call(&format!("-F {chain}")).is_err() || call(&format!("-X {chain}")).is_err())
-            {
-                failed = true;
+        if routes().is_ok_and(|s| p.route_present(&s)) {
+            let _ = tool("ip", &route);
+        }
+        // Do not flush even a tagged chain. Another tool may have inserted
+        // entries during the lease. Delete our exact entries in reverse order.
+        // -X only succeeds for an empty, unreferenced chain.
+        let port = if six { p.v6.unwrap() } else { p.v4 };
+        for entry in p.entries(six, port).into_iter().rev() {
+            if let Some(rule) = entry.strip_prefix("-A ") {
+                let _ = call(&format!("-D {rule}"));
+            } else if let Some(chain) = entry.strip_prefix("-N ") {
+                let _ = call(&format!("-X {chain}"));
             }
         }
-        let family = if six { "-6" } else { "-4" };
         failed |= call("-S").map_or(true, |s| s.contains(&out) || s.contains(&pre));
-        failed |= tool("ip", &format!("{family} rule show")).map_or(true, |s| {
-            s.lines().any(|l| {
-                l.starts_with(&format!("{}:", p.priority)) && l.contains(&p.table.to_string())
-            })
-        });
-        failed |= tool("ip", &format!("{family} route show table all"))
-            .map_or(true, |s| s.contains(&format!("table {} ", p.table)));
+        failed |= rules().map_or(true, |s| p.policy_present(&s));
+        failed |= routes().map_or(true, |s| p.route_present(&s));
     }
     ensure!(!failed, "cleanup incomplete, journal retained");
     fs::remove_file(path(uid))?;
@@ -388,6 +458,78 @@ pub fn watch(uid: u32, tag: u32) -> Result<()> {
 mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
+    async fn check_ipv6(
+        p: &Plan,
+        listener: tokio::net::TcpListener,
+        udp: tokio::net::UdpSocket,
+    ) -> Result<()> {
+        use crate::guard::sockets;
+        use tokio::{
+            io::Interest,
+            net::{TcpSocket, UdpSocket},
+        };
+        let intercepted = p.v6.is_some();
+        if !intercepted {
+            // Exercise the IPv6 policy and socket APIs separately when this
+            // kernel lacks ip6table_mangle. Do not report a TPROXY pass.
+            for route in p.route(true, "add") {
+                tool("ip", &route)?;
+            }
+            eprintln!(
+                "IPv6 mangle unavailable: testing IPv6 policy, sockets and original destination only"
+            );
+        }
+        assert!(p.policy_present(&tool("ip", "-6 -N rule show")?));
+        assert!(p.route_present(&tool("ip", "-6 -N route show table all")?));
+        let to = if intercepted {
+            "[2001:db8::42]:24443".parse()?
+        } else {
+            listener.local_addr()?
+        };
+        let src = if intercepted {
+            "[2001:db8::1]:0".parse()?
+        } else {
+            "[::1]:0".parse()?
+        };
+        let tcp = TcpSocket::new_v6()?;
+        tcp.bind(src)?;
+        let out = UdpSocket::bind(src).await?;
+        if intercepted {
+            socket2::SockRef::from(&tcp).set_mark(p.mark)?;
+            socket2::SockRef::from(&out).set_mark(p.mark)?;
+        }
+        let stream = tcp.connect(to).await?;
+        let (accepted, source) = listener.accept().await?;
+        assert_eq!(accepted.local_addr()?, to);
+        assert_eq!(source, stream.local_addr()?);
+        out.send_to(b"v6", to).await?;
+        let mut buf = [0u8; 32];
+        let (source, original, n) = udp
+            .async_io(Interest::READABLE, || sockets::receive(&udp, &mut buf))
+            .await?;
+        assert_eq!(source, out.local_addr()?);
+        assert_eq!(original, to);
+        assert_eq!(&buf[..n], b"v6");
+        assert_eq!(sockets::owner(source, original, true).unwrap().uid, 0);
+        if intercepted {
+            let reply = sockets::socket(true, socket2::Type::DGRAM)?;
+            reply.bind(&to.into())?;
+            UdpSocket::from_std(reply.into())?
+                .send_to(b"reply", source)
+                .await?;
+            let (n, remote) = out.recv_from(&mut buf).await?;
+            assert_eq!(remote, to);
+            assert_eq!(&buf[..n], b"reply");
+            eprintln!("IPv6 TPROXY TCP and UDP passed");
+        } else {
+            for route in p.route(true, "del").iter().rev() {
+                tool("ip", route)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires a new user and network namespace; run scripts/test-tproxy.sh"]
     async fn namespace_interception() -> Result<()> {
@@ -434,6 +576,11 @@ mod tests {
             cleanup(&lease)?;
         }
         // Use the sole mapped UID and SO_MARK to exercise the PREROUTING path.
+        let (tcp6, udp6) = sockets::listen(true)?;
+        let snapshot6 = tool(xt(true), "-w 2 -t mangle -S").ok();
+        if snapshot6.is_some() {
+            lease.plan.v6 = Some(tcp6.local_addr()?.port());
+        }
         lease.plan.uid = 0;
         crate::identity::private(&path(0), &lease.plan)?;
         apply(&lease)?;
@@ -443,6 +590,7 @@ mod tests {
         src.bind("192.0.2.1:0".parse()?)?;
         socket2::SockRef::from(&src).set_mark(mark)?;
         let transfer = async {
+            check_ipv6(&lease.plan, tcp6, udp6).await?;
             let mut c = src.connect(to).await?;
             c.write_all(b"TCP").await?;
             let (mut accepted, _) = listener.accept().await?;
@@ -513,6 +661,7 @@ mod tests {
             assert_eq!(answer[7], 1);
             assert_eq!(answer[answer.len() - 4], 198);
             let mut buffer = [0; 512];
+            out.send_to(b"bad DNS question", dns).await?;
             for _ in 0..3 {
                 out.send_to(query, dns).await?;
                 let (n, remote) = out.recv_from(&mut buffer).await?;
@@ -521,7 +670,29 @@ mod tests {
                 assert_eq!(buffer[7], 1);
                 assert_eq!(&buffer[n - 4..n], &answer[answer.len() - 4..]);
             }
+            // Reusing the same source port with a new socket (even the same
+            // UID) must create a fresh binding before the very first query.
+            let source = out.local_addr()?;
+            let first = sockets::owner(source, dns, true).unwrap();
+            drop(out);
+            let rebound = tokio::net::UdpSocket::bind(source).await?;
+            socket2::SockRef::from(&rebound).set_mark(mark)?;
+            assert_ne!(sockets::owner(source, dns, true).unwrap(), first);
+            rebound.send_to(query, dns).await?;
+            let (n, remote) = rebound.recv_from(&mut buffer).await?;
+            assert_eq!(remote, dns);
+            assert_eq!(&buffer[..n], &answer);
             assert!(app.stats.snapshot()["transparent"].as_bool().unwrap());
+            let generation = app.dns.stats().generation;
+            health.write_u8(4).await?;
+            while app.dns.stats().generation == generation {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // A path handoff invalidates DNS caches, not issued FakeIP leases.
+            rebound.send_to(query, dns).await?;
+            let (n, remote) = rebound.recv_from(&mut buffer).await?;
+            assert_eq!(remote, dns);
+            assert_eq!(&buffer[..n], &answer);
             drop(health);
             while app.stats.snapshot()["transparent"].as_bool().unwrap() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -536,6 +707,15 @@ mod tests {
         cleanup(&lease)?;
         cleanup(&lease)?;
         assert_eq!(snapshot, tool(xt(false), "-w 2 -t mangle -S")?);
+        if let Some(initial) = snapshot6 {
+            assert_eq!(initial, tool(xt(true), "-w 2 -t mangle -S")?);
+        }
+        assert!(!lease.plan.policy_present(&tool("ip", "-6 -N rule show")?));
+        assert!(
+            !lease
+                .plan
+                .route_present(&tool("ip", "-6 -N route show table all")?)
+        );
         result??;
         Ok(())
     }
@@ -554,8 +734,17 @@ mod tests {
             exclude: vec![],
             lan: true,
         };
+        assert!(plan.valid());
+        assert!(plan.policy_present("9060: from all fwmark 0x2000000/0x2000000 lookup 28400"));
+        assert!(!plan.policy_present("9060: from all fwmark 0x2000000/0x2000000 lookup 284001"));
+        assert!(
+            !plan.policy_present("9060: from all fwmark 0x2000000/0x2000000 iif lo lookup 28400")
+        );
+        assert!(plan.route_present("2 default dev lo table 28400 proto 242 scope 254"));
+        assert!(!plan.route_present("2 default dev lo table 28400 proto 241 scope 254"));
         for v6 in [true, false] {
             let rules = plan.entries(v6, 5011).join("\n");
+            assert!(rules.contains("-o lo -j RETURN"));
             assert!(rules.contains("--uid-owner 10101 -j RETURN"));
             assert!(rules.contains("--uid-owner 10441 -j MARK"));
             assert_eq!(rules.matches("-j TPROXY").count(), 2);

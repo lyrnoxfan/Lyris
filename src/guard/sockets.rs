@@ -32,8 +32,24 @@ pub(super) fn socket(v6: bool, kind: Type) -> io::Result<Socket> {
 const ORIG4: i32 = 20;
 const ORIG6: i32 = 74;
 pub(super) fn listen(v6: bool) -> Result<(TcpListener, UdpSocket)> {
+    // TCP and UDP do not share an ephemeral port allocator. Retry a TCP choice
+    // occupied by a UDP service instead of taking over its port or failing startup.
+    for _ in 0..8 {
+        match listen_pair(v6) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            result => return Ok(result?),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AddrInUse).into())
+}
+
+fn listen_pair(v6: bool) -> io::Result<(TcpListener, UdpSocket)> {
     let tcp = socket(v6, Type::STREAM)?;
-    let addr = if v6 { "[::1]:0" } else { "127.0.0.1:0" }.parse::<SocketAddr>()?;
+    let addr = if v6 {
+        SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0)
+    } else {
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)
+    };
     tcp.bind(&addr.into())?;
     tcp.listen(128)?;
     let udp = socket(v6, Type::DGRAM)?;
@@ -54,8 +70,9 @@ pub(super) fn listen(v6: bool) -> Result<(TcpListener, UdpSocket)> {
         )
     } != 0
     {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
+    udp.set_reuse_address(false)?;
     udp.bind(&tcp.local_addr()?)?;
     Ok((
         TcpListener::from_std(tcp.into())?,
@@ -136,103 +153,209 @@ fn proc_matches(s: &str, addr: SocketAddr, wild: bool) -> Option<bool> {
     if u16::from_str_radix(port, 16).ok()? != addr.port() {
         return Some(false);
     }
-    let bytes: Vec<u8> = hex
+    let mut bytes = [0u8; 16];
+    if !matches!(hex.len(), 8 | 32) {
+        return None;
+    }
+    for (chunk, dst) in hex
         .as_bytes()
         .as_chunks::<8>()
         .0
         .iter()
-        .map(|p| {
-            u32::from_str_radix(std::str::from_utf8(p).ok()?, 16)
-                .ok()
-                .map(u32::to_ne_bytes)
-        })
-        .collect::<Option<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect();
-    let ip = match bytes.len() {
-        4 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(bytes).ok()?)),
-        16 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(bytes).ok()?)),
-        _ => return None,
+        .zip(bytes.as_chunks_mut::<4>().0.iter_mut())
+    {
+        *dst = u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16)
+            .ok()?
+            .to_ne_bytes();
+    }
+    let ip = if hex.len() == 8 {
+        if addr.is_ipv6() {
+            return Some(false);
+        }
+        IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&bytes[..4]).ok()?))
+    } else {
+        IpAddr::V6(Ipv6Addr::from(bytes))
     };
     Some(ip.to_canonical() == addr.ip().to_canonical() || (wild && ip.is_unspecified()))
 }
-pub(super) fn owner(src: SocketAddr, dest: SocketAddr, udp: bool) -> Option<u32> {
-    let mut uid = None;
-    for suffix in ["", "6"] {
-        let name = if udp { "udp" } else { "tcp" };
-        let Ok(f) = std::fs::File::open(format!("/proc/net/{name}{suffix}")) else {
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Owner {
+    pub(super) uid: u32,
+    // Two sockets can belong to the same app and reuse the source port.
+    inode: u64,
+}
+
+fn scan(
+    mut input: impl BufRead,
+    src: SocketAddr,
+    dest: SocketAddr,
+    udp: bool,
+    found: &mut Option<Owner>,
+) -> Option<()> {
+    let mut line = String::new();
+    input.read_line(&mut line).ok()?;
+    for _ in 0..32768 {
+        line.clear();
+        if input.read_line(&mut line).ok()? == 0 {
+            return Some(());
+        }
+        let mut parts = line.split_ascii_whitespace();
+        if !proc_matches(parts.nth(1)?, src, udp)? {
             continue;
+        }
+        let peer = parts.next()?;
+        if !(proc_matches(peer, dest, false)? || (udp && peer.ends_with(":0000"))) {
+            continue;
+        }
+        let uid = parts.nth(4)?.parse().ok()?;
+        let inode = parts.nth(1)?.parse().ok()?;
+        if inode == 0 {
+            continue;
+        } // e.g. a TIME_WAIT record
+        let value = Owner { uid, inode };
+        if found.is_some_and(|old| old != value) {
+            return None;
+        }
+        *found = Some(value);
+    }
+    // Never return a partial result when the scan limit is exceeded.
+    None
+}
+
+pub(super) fn owner(src: SocketAddr, dest: SocketAddr, udp: bool) -> Option<Owner> {
+    let mut found = None;
+    for suffix in ["", "6"] {
+        if src.is_ipv6() && suffix.is_empty() {
+            continue;
+        }
+        let name = if udp { "udp" } else { "tcp" };
+        let file = match std::fs::File::open(format!("/proc/net/{name}{suffix}")) {
+            Ok(f) => f,
+            Err(e) if suffix == "6" && e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
         };
-        for line in io::BufReader::new(f).lines().skip(1).take(32768) {
-            let s = line.ok()?;
-            let parts: Vec<_> = s.split_whitespace().take(8).collect();
-            if parts.len() != 8 || !proc_matches(parts[1], src, udp)? {
-                continue;
-            }
-            if !proc_matches(parts[2], dest, false)? && !(udp && parts[2].ends_with(":0000")) {
-                continue;
-            }
-            let value = parts[7].parse().ok()?;
-            if uid.is_some_and(|old| old != value) {
-                return None;
-            }
-            uid = Some(value);
+        scan(io::BufReader::new(file), src, dest, udp, &mut found)?;
+    }
+    found
+}
+
+struct Binding {
+    owner: Option<Owner>,
+    tx: mpsc::Sender<Queued>,
+    worker: tokio::task::AbortHandle,
+}
+
+async fn udp_association(
+    opt: Arc<Options>,
+    src: SocketAddr,
+    dest: SocketAddr,
+    mut rx: mpsc::Receiver<Queued>,
+    expected: Option<Owner>,
+    verify_uid: bool,
+) -> Result<()> {
+    let mut stream = timeout(SETUP, opt.connect()).await??;
+    let uid = expected.map(|o| o.uid);
+    stream.write_u8(2).await?;
+    wire::send(
+        &mut stream,
+        &Origin {
+            dest,
+            uid,
+            udp: true,
+        },
+    )
+    .await?;
+    let mut app = Packet::framed(Box::new(stream));
+    let reply = socket(dest.is_ipv6(), Type::DGRAM)?;
+    reply.bind(&dest.into())?;
+    let reply = UdpSocket::from_std(reply.into())?;
+    // Connecting this transparent reply socket would cause the kernel to
+    // intercept subsequent requests before they reach the marked listener.
+    let mut data = vec![0; 65535];
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                let Some(msg) = msg else {break};
+                app.send(&msg).await?;
+            },
+            n = app.recv(&mut data) => {
+                let len = n?;
+                if verify_uid && owner(src, dest, true) != expected {break}
+                reply.send_to(&data[..len], src).await?;
+            },
+            _ = tokio::time::sleep(IDLE) => break,
         }
     }
-    uid
+    Ok(())
 }
+
 pub(super) async fn udp_loop(
     sock: UdpSocket,
     opt: Arc<Options>,
     limit: Arc<Semaphore>,
     verify_uid: bool,
 ) -> Result<()> {
-    let mut map: HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Queued>> = HashMap::new();
+    let mut map: HashMap<(SocketAddr, SocketAddr), Binding> = HashMap::new();
     let mut tasks = tokio::task::JoinSet::new();
     let mut buf = vec![0u8; 65535];
     loop {
-        tokio::select! {
-        Some(_)=tasks.join_next()=>map.retain(|_,s|!s.is_closed()),
-        data=sock.async_io(Interest::READABLE,||receive(&sock,&mut buf))=>{
-        let (src,dest,n)=match data{Ok(v)=>v,Err(e) if e.kind()==io::ErrorKind::InvalidData=>continue,Err(e)=>return Err(e.into())};
-        if dest.ip().is_loopback()||dest.ip().is_multicast()||dest.port()==0{continue}
-        let key=(src,dest);
-        if let std::collections::hash_map::Entry::Vacant(slot)=map.entry(key){
-        let Ok(permit)=limit.clone().try_acquire_owned()else{continue};
-        let(tx,mut rx)=mpsc::channel::<Queued>(16);slot.insert(tx);let opt=opt.clone();
-        tasks.spawn(async move{
-        let _permit=permit;let mut stream=timeout(SETUP,opt.connect()).await??;
-        stream.write_u8(2).await?;
-        let uid=owner(src,dest,true);
-        if verify_uid && uid.is_none(){return Ok(());}
-        wire::send(&mut stream,&Origin{dest,uid,udp:true}).await?;
-        let mut app=Packet::framed(Box::new(stream));
-        let reply=socket(dest.is_ipv6(),Type::DGRAM)?;
-        reply.bind(&dest.into())?;
-        let reply=UdpSocket::from_std(reply.into())?;
-        // Do not connect this transparent reply socket. A connected socket can
-        // intercept the next request before the marked listener sees it.
-        let mut data=vec![0;65535];
-        loop{tokio::select!{
-        d=rx.recv()=>{
-            let Some(d)=d else{break};
-            // Drop old associations on source-port reuse. Never reassign a reply.
-            if verify_uid && owner(src,dest,true)!=uid{break}
-            app.send(&d).await?;
-        },
-        n=app.recv(&mut data)=>{
-            let len=n?;
-            if verify_uid && owner(src,dest,true)!=uid{break}
-            reply.send_to(&data[..len],src).await?;
-        },
-        _=tokio::time::sleep(IDLE)=>break,
-        }}
-        Ok::<_,anyhow::Error>(())
-        });
+        let data = tokio::select! {
+            Some(_) = tasks.join_next() => {
+                map.retain(|_,b|!b.tx.is_closed());
+                continue;
+            },
+            result = sock.async_io(Interest::READABLE,||receive(&sock,&mut buf)) => result,
+        };
+        let (src, dest, n) = match data {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if dest.ip().is_loopback() || dest.ip().is_multicast() || dest.port() == 0 || n > 65507 {
+            continue;
         }
-        if let Some(tx)=map.get(&key){Queued::offer(tx,bytes::Bytes::copy_from_slice(&buf[..n]));}
+        let key = (src, dest);
+        let current = if verify_uid {
+            owner(src, dest, true)
+        } else {
+            None
+        };
+        // Revalidate before dispatch. On socket reuse the first request belongs
+        // to the new socket, never to an old worker that will silently drop it.
+        if map
+            .get(&key)
+            .is_some_and(|b| b.tx.is_closed() || (verify_uid && b.owner != current))
+            && let Some(old) = map.remove(&key)
+        {
+            old.worker.abort();
         }
+        if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(key) {
+            let Ok(permit) = limit.clone().try_acquire_owned() else {
+                continue;
+            };
+            let expected = if verify_uid {
+                current
+            } else {
+                owner(src, dest, true)
+            };
+            if (verify_uid && expected.is_none()) || !opt.accepts(expected.map(|o| o.uid)) {
+                continue;
+            }
+            let (tx, rx) = mpsc::channel::<Queued>(16);
+            let opt = opt.clone();
+            let worker = tasks.spawn(async move {
+                let _permit = permit;
+                udp_association(opt, src, dest, rx, expected, verify_uid).await
+            });
+            slot.insert(Binding {
+                tx,
+                owner: expected,
+                worker,
+            });
+        }
+        if let Some(b) = map.get(&key) {
+            Queued::offer(&b.tx, bytes::Bytes::copy_from_slice(&buf[..n]));
         }
     }
 }
@@ -253,5 +376,38 @@ mod tests {
             ),
             Some(true)
         );
+        assert_eq!(
+            proc_matches("00000000:0035", "[::1]:53".parse().unwrap(), true),
+            Some(false)
+        );
+        assert_eq!(
+            proc_matches(
+                "0000000000000000FFFF00000100007F:0035",
+                "127.0.0.1:53".parse().unwrap(),
+                true
+            ),
+            Some(true)
+        );
+    }
+    #[test]
+    fn reject_ambiguous_and_stale_socket_owners() {
+        let src = "127.0.0.1:443".parse().unwrap();
+        let dst = "192.0.2.42:53".parse().unwrap();
+        let row = |uid: u32, inode: u64| {
+            format!("header\n3: 0100007F:01BB 00000000:0000 07 0:0 00:0 0 {uid} 0 {inode} 2\n")
+        };
+        let mut found = None;
+        scan(row(10123, 0).as_bytes(), src, dst, true, &mut found).unwrap();
+        assert!(found.is_none());
+        scan(row(10123, 4).as_bytes(), src, dst, true, &mut found).unwrap();
+        assert_eq!(
+            found,
+            Some(Owner {
+                uid: 10123,
+                inode: 4
+            })
+        );
+        assert!(scan(row(10124, 5).as_bytes(), src, dst, true, &mut found).is_none());
+        assert!(scan(row(10123, 5).as_bytes(), src, dst, true, &mut found).is_none());
     }
 }

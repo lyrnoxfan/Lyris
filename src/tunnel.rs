@@ -91,14 +91,17 @@ impl Mux {
         });
         let weak = Arc::downgrade(&m);
         tokio::spawn(async move {
-            let mut decoder = Decoder::new();
-            let mut sample = tokio::time::interval(Duration::from_secs(1));
-            sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // A stream-only connection never needs a DATAGRAM decoder.
+            let mut decoder = None;
+            let mut interval = 1u64;
+            let sample = tokio::time::sleep(Duration::from_secs(interval));
+            tokio::pin!(sample);
             let mut last = conn.stats().path;
             loop {
                 tokio::select! {
                     p = conn.read_datagram() => {
                         let Ok(packet) = p else { break };
+                        let decoder = decoder.get_or_insert_with(Decoder::new);
                         let before = decoder.recovered();
                         let Ok(payloads) = decoder.decode(&packet) else { continue };
                         stats.recovered.fetch_add(decoder.recovered()-before, Relaxed);
@@ -112,7 +115,7 @@ impl Mux {
                             }
                         }
                     }
-                    _ = sample.tick() => {
+                    _ = &mut sample => {
                         let now=conn.stats().path;
                         let total=now.sent_packets.saturating_sub(last.sent_packets);
                         let lost=now.lost_packets.saturating_sub(last.lost_packets);
@@ -125,6 +128,8 @@ impl Mux {
                                 && now.congestion_events>last.congestion_events;
                             m.tx.lock().await.feedback((lost as f64/total as f64).min(1.),ms,congested);
                         }
+                        interval=if total==0 { (interval*2).min(15) } else { 1 };
+                        sample.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(interval));
                         last=now;
                     }
                 }
@@ -170,29 +175,35 @@ impl Mux {
         }))
     }
     async fn send(&self, id: u64, data: &[u8]) -> Result<()> {
-        let mtu = self
-            .conn
-            .max_datagram_size()
-            .context("datagrams unavailable")?
-            .min(2048);
-        let mut buf = Vec::with_capacity(8 + data.len());
-        buf.extend(id.to_be_bytes());
-        buf.extend(data);
-        let packets = self.tx.lock().await.encode(&buf, mtu)?;
-        for packet in packets {
-            if packet.first() == Some(&2) && self.conn.datagram_send_buffer_space() < packet.len() {
-                continue;
-            }
-            if let Ok(result) = timeout(
-                Duration::from_millis(100),
-                self.conn.send_datagram_wait(packet),
-            )
-            .await
-            {
-                result?
-            } else {
+        // Serialize writers so queue checks remain valid until enqueue. One
+        // deadline bounds lock contention and all fragments of this message.
+        let send = async {
+            let mut tx = self.tx.lock().await;
+            let mut buf = Vec::with_capacity(8 + data.len());
+            buf.extend(id.to_be_bytes());
+            buf.extend(data);
+            let packets = tx.encode_for(&self.conn, &buf)?;
+            if packets.is_empty() {
                 self.stats.send_drops.fetch_add(1, Relaxed);
-                break;
+            }
+            for packet in packets {
+                if packet[0] == 2 {
+                    if !tx.admit_repair(&self.conn, packet.len()) {
+                        self.stats.fec_skipped.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                    self.conn.send_datagram(packet)?;
+                    self.stats.fec_sent.fetch_add(1, Relaxed);
+                } else {
+                    self.conn.send_datagram_wait(packet).await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        match timeout(Duration::from_millis(100), send).await {
+            Ok(result) => result?,
+            Err(_) => {
+                self.stats.send_drops.fetch_add(1, Relaxed);
             }
         }
         Ok(())
@@ -301,6 +312,7 @@ pub struct Peer {
     settings: Settings,
     stats: Arc<Stats>,
     conn: Mutex<Option<Arc<Mux>>>,
+    retry_after: StdMutex<Option<tokio::time::Instant>>,
     tls: Arc<rustls::ClientConfig>,
 }
 impl Peer {
@@ -316,6 +328,7 @@ impl Peer {
             settings,
             stats,
             conn: Mutex::new(None),
+            retry_after: StdMutex::new(None),
             tls: Arc::new(tls),
         })
     }
@@ -323,6 +336,21 @@ impl Peer {
         let mut lock = self.conn.lock().await;
         if let Some(c) = lock.as_ref().filter(|m| m.conn.close_reason().is_none()) {
             return Ok(c.clone());
+        }
+        // Coalesce concurrent UDP black-hole probes. Authentication and
+        // protocol errors never select the compatibility transport.
+        if self.node.transport == "auto"
+            && self
+                .retry_after
+                .lock()
+                .unwrap()
+                .is_some_and(|deadline| deadline > tokio::time::Instant::now())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "recent QUIC path timeout",
+            )
+            .into());
         }
         let addrs = tokio::net::lookup_host(&self.node.addr)
             .await?
@@ -373,10 +401,15 @@ impl Peer {
             *lock = Some(mux.clone());
             return Ok(mux);
         }
+        if self.node.transport == "auto" {
+            *self.retry_after.lock().unwrap() =
+                Some(tokio::time::Instant::now() + Duration::from_secs(15));
+        }
         Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "QUIC path unavailable").into())
     }
     pub async fn changed(&self) {
         let mut lock = self.conn.lock().await;
+        *self.retry_after.lock().unwrap() = None;
         if let Some(c) = lock.as_ref() {
             let addr = if c.conn.remote_address().is_ipv4() {
                 "0.0.0.0:0"
@@ -420,8 +453,14 @@ impl Peer {
                 Err(e) => return Err(e),
             }
         }
+        if self.node.transport == "auto" {
+            self.stats.quic_fallbacks.fetch_add(1, Relaxed);
+        }
         let tcp = TcpStream::connect(&self.node.addr).await?;
         tcp.set_nodelay(true)?;
+        Ok((self.wrap(Box::new(tcp)).await?, None))
+    }
+    async fn wrap(&self, tcp: Stream) -> Result<Stream> {
         let tls = tokio_rustls::TlsConnector::from(self.tls.clone())
             .connect(ServerName::try_from(self.node.server_name.clone())?, tcp)
             .await?;
@@ -439,7 +478,7 @@ impl Peer {
         )
         .await?;
         ensure!(!hello.datagram, "bad TCP HELLO");
-        Ok((s, None))
+        Ok(s)
     }
     pub async fn probe(&self) -> Result<()> {
         let _ = self.open().await?;
@@ -464,6 +503,77 @@ impl Peer {
         let (mut s, _) = self.open().await?;
         wire::request(&mut s, Request::Dns { hops }).await?;
         wire::write(&mut s, data).await?;
+        wire::read(&mut s, 65535).await
+    }
+}
+/// Each following server is authenticated by the client through the preceding
+/// stream. Only the entry address is ever dialed or resolved by the client.
+pub struct Chain {
+    hops: Vec<Arc<Peer>>,
+    pub label: String,
+}
+impl Chain {
+    pub fn new(nodes: &[Arc<Peer>], names: &[String]) -> Result<Self> {
+        let hops = names
+            .iter()
+            .map(|name| {
+                nodes
+                    .iter()
+                    .find(|p| &p.node.name == name)
+                    .cloned()
+                    .context("missing chain hop")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!((2..=4).contains(&hops.len()), "invalid chain length");
+        Ok(Self {
+            hops,
+            label: names.join(" → "),
+        })
+    }
+    async fn open(&self, op: Request) -> Result<Stream> {
+        let (mut s, _) = self.hops[0].open().await.context("chain entry")?;
+        for (i, hop) in self.hops.iter().enumerate().skip(1) {
+            let target = Target::parse(&hop.node.addr)?;
+            wire::request(
+                &mut s,
+                Request::Tcp {
+                    target,
+                    hops: (i - 1) as u8,
+                },
+            )
+            .await
+            .with_context(|| format!("connection to hop {} refused", i + 1))?;
+            s = hop
+                .wrap(s)
+                .await
+                .with_context(|| format!("hop {} authentication", i + 1))?;
+        }
+        wire::request(&mut s, op).await.context("chain exit")?;
+        Ok(s)
+    }
+    fn depth(&self) -> u8 {
+        (self.hops.len() - 1) as u8
+    }
+    pub async fn tcp(&self, target: Target) -> Result<Stream> {
+        self.open(Request::Tcp {
+            target,
+            hops: self.depth(),
+        })
+        .await
+    }
+    pub async fn udp(&self, target: Target) -> Result<Packet> {
+        Ok(Packet::framed(
+            self.open(Request::Udp {
+                target,
+                id: rand::random(),
+                hops: self.depth(),
+            })
+            .await?,
+        ))
+    }
+    pub async fn dns(&self, query: &[u8]) -> Result<Vec<u8>> {
+        let mut s = self.open(Request::Dns { hops: self.depth() }).await?;
+        wire::write(&mut s, query).await?;
         wire::read(&mut s, 65535).await
     }
 }

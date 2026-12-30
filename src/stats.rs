@@ -12,6 +12,9 @@ pub struct Stats {
     pub tx: AtomicU64,
     pub rx: AtomicU64,
     pub rtt_ms: AtomicU64,
+    pub quic_fallbacks: AtomicU64,
+    pub fec_sent: AtomicU64,
+    pub fec_skipped: AtomicU64,
     pub send_drops: AtomicU64,
     pub queue_drops: AtomicU64,
     pub lost_packets: AtomicU64,
@@ -95,11 +98,17 @@ impl Stats {
         Live(self.clone(), flow)
     }
     pub fn snapshot(&self) -> Value {
+        self.report(512)
+    }
+    pub fn summary(&self) -> Value {
+        self.report(0)
+    }
+    fn report(&self, limit: usize) -> Value {
         let (active, flows) = {
             let flows = self.flows.lock().unwrap();
             (
                 flows.len(),
-                flows.values().take(512).cloned().collect::<Vec<_>>(),
+                flows.values().take(limit).cloned().collect::<Vec<_>>(),
             )
         };
         let rss = std::fs::read_to_string("/proc/self/status")
@@ -122,7 +131,9 @@ impl Stats {
                 None
             }
         };
-        json!({"version":env!("CARGO_PKG_VERSION"),"rss_kib":rss,"cpu_ms":cpu,"uptime":self.start.get_or_init(Instant::now).elapsed().as_secs(),"tx":self.tx.load(Relaxed),"rx":self.rx.load(Relaxed),"active":active,"rtt_ms":self.rtt_ms.load(Relaxed),"send_drops":self.send_drops.load(Relaxed),"queue_drops":self.queue_drops.load(Relaxed),"lost_packets":self.lost_packets.load(Relaxed),"recovered":self.recovered.load(Relaxed),"transparent":self.transparent.load(Relaxed),"connections":flows.iter().map(|f|f.snapshot()).collect::<Vec<_>>()})
+        json!({"version":env!("CARGO_PKG_VERSION"),"rss_kib":rss,"cpu_ms":cpu,"uptime":self.start.get_or_init(Instant::now).elapsed().as_secs(),"tx":self.tx.load(Relaxed),"rx":self.rx.load(Relaxed),"active":active,"rtt_ms":self.rtt_ms.load(Relaxed),"quic_fallbacks":self.quic_fallbacks.load(Relaxed),
+        "fec_sent":self.fec_sent.load(Relaxed),"fec_skipped":self.fec_skipped.load(Relaxed),
+        "send_drops":self.send_drops.load(Relaxed),"queue_drops":self.queue_drops.load(Relaxed),"lost_packets":self.lost_packets.load(Relaxed),"recovered":self.recovered.load(Relaxed),"transparent":self.transparent.load(Relaxed),"connections":flows.iter().map(|f|f.snapshot()).collect::<Vec<_>>()})
     }
 }
 

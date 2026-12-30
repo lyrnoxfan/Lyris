@@ -1,0 +1,17 @@
+{
+  "counts": {
+    "CN": 108609,
+    "GEOLOCATION-!CN": 27252,
+    "ipv4": 4111,
+    "ipv6": 1293
+  },
+  "inputs": {
+    "geoip.dat": "ee2eef2e340ee28729eb2a81929e20fc4662a98151f893f1a04bf4b275606ffc",
+    "geosite.dat": "24de91c4c32051e2f8425a6596b3575374b3afe5a1fd22379d394451d78c977e"
+  },
+  "outputs": {
+    "domains.idx": "efd4a70fac925b743301813eb9df606861760470280c5deb940ba5e76f7ca829",
+    "networks.idx": "94176ac1bee29f219139c7a942d266ce8c79c4c115ba2497e68fff09258cbb3d"
+  },
+  "tag": "202612300323"
+}

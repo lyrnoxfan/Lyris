@@ -1,6 +1,9 @@
 package org.lyris.client
 
 import android.Manifest
+import android.app.Activity
+import android.net.VpnService
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -12,6 +15,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -42,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
+import org.json.JSONArray
 
 fun bytes(n: Long): String {
     val size = n.coerceAtLeast(0)
@@ -61,8 +66,8 @@ private fun duration(s: Long) =
 @Composable fun Client(p: Profile, model: AppModel, state: EngineState, saving: Boolean) {
     val ctx = LocalContext.current
     val pages = listOf(
-        t("首页", "Home") to Icons.Rounded.Home,
         t("节点", "Nodes") to Icons.Rounded.Public,
+        t("概览", "Overview") to Icons.Rounded.Home,
         t("路由", "Routing") to Icons.AutoMirrored.Rounded.AltRoute,
         t("连接", "Activity") to Icons.Rounded.GraphicEq,
         t("设置", "Settings") to Icons.Rounded.Settings,
@@ -70,8 +75,26 @@ private fun duration(s: Long) =
     var page by rememberSaveable { mutableIntStateOf(0) }
     var sheet by rememberSaveable { mutableStateOf("") }
     val snack = remember { SnackbarHostState() }
+    val mode = samplingFor(page, sheet)
+    LifecycleResumeEffect(mode, state.detached, p.preset) {
+        val token = Any()
+        Engine.observe(token, mode)
+        val observer = model.observeRoot(mode, p.preset == "power")
+        onPauseOrDispose {
+            observer.cancel()
+            Engine.observe(token, Sampling.PAUSED)
+        }
+    }
     val notify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         Engine.action(ctx, "start")
+    }
+    fun startWithNotification() {
+        if (Build.VERSION.SDK_INT >= 33) notify.launch(Manifest.permission.POST_NOTIFICATIONS)
+        else Engine.action(ctx, "start")
+    }
+    val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (it.resultCode == Activity.RESULT_OK && p.vpn && VpnService.prepare(ctx) == null) startWithNotification()
+        else model.message("未授予 VPN 权限", "VPN permission was not granted")
     }
     LaunchedEffect(model) {
         model.messages.collect {
@@ -81,10 +104,31 @@ private fun duration(s: Long) =
     }
     BackHandler(enabled = page != 0 && sheet.isBlank()) { page = 0 }
     fun toggle() {
-        if (state.running || state.phase == Phase.STARTING) Engine.action(ctx, "stop")
+        if (state.problem == "recover") sheet = "recover"
+        else if (state.running || state.phase == Phase.STARTING) Engine.action(ctx, "stop")
         else if (p.mode != "direct" && p.nodes.isEmpty()) sheet = "import"
-        else if (Build.VERSION.SDK_INT >= 33) notify.launch(Manifest.permission.POST_NOTIFICATIONS)
-        else Engine.action(ctx, "start")
+        else {
+            val request = if (p.vpn) VpnService.prepare(ctx) else null
+            if (request != null) consent.launch(request) else startWithNotification()
+        }
+    }
+    if (p.reviewRequired && !state.running) {
+        val activity = androidx.activity.compose.LocalActivity.current
+        Panel(t("旧版配置需要确认", "Review your old profile"), { activity?.finish() }, t("仅本地模式", "Local only"), {
+            model.save(false) {
+                it.copy(reviewRequired = false, rules = if (hasRetiredConditions(JSONArray(it.rules))) "[]" else it.rules,
+                    mode = if (hasRetiredConditions(JSONArray(it.rules))) "proxy" else it.mode)
+            }
+        }, enabled = !saving) {
+            Hint(t("旧版配置限制了接管范围。已关闭 Root、VPN 和开机启动。继续将保留节点，清除含旧条件的规则列表，仅使用本地代理。",
+                "Your old profile restricted interception. Root, VPN and auto-start are off. Continue to keep nodes in local mode and clear any rule list containing retired conditions."))
+        }
+        return
+    }
+    if (sheet == "chains" || sheet.startsWith("chain_edit:")) {
+        val item = sheet.substringAfter(':').toIntOrNull()?.let { p.chains.getOrNull(it) }
+        ChainManager(p, model, saving, snack, item) { sheet = "" }
+        return
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -94,10 +138,15 @@ private fun duration(s: Long) =
             bottomBar = {
                 if (!rail) Column {
                     HorizontalDivider(color = colors.outlineVariant.copy(alpha = .55f))
-                    NavigationBar(tonalElevation = 0.dp) {
+                    Row(Modifier.fillMaxWidth().navigationBarsPadding()) {
                         pages.forEachIndexed { i, (title, icon) ->
-                            NavigationBarItem(page == i, { page = i },
-                                icon = { Icon(icon, null) }, label = { Text(title, maxLines = 1) })
+                            val tint = if (page == i) colors.primary else colors.onSurfaceVariant
+                            Column(Modifier.weight(1f).selectable(page == i, role = Role.Tab) { page = i }
+                                .padding(vertical = 9.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Icon(icon, null, Modifier.size(23.dp), tint)
+                                Text(title, maxLines = 1, color = tint, style = MaterialTheme.typography.labelMedium)
+                            }
                         }
                     }
                 }
@@ -116,8 +165,8 @@ private fun duration(s: Long) =
                         label = "page", modifier = Modifier.widthIn(max = 720.dp).fillMaxSize()
                             .padding(horizontal = 22.dp)) { current ->
                         when (current) {
-                            0 -> Home(p, state, saving, ::toggle, { page = it }, { sheet = it })
-                            1 -> Nodes(p, model, saving, { sheet = it })
+                            0 -> Nodes(p, model, state, saving, ::toggle, { page = 1 }, { sheet = it })
+                            1 -> Home(p, state, saving, ::toggle, { page = it }, { sheet = it })
                             2 -> Routes(p, model, { sheet = it })
                             3 -> ActivityPage(state, { sheet = it })
                             4 -> Settings(p, model, state, { sheet = it })
@@ -130,8 +179,8 @@ private fun duration(s: Long) =
     }
     val dismiss = { sheet = "" }
     when (sheet) {
-        "import", "subscription" -> ImportPanel(p, model, sheet == "subscription", saving, dismiss)
-        "apps" -> AppsPanel(p, model, dismiss)
+        "import", "subscription", "paste" -> ImportPanel(p, model, sheet == "subscription", saving, dismiss, sheet == "paste")
+        "notices" -> RuleNotices(dismiss)
         "dns" -> DnsPanel(p, model, dismiss)
         "rule" -> RulePanel(p, model, dismiss)
         "route" -> TracePanel(p, model, dismiss)
@@ -140,13 +189,13 @@ private fun duration(s: Long) =
         "restore", "backup" -> BackupPanel(model, sheet == "restore", dismiss)
         "preset", "appearance", "limits", "rules", "upstreams" -> Editor(sheet, p, model, dismiss)
         "root" -> Panel("Root · TPROXY", dismiss, t("启用", "Enable"), {
-            model.save { it.copy(root = true) }
+            model.save { it.copy(root = true, vpn = false) }
             dismiss()
         }) {
-            Hint(t("下次启动会请求 KernelSU 权限，建立独立的 IPv4 和 IPv6 规则以转发 TCP、UDP 与 DNS。关闭后由守护进程撤销。",
-                "Starting requests KernelSU permission and installs dedicated IPv4 and IPv6 rules for TCP, UDP and DNS. The guard removes them on stop."))
-            Hint(t("透明模式关闭本机 SOCKS5、HTTP 和 DNS 入口。UDP 的 UID 分流需要读取内核连接表。",
-                "Transparent mode disables local SOCKS5, HTTP and DNS listeners. UDP routing by UID requires kernel connection table access."))
+            Hint(t("启动时会请求 KernelSU 权限。守护进程独立接管 IPv4、IPv6 的 TCP、UDP 和 DNS。退出应用后仍会运行，请回到首页或使用磁贴停止。",
+                "KernelSU grants the daemon access to intercept TCP, UDP and DNS over IPv4 and IPv6. It continues after the app closes. Stop from Home or the tile."))
+            Hint(t("透明模式关闭本机 SOCKS5、HTTP 和 DNS 入口。",
+                "Transparent mode disables local SOCKS5, HTTP and DNS listeners."))
             Hint(t("请先关闭其他 VPN。若授权失效或网络异常，在设置中使用紧急恢复。", "Disconnect other VPNs first. Use emergency recovery in Settings if access is lost or networking fails."))
         }
         "recover" -> Panel(t("紧急恢复", "Emergency recovery"), dismiss, t("恢复", "Recover"), {
@@ -167,6 +216,7 @@ private fun duration(s: Long) =
     val current = p.nodes.firstOrNull()
     val empty = current == null && p.mode != "direct"
     val action = when {
+        state.problem == "recover" -> t("恢复", "Recover")
         state.phase == Phase.STARTING -> t("取消", "Cancel")
         state.phase == Phase.STOPPING -> t("停止中", "Stopping")
         running -> t("停止", "Stop")
@@ -189,7 +239,7 @@ private fun duration(s: Long) =
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(8.dp).background(if (running) colors.primary else colors.outline, CircleShape))
                     Spacer(Modifier.width(9.dp))
-                    Text(if (p.root) "Root · TPROXY" else t("本地代理", "Local proxy"),
+                    Text(if (p.root) "Root · TPROXY" else if (p.vpn) "VPN" else t("本地代理", "Local proxy"),
                         style = MaterialTheme.typography.labelLarge)
                     Spacer(Modifier.weight(1f))
                     Text(if (running) duration(stats.uptime) else label(p.preset), fontSize = 13.sp)
@@ -202,7 +252,8 @@ private fun duration(s: Long) =
                         Spacer(Modifier.height(6.dp))
                         Text(when {
                             empty -> t("添加你的首个节点", "Import your first node")
-                            p.root -> "TCP · UDP · DNS"
+                            p.root -> t("独立守护进程", "Independent daemon")
+                            p.vpn -> "TCP · UDP · DNS"
                             else -> "127.0.0.1:${p.localPort}"
                         }, color = colors.onSurfaceVariant, fontSize = 14.sp)
                     }
@@ -234,8 +285,13 @@ private fun duration(s: Long) =
             }
         }
         Spacer(Modifier.height(12.dp))
-        Option(Icons.Rounded.Public, t("当前节点", "Selected node"),
-            if (p.mode == "direct") label("direct") else current?.name ?: t("尚未添加", "No node yet")) { go(1) }
+        val chain = p.chain
+        if (chain != null && p.mode != "direct") {
+            Option(Icons.Rounded.Link, chain.name, chain.path) { show("chains") }
+        } else {
+            Option(Icons.Rounded.Public, t("当前节点", "Selected node"),
+                if (p.mode == "direct") label("direct") else current?.name ?: t("尚未添加", "No node yet")) { go(0) }
+        }
         HorizontalDivider(color = colors.outlineVariant)
         Option(Icons.AutoMirrored.Rounded.AltRoute, t("路由方式", "Routing"), label(p.mode)) { go(2) }
         HorizontalDivider(color = colors.outlineVariant)

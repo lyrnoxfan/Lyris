@@ -287,3 +287,37 @@ fn invalid_reconstruction_never_swallows_a_valid_source() {
     assert_eq!(dec.recovered(), 0);
     assert_eq!(dec.decode(&frames[1]).unwrap()[0], vec![1; 64]);
 }
+
+#[test]
+fn v1_all_dimensions_compatibility() {
+    // Digest of all v1.0 wire vectors measured with the original 0.1.0 codec.
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for k in 2..=16 {
+        for p in 1..=k / 2 {
+            let mut enc = fixed(k, p);
+            let mut dec = Decoder::new();
+            let mut got = Vec::new();
+            for i in 0..k {
+                let message: Vec<u8> = (0..997u16)
+                    .map(|x| ((x * 39 + i as u16 * 241) % 251) as u8)
+                    .collect();
+                for bytes in enc.encode(&message, 1200).unwrap() {
+                    digest.update(&bytes);
+                    if bytes[0] == 2 || i >= p {
+                        got.extend(dec.decode(&bytes).unwrap());
+                    }
+                }
+            }
+            assert_eq!(got.len(), k as usize);
+            assert_eq!(dec.recovered(), p as u64);
+            for msg in got {
+                digest.update(msg);
+            }
+        }
+    }
+    assert_eq!(
+        format!("{:x}", digest.finalize()),
+        "2d60b48f20ea5871429b4b380906a1aecdd13fb5d89ff69738fa8167bc5683be"
+    );
+}

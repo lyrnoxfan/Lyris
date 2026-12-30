@@ -1,6 +1,6 @@
 [package]
 name = "lyris"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.91"
 license-file = "LICENSE"
@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+netstack-smoltcp = "0.2.5"
+futures = "0.3"
+rustix = {version="1",features=["net","event","fs","process"]}
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
@@ -21,7 +24,8 @@ quinn = {version="0.11.12",default-features=false,features=["runtime-tokio","rus
 quinn-proto = {version="0.11.19",default-features=false}
 rand = "0.9"
 rcgen = {version="0.14",features=["x509-parser"]}
-reed-solomon-erasure = {version="6",default-features=false}
+reed-solomon-turbo = "0.1.2"
+regex-automata = {version="0.4",default-features=false,features=["std","syntax","dfa-build","dfa-search"]}
 reqwest = {version="0.12",default-features=false,features=["rustls-tls-no-provider","http2"]}
 rustls = {version="0.23",default-features=false,features=["ring","std"]}
 serde = {version="1",features=["derive"]}

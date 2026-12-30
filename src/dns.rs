@@ -24,7 +24,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{Notify, Semaphore},
+    time::timeout,
+};
 use upstream::Endpoint;
 
 #[async_trait::async_trait]
@@ -145,6 +148,7 @@ pub struct Dns {
     cache: Mutex<Cache>,
     fake: Option<Arc<Mutex<Leases>>>,
     permits: Semaphore,
+    changed: Notify,
     hits: AtomicU64,
     attempts: AtomicU64,
     failures: AtomicU64,
@@ -229,6 +233,14 @@ fn check_response(request: &Message, wire: &[u8]) -> Result<Message> {
             ),
         "unusable DNS response"
     );
+    // A real response must never point a different name at an active synthetic
+    // lease. This includes IPv4-mapped AAAA answers.
+    ensure!(
+        !response
+            .all_sections()
+            .any(|rr| rr.data.ip_addr().is_some_and(fake::in_pool)),
+        "reserved address in real DNS response"
+    );
     response.edns = edns(request);
     // No DNSSEC validation is performed locally. Never assert authenticated data.
     response.metadata.authentic_data = false;
@@ -301,6 +313,7 @@ impl Dns {
             relay: None,
             fake,
             permits: Semaphore::new(256),
+            changed: Notify::new(),
             hits: AtomicU64::new(0),
             attempts: AtomicU64::new(0),
             failures: AtomicU64::new(0),
@@ -327,7 +340,11 @@ impl Dns {
     }
 
     pub fn network_changed(&self) {
-        lock(&self.cache).invalidate();
+        // Registering a request and advancing the generation are serialized,
+        // so no old fallback can participate in the new generation.
+        let mut cache = lock(&self.cache);
+        cache.invalidate();
+        self.changed.notify_waiters();
         for endpoint in self.servers.values() {
             endpoint.invalidate();
         }
@@ -361,12 +378,20 @@ impl Dns {
 
     pub fn explain(&self, host: &str) -> DnsDecision<'_> {
         let name = host.trim_end_matches('.').to_ascii_lowercase();
-        let matched = self.config.rules.iter().find(|r| {
+        self.decision(self.route(&name))
+    }
+
+    fn route(&self, name: &str) -> Option<usize> {
+        self.config.rules.iter().position(|r| {
             name == r.suffix
                 || name
                     .strip_suffix(&r.suffix)
                     .is_some_and(|p| p.ends_with('.'))
-        });
+        })
+    }
+
+    fn decision(&self, route: Option<usize>) -> DnsDecision<'_> {
+        let matched = route.map(|i| &self.config.rules[i]);
         DnsDecision {
             suffix: matched.map(|r| r.suffix.as_str()),
             servers: matched
@@ -417,8 +442,17 @@ impl Dns {
     async fn answer(&self, request: &Message) -> Result<Message> {
         let q = &request.queries[0];
         let host = canonical(&q.name);
-        let path = self.explain(&host);
+        let route = self.route(&host);
+        let path = self.decision(route);
         let qtype = q.query_type;
+        // Synthetic reverse zones are private even after a lease expires.
+        if host.ends_with(".arpa")
+            && q.name
+                .parse_arpa_name()
+                .is_ok_and(|net| fake::in_pool(net.addr()))
+        {
+            return Ok(reply(request));
+        }
         if matches!(
             (path.strategy, qtype),
             (Strategy::Ipv4Only, RecordType::AAAA) | (Strategy::Ipv6Only, RecordType::A)
@@ -451,32 +485,75 @@ impl Dns {
                 _ => {}
             }
         }
-        self.real(request).await
+        self.real(request, route).await
     }
 
-    async fn real(&self, request: &Message) -> Result<Message> {
-        let _permit = self.permits.try_acquire().context("DNS busy")?;
+    async fn real(&self, request: &Message, route: Option<usize>) -> Result<Message> {
         let q = &request.queries[0];
-        let key = Key {
+        let mut key = Key {
             name: canonical(&q.name),
             kind: u16::from(q.query_type),
             dnssec: request.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok),
             cd: request.metadata.checking_disabled,
             rd: request.metadata.recursion_desired,
-            generation: lock(&self.cache).generation,
+            route,
+            generation: 0,
         };
-        let gate = lock(&self.cache).coalesce(&key);
-        let _guard = timeout(Duration::from_millis(self.config.timeout_ms), gate.lock()).await?;
-        {
+        let (flight, changed, _permit) = {
             let mut cache = lock(&self.cache);
-            ensure!(cache.generation == key.generation, "DNS network changed");
+            key.generation = cache.generation;
             if let Some(response) = cache.get(&key, Instant::now()) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(response);
             }
+            let permit = self.permits.try_acquire().context("DNS busy")?;
+            (cache.coalesce(&key), self.changed.notified(), permit)
+        };
+        // OnceCell transfers leadership if the initiator is cancelled (for
+        // instance the slower half of an automatic A/AAAA race). Followers
+        // share the complete failover path, even with caching disabled.
+        let mut leader = false;
+        let shared = flight
+            .get_or_init(|| async {
+                leader = true;
+                let answer = tokio::select! {
+                    biased;
+                    _ = changed => None,
+                    result = self.exchange(request, &key) => result.ok(),
+                };
+                let mut cache = lock(&self.cache);
+                if cache.generation != key.generation {
+                    return None;
+                }
+                cache.finish(&key);
+                if let Some(answer) = &answer {
+                    cache.insert(key.clone(), answer, Instant::now());
+                }
+                answer
+            })
+            .await;
+        ensure!(
+            lock(&self.cache).generation == key.generation,
+            "DNS network changed"
+        );
+        if !leader && shared.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
         }
-        let path = self.explain(&key.name);
+        // Move a single caller's response out of the cell without cloning.
+        match Arc::try_unwrap(flight) {
+            Ok(cell) => cell.into_inner().flatten(),
+            Err(cell) => cell.get().cloned().flatten(),
+        }
+        .context("DNS path failed")
+    }
+
+    async fn exchange(&self, request: &Message, key: &Key) -> Result<Message> {
+        let path = self.decision(key.route);
         for tag in path.servers {
+            ensure!(
+                lock(&self.cache).generation == key.generation,
+                "DNS network changed"
+            );
             let endpoint = &self.servers[tag];
             let mut outgoing = Message::new(rand::random(), MessageType::Query, OpCode::Query);
             outgoing.metadata.recursion_desired = key.rd;
@@ -493,9 +570,6 @@ impl Dns {
             if let Ok(Ok(bytes)) = result
                 && let Ok(response) = check_response(&outgoing, &bytes)
             {
-                let mut cache = lock(&self.cache);
-                ensure!(cache.generation == key.generation, "DNS network changed");
-                cache.insert(key, &response, Instant::now());
                 return Ok(response);
             }
             self.failures.fetch_add(1, Ordering::Relaxed);
@@ -506,6 +580,9 @@ impl Dns {
     /// Resolve a dial target without consulting FakeIP. Only records on the
     /// requested name's CNAME chain may become socket destinations.
     async fn family(&self, mut name: Name, kind: RecordType) -> Result<Vec<IpAddr>> {
+        // A CNAME chain is a continuation of the original request. Changing
+        // resolver groups mid-chain can leak a private alias to the OS resolver.
+        let route = self.route(&canonical(&name));
         let mut visited = HashSet::new();
         loop {
             ensure!(
@@ -515,7 +592,7 @@ impl Dns {
             let mut query = Message::new(rand::random(), MessageType::Query, OpCode::Query);
             query.metadata.recursion_desired = true;
             query.add_query(Query::query(name.clone(), kind));
-            let response = self.real(&query).await?;
+            let response = self.real(&query, route).await?;
             ensure!(
                 response.metadata.response_code == ResponseCode::NoError,
                 "name does not exist"
@@ -528,12 +605,22 @@ impl Dns {
                         .iter()
                         .filter(|rr| rr.name == current && rr.dns_class == DNSClass::IN)
                 };
-                let ips: Vec<_> = matching()
+                let mut ips = Vec::new();
+                for ip in matching()
                     .filter(|rr| rr.record_type() == kind)
                     .filter_map(|rr| rr.data.ip_addr())
-                    .filter(|ip| !fake::in_pool(*ip))
-                    .take(64)
-                    .collect();
+                {
+                    if !fake::in_pool(ip)
+                        && !(self.config.strategy == Strategy::Ipv6Only
+                            && ip.to_canonical().is_ipv4())
+                        && !ips.contains(&ip)
+                    {
+                        ips.push(ip);
+                        if ips.len() == 64 {
+                            break;
+                        }
+                    }
+                }
                 if !ips.is_empty() {
                     return Ok(ips);
                 }
@@ -583,7 +670,18 @@ impl Dns {
             }
         };
         let mut ips = first.unwrap_or_default();
-        ips.extend(second.unwrap_or_default());
+        let mut rest = second.unwrap_or_default().into_iter();
+        // Dialers cap the candidate list at eight. Preserve another family
+        // even if the primary family alone fills every available slot.
+        if let Some(other) = rest.next() {
+            let primary = if self.config.strategy == Strategy::Auto {
+                1
+            } else {
+                7
+            };
+            ips.insert(primary.min(ips.len()), other);
+        }
+        ips.extend(rest);
         ensure!(!ips.is_empty(), "no available DNS addresses");
         Ok(ips)
     }

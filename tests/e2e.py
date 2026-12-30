@@ -192,25 +192,7 @@ def udp_fixture(sock, counts, is_dns):
             return
 
 
-def run(tmp, stack):
-    def bind(kind, host=IP):
-        s = stack.enter_context(
-            socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, kind)
-        )
-        s.bind((host, 0))
-        if kind == socket.SOCK_STREAM:
-            s.listen()
-        return s, s.getsockname()[1]
-
-    echoed, tcp_port = bind(socket.SOCK_STREAM)
-    echoed6, v6port = bind(socket.SOCK_STREAM, "::1")
-    thread(fixture, echoed)
-    thread(fixture, echoed6)
-    counts = []
-    udp_echo, udp_port = bind(socket.SOCK_DGRAM)
-    resolver, dns_port = bind(socket.SOCK_DGRAM)
-    thread(udp_fixture, udp_echo, counts, False)
-    thread(udp_fixture, resolver, counts, True)
+def local_tls_contexts(tmp):
     subprocess.run(
         [
             "openssl",
@@ -238,9 +220,31 @@ def run(tmp, stack):
     )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(tmp / "test.crt", tmp / "test.key")
+    return context, ssl.create_default_context(cafile=tmp / "test.crt")
+
+
+def run(tmp, stack):
+    def bind(kind, host=IP):
+        s = stack.enter_context(
+            socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, kind)
+        )
+        s.bind((host, 0))
+        if kind == socket.SOCK_STREAM:
+            s.listen()
+        return s, s.getsockname()[1]
+
+    echoed, tcp_port = bind(socket.SOCK_STREAM)
+    echoed6, v6port = bind(socket.SOCK_STREAM, "::1")
+    thread(fixture, echoed)
+    thread(fixture, echoed6)
+    counts = []
+    udp_echo, udp_port = bind(socket.SOCK_DGRAM)
+    resolver, dns_port = bind(socket.SOCK_DGRAM)
+    thread(udp_fixture, udp_echo, counts, False)
+    thread(udp_fixture, resolver, counts, True)
+    context, trust = local_tls_contexts(tmp)
     secure, tls_port = bind(socket.SOCK_STREAM)
     thread(fixture, secure, context)
-    trust = ssl.create_default_context(cafile=tmp / "test.crt")
 
     def create(name, next_node=None, private=True):
         folder = tmp / name
@@ -442,6 +446,30 @@ def run(tmp, stack):
         "PASS auto fallback with TLS verification, silent UDP loss, ordered node failover, active peer and byte statistics",
         flush=True,
     )
+    # Coalesced retry after a silent UDP timeout. Observe packets rather than
+    # asserting wall-clock durations on shared runners.
+    silent.setblocking(False)
+
+    def drain():
+        count = 0
+        while True:
+            try:
+                silent.recv(65535)
+                count += 1
+            except BlockingIOError:
+                return count
+
+    drain()
+    reload_cfg({**cfg, "nodes": [{**node, "transport": "auto", "addr": f"{IP}:{fp}"}]})
+    for expect_quic in (True, False, True):
+        thread(bridge)
+        tcp(client_port, tcp_port)
+        assert bool(drain()) == expect_quic
+        if not expect_quic:
+            cli("network", "control.sock", cwd=tmp)
+            time.sleep(0.2)
+    assert json.loads(cli("summary", "control.sock", cwd=tmp))["quic_fallbacks"] >= 3
+    print("PASS QUIC retry cooldown and path-change invalidation", flush=True)
     # A second process supplies both SOCKS and HTTP outbounds on loopback.
     explicit = tmp / "upstream"
     explicit.mkdir()

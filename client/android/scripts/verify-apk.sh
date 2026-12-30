@@ -10,9 +10,13 @@ apk="${2:-app/build/outputs/apk/debug/app-debug.apk}"
 "$tools/zipalign" -c -P 16 4 "$apk"
 "$tools/aapt2" dump badging "$apk" | grep -E "^(package|minSdkVersion|sdkVersion|targetSdkVersion|native-code|launchable-activity):"
 "$tools/aapt2" dump xmltree "$apk" --file AndroidManifest.xml | grep -E 'android:extractNativeLibs\(.*\)=true'
+manifest=$("$tools/aapt2" dump xmltree "$apk" --file AndroidManifest.xml)
+[[ $manifest == *android.permission.BIND_VPN_SERVICE* && $manifest == *android.net.VpnService* ]]
+[[ $manifest != *android.permission.QUERY_ALL_PACKAGES* && $manifest != *'E: queries'* ]]
 unzip -p "$apk" lib/arm64-v8a/liblyris.so | cmp "$binary" -
 python3 - "$apk" <<'PY'
 import struct
+from pathlib import Path
 import sys
 from zipfile import ZipFile
 
@@ -43,6 +47,13 @@ def verify(name, raw):
     print(f"Verified {name}, AArch64, 16 KiB alignment and non-WX LOAD segments")
 
 with ZipFile(sys.argv[1]) as apk:
+    root = Path("../../rules/mainland")
+    for item in root.iterdir():
+        if item.is_file():
+            name = "assets/rules/mainland/" + item.name
+            if apk.namelist().count(name) != 1 or apk.read(name) != item.read_bytes():
+                raise SystemExit(f"Missing or mismatched mainland file {item.name}")
+    print("Verified offline mainland indexes, source converter and license notices")
     libs = [n for n in apk.namelist() if n.startswith("lib/") and n.endswith(".so")]
     if len(libs) != len(set(libs)) or "lib/arm64-v8a/liblyris.so" not in libs:
         raise SystemExit("Missing core or duplicate native libraries")

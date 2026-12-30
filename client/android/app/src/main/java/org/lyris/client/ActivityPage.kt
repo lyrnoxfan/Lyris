@@ -28,19 +28,6 @@ import java.util.Date
 @Composable fun ActivityPage(state: EngineState, show: (String) -> Unit) {
     var filter by remember { mutableStateOf("") }
     val data = state.stats
-    val ctx = androidx.compose.ui.platform.LocalContext.current
-    val uids = data.links.mapNotNull { it.uid }.toSet()
-    val apps by produceState<Map<Int, String>>(emptyMap(), uids) {
-        value = withContext(Dispatchers.IO) {
-            val pm = ctx.packageManager
-            uids.associateWith { uid ->
-                runCatching {
-                    val pkg = pm.getPackagesForUid(uid)?.singleOrNull() ?: error("ambiguous")
-                    pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-                }.getOrDefault("UID $uid")
-            }
-        }
-    }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
             Heading(t("连接", "Activity")) {
@@ -69,12 +56,11 @@ import java.util.Date
         }
         items(data.links.filter { link ->
             link.target.contains(filter, true) || link.outbound.contains(filter, true) ||
-                link.peer?.contains(filter, true) == true || link.uid?.let { apps[it]?.contains(filter, true) } == true
+                link.peer?.contains(filter, true) == true
         }) { link ->
             val route = listOfNotNull(link.network.uppercase(), link.inbound,
                 link.peer ?: link.outbound, link.rule?.let { "#${it + 1}" }).joinToString(" · ")
-            val owner = link.uid?.let { apps[it] ?: "UID $it" }
-            val totals = listOfNotNull(owner, link.ageMs?.let { "${it / 1000}s" },
+            val totals = listOfNotNull(link.ageMs?.let { "${it / 1000}s" },
                 link.rx?.let { "↓ ${bytes(it)}" }, link.tx?.let { "↑ ${bytes(it)}" }).joinToString(" · ")
             val rates = link.speed?.let { "↓ ${bytes(it.down)}/s · ↑ ${bytes(it.up)}/s" }
             Option(Icons.Rounded.SwapVert, link.target, listOfNotNull(route, totals.takeIf { it.isNotBlank() }, rates).joinToString("\n"))
@@ -91,6 +77,8 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
         .put("transparent", stat.transparent).put("uptime", stat.uptime)
         .put("active", stat.active).put("lost_packets", stat.lost).put("recovered", stat.recovered)
         .put("rtt_ms", stat.rtt).put("rss_kib", stat.rss)
+        .put("fec_sent", stat.fecSent).put("fec_skipped", stat.fecSkipped)
+        .put("quic_fallbacks", stat.quicFallbacks)
         .put("queue_drops", stat.queueDrops).put("send_drops", stat.sendDrops)
         .put("events", JSONArray(events.map {
             JSONObject().put("time", it.time).put("code", it.code).put("error", it.error)
@@ -138,6 +126,11 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
             Metric("RTT", if (stat.rtt > 0) "${stat.rtt} ms" else dash)
             Metric(t("QUIC 丢包", "QUIC loss"), if (state.running) stat.lost.toString() else dash)
             Metric(t("FEC 恢复", "Repaired"), if (state.running) stat.recovered.toString() else dash)
+        }
+        if (stat.fecSent != null || stat.fecSkipped != null || stat.quicFallbacks != null) Row {
+            Metric(t("纠错发送", "FEC sent"), stat.fecSent?.toString() ?: dash)
+            Metric(t("纠错跳过", "FEC skipped"), stat.fecSkipped?.toString() ?: dash)
+            Metric(t("QUIC 回落", "Fallbacks"), stat.quicFallbacks?.toString() ?: dash)
         }
         if (stat.sendDrops != null || stat.queueDrops != null) Row {
             Metric(t("发送丢弃", "Send drops"), stat.sendDrops?.toString() ?: dash)

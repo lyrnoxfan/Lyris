@@ -57,13 +57,13 @@ In production separate these roles across users or machines. Permissions in the 
 | `listen` | `127.0.0.1:1080` | Numeric loopback address. The mixed listener accepts SOCKS5 CONNECT, UDP ASSOCIATE, HTTP/1.x CONNECT and absolute HTTP URLs. Use CONNECT for upgraded or chunked requests. |
 | `dns_listen` | Disabled | Optional numeric loopback address serving both UDP and TCP. Generated user profiles select `127.0.0.1:1053`. |
 | `control` | `control.sock` | Local Unix stream socket path. The parent directory must exist. |
-| `nodes` | Empty array | Required in global proxy mode. Optional in direct mode and for local rules as described below. Order determines candidate selection. Names must be nonempty and unique. |
-| `mode`, `rules` | `proxy`, empty array | Choose `direct`, `proxy` (alias `global`) or first-match `rule` mode (alias `rules`). See [routing](routing.en.md). |
+| `nodes` | Empty array | Required in global proxy and mainland modes. Optional in direct mode and for local rules as described below. Order determines candidate selection. Names must be nonempty and unique. |
+| `mode`, `rules` | `proxy`, empty array | Choose `direct`, `proxy` (alias `global`), first-match `rule` mode (alias `rules`) or `mainland`. The last applies custom rules before offline mainland classification. See [routing](routing.en.md). |
 | `upstreams` | Empty object | Maps names to addresses such as `socks5://127.0.0.1:1081` or `http://127.0.0.1:8080`. Use numeric addresses and ports without credentials. HTTP upstreams carry TCP only. |
 | `dns` | System in direct mode or without nodes, otherwise exit | See [DNS](dns.en.md). The system default timeout is 3000 ms. The implicit exit path defaults to 15000 ms. Node bootstrap uses OS resolution. A numeric address removes the bootstrap dependency. |
 | `max_connections` | 256 | Concurrency limit from 1 to 65536. Changes require a restart. Start with the default and measure utilization on constrained devices. |
 | `preset`, `custom` | `auto`, unset | QUIC settings shared with the server configuration. |
-| `transparent`, `guard` | false, unset | Requires a separate guard socket path when enabled. Transparent mode receives traffic only through the guard and disables independent mixed and DNS listeners so local apps cannot bypass UID rules. The flag alone does not install system interception rules. |
+| `transparent`, `guard` | false, unset | Requires a separate guard socket path when enabled. Transparent mode receives traffic only through the guard and disables independent mixed and DNS listeners so local apps cannot bypass interception through those listeners. The flag alone does not install system interception rules. |
 | `packages` | Empty object | Maps decimal UID strings to package names, e.g. `{"10234":"org.example.app"}`. |
 
 In `rule` or `rules` mode with no nodes, each rule must target `direct` or `block`. End with an unconditional `{"outbound":"block"}`, optionally including a `name`. The [local example](../configs/loopback.json) denies the proxy's own port first, then allows only the literal addresses `127.0.0.1` and `::1`. Without nodes, DNS cannot reference a `lyris://` outbound.
@@ -154,7 +154,7 @@ In `status`, `active` counts all tracked flows and `connections` lists up to 512
 
 `send_drops` counts timeouts while waiting to send QUIC datagrams. `queue_drops` counts datagrams rejected by local bounded queues. `lost_packets` samples QUIC path losses and `recovered` counts source shards reconstructed by FEC. These counters use different units, so dividing the two does not yield a recovery rate.
 
-On an authorized device with an independent recovery path, the privileged helper accepts `lyris guard ABSOLUTE_SOCKET APP_UID`. Use either `--include` or `--exclude` with comma-separated UIDs. `--lan` permits LAN bypass. Android requires both address families. For emergency recovery run the same binary as root with `lyris recover APP_UID`. It targets the managed rules for that UID. Keep manual rule testing confined to isolated devices.
+On an authorized device with an independent recovery path, Android uses the [independent supervisor](daemon.en.md) with `lyris daemon ABSOLUTE_GUARD_SOCKET APP_UID` and a profile on stdin. Default capture covers local apps and exempts root and Lyris itself. Existing CLI integrations can use `lyris guard ABSOLUTE_SOCKET APP_UID` with a separately started core and legacy UID arguments. `--lan` permits LAN bypass. Android requires both address families. For emergency recovery run the same binary as root with `lyris recover APP_UID`. It targets the managed rules for that UID. Keep manual rule testing confined to isolated devices.
 
 When finished, stop both local processes from the original shell and protect or securely retire the temporary credentials.
 

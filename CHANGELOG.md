@@ -1,4 +1,12 @@
-# 0.1.0 · 未发布 / Unreleased
+# 0.2.0
+
+- 节点列表作为启动页。支持搜索、分组、剪贴板导入、修改节点地址与 TLS 名称、调整 DNS、按顺序选择已有节点建立多条链路。
+- 增加独立 Root TPROXY 会话与 Android VpnService 接管。移除 Android 按应用分流，旧白名单、黑名单或身份规则触发迁移保护。
+- 加入离线大陆规则、解析合并、切网失效和 CNAME 隔离。增加同一 UID 可读的轻量 summary 命令。
+- 调整 UDP 队列预算与空闲采样，替换纠删库，压缩重放表，合并短时间内重复的 QUIC 超时探测。
+- Profile-first Android navigation, ordered chains, offline mainland policy, manual networking controls, detached Root sessions and VPN. App selection has been retired with migration safeguards. The wire version remains 1. See [usage and limitations](docs/0.2.md).
+
+# 0.1.0
 
 - 独立的 Rust 内核与 Lyris Protocol 1，支持 TLS 1.3 双向认证、QUIC 多路复用、数据报、TCP 兼容传输和逐跳中继。
 - 自适应与固定 Reed–Solomon 数据报恢复、拥塞控制预设、离线纠删矩阵和回环测试。

@@ -105,6 +105,7 @@ def check_profiles(root, schemas):
     }
     positives = [
         ("client", "generated client", client),
+        ("client", "mainland mode", client | {"mode": "mainland"}),
         ("client", "nested rules and split DNS", complex_client),
         ("client", "direct mode", {"mode": "direct"}),
         ("client", "minimal FEC", client | {"preset": "custom", "custom": {
@@ -128,6 +129,7 @@ def check_profiles(root, schemas):
         "reserved name": {"nodes": [client["nodes"][0] | {"name": "direct"}]},
         "invalid transport": {"nodes": [client["nodes"][0] | {"transport": "unknown"}]},
         "missing nodes": {"nodes": []},
+        "mainland needs a node": {"mode": "mainland", "nodes": []},
         "missing local deny": {"mode": "rule", "nodes": [], "rules": [{"outbound": "direct"}]},
         "missing DNS node": {"mode": "direct", "nodes": [], "dns": {"servers": [
             {"tag": "exit", "address": "lyris://proxy"}]}},
@@ -172,6 +174,12 @@ def check_profiles(root, schemas):
             cli(auth, "check", "-", *(["--server"] if role == "server" else []),
                 data=json.dumps(profile), ok=expected, case=label)
 
+    # Compare the absent-data fallback with the offline tables in the checkout.
+    local = json.dumps(client | {"mode": "mainland"})
+    for base, expected in [(root, "proxy"), (ROOT, "direct")]:
+        answer = json.loads(cli(base, "route", "-", "www.baidu.com", "443", "tcp", data=local))
+        if answer["outbound"] != expected or answer["dns"]["servers"] != ["exit"]:
+            raise AssertionError("offline mainland decision or DNS path is incorrect")
     # Ordering, resource cross-references and file permissions are core checks.
     misplaced = sample | {"rules": list(reversed(sample["rules"]))}
     cli(root, "check", "-", data=json.dumps(misplaced), ok=False)

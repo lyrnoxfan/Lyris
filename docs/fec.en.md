@@ -75,3 +75,9 @@ Quinn 0.11.12 exposes BBR, which maintainers describe as experimental in [#2317]
 3. On the next encode after 200 ms or a decrease in usable MTU, abandon the unfinished group. Sparse traffic may have no parity. Bursts larger than the available repairs can exceed recovery capacity. Originals are always passed to the transport immediately.
 4. Per direction, retain up to 32 coding groups and 16 partial messages. Expire groups after one second and messages after two seconds on the next input. Both replay histories span 4096 IDs. The decode work budget refills by 128 × 2²⁰ units per second and holds up to 16 × 2²⁰ units. Charge `L × missing source count × k + 2 × k³` per reconstruction. Skip excess work and allow late original data.
 5. Recovery counters count reconstructed symbols. Reordering can make this number larger than actual saved losses. The experiment separately tracks physically received originals and messages delivered to the application.
+
+### Queue and memory policy in 0.2
+
+At most once per 50 ms, estimate a 60 ms queue at the current QUIC congestion window and RTT, clamped between 4096 bytes and the configured send buffer. For RTTs up to 60 ms raise the floor to 64 KiB within that capacity. At that threshold skip a complete new UDP message before encoding, increment `send_drops` and cancel adaptive redundancy. Only admit generated repairs within the first half of the queue budget. `fec_sent` counts repairs handed to QUIC and `fec_skipped` counts generated repairs rejected at enqueue. One 100 ms deadline covers sender lock contention and all fragments, with timeouts also counted as `send_drops`. Some fragments may already have been queued. Neither budget guarantees delivery latency.
+
+Decoder allocation waits for the first incoming datagram. Each 4096-entry duplicate history uses a 512-byte ring bitmap. Each codec holds at most 32 cached erasure patterns per matrix. Reliable streams use the underlying QUIC or TCP retransmission only.

@@ -6,6 +6,7 @@ mod inbound;
 mod server;
 mod stats;
 mod tunnel;
+mod vpn;
 mod wire;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -74,6 +75,9 @@ enum Command {
         #[arg(long)]
         server: bool,
     },
+    Summary {
+        socket: String,
+    },
     Status {
         socket: String,
     },
@@ -106,6 +110,12 @@ enum Command {
         host: String,
     },
     Guard(guard::Options),
+    /// Hand off Root interception to an independent supervised session.
+    Daemon(guard::Options),
+    /// Consume a same-UID VPN TUN descriptor delivered over tun.sock.
+    Vpn {
+        file: String,
+    },
     Recover {
         uid: u32,
     },
@@ -189,7 +199,9 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&n)?);
         }
         Command::Server { file } => server::run(&file).await?,
-        Command::Client { file } => client::run(&file).await?,
+        Command::Client { file } => client::run(&file, false).await?,
+        Command::Vpn { file } => client::run(&file, true).await?,
+        Command::Daemon(options) => guard::daemon(options).await?,
         Command::Check {
             file,
             server: is_server,
@@ -201,6 +213,7 @@ async fn main() -> Result<()> {
             }
             println!("OK");
         }
+        Command::Summary { socket } => client::control(&socket, "summary").await?,
         Command::Status { socket } => client::control(&socket, "status").await?,
         Command::Stop { socket } => client::control(&socket, "stop").await?,
         Command::Reload { socket } => client::control(&socket, "reload").await?,
@@ -239,6 +252,9 @@ async fn main() -> Result<()> {
             let d = r.explain(&flow);
             let app = client::App::new(c, stats::Stats::new())?;
             let mut v = serde_json::to_value(&d)?;
+            if d.outbound == "proxy" && !app.cfg.chain.is_empty() {
+                v["chain"] = serde_json::to_value(&app.cfg.chain)?;
+            }
             v["dns"] = serde_json::to_value(app.dns.explain(&host))?;
             println!("{v}");
         }

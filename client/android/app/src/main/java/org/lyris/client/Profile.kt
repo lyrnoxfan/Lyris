@@ -27,7 +27,7 @@ const val MAX_CONFIG = 1_048_576
 const val NODE_URI = "lyris://v1/"
 const val INVITE_URI = "lyris://enroll/"
 private const val KEY = "lyris.profiles.v1"
-val MODES = listOf("proxy", "rules", "direct")
+val MODES = listOf("proxy", "rules", "mainland", "direct")
 val PRESETS = listOf("auto", "balanced", "performance", "latency", "weak", "power", "custom")
 private fun encode(bytes: ByteArray) = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 private fun decode(text: String): ByteArray = Base64.getUrlDecoder().decode(text).also {
@@ -100,11 +100,20 @@ class Node(raw: String, val group: String = "") {
     private val json = nodeJson(raw)
     val name = json.getString("name")
     val address = json.getString("addr")
+    val serverName = json.getString("server_name")
     val transport = json.optString("transport", "quic")
+    private val endpoint = URI("tcp://$address")
+    internal fun sameEndpoint(other: Node): Boolean {
+        if (endpoint.port != other.endpoint.port) return false
+        val sameHost = endpoint.host.trimEnd('.').equals(other.endpoint.host.trimEnd('.'), true)
+        val sameIdentity = json.getString("ca") == other.json.getString("ca") &&
+            json.getString("server_name").trimEnd('.').equals(other.json.getString("server_name").trimEnd('.'), true)
+        return sameHost || sameIdentity
+    }
     val uri get() = NODE_URI + encode(json.toString().toByteArray())
     fun fields() = JSONObject(json.toString())
-    fun edited(name: String, address: String, protocol: String, group: String) =
-        Node(fields().put("name", name).put("addr", address).put("transport", protocol).toString(), group)
+    fun edited(name: String, address: String, protocol: String, group: String, tls: String = serverName) =
+        Node(fields().put("name", name).put("addr", address).put("server_name", tls).put("transport", protocol).toString(), group)
     init { require(group.isEmpty() || safeLabel(group)) }
 }
 
@@ -154,31 +163,64 @@ fun fetchNodes(url: String): List<Node> {
     }
 }
 
+data class NodeChain(val name: String, val hops: List<String>) {
+    init {
+        require(safeLabel(name))
+        require(hops.size in 2..4 && hops.distinct().size == hops.size)
+    }
+
+    fun validate(nodes: List<Node>) {
+        val members = hops.map { name -> nodes.single { it.name == name } }
+        members.forEachIndexed { i, member ->
+            require(members.take(i).none { it.sameEndpoint(member) })
+        }
+    }
+
+    val path: String get() = hops.joinToString(" → ")
+}
+
+internal fun <T> List<T>.moveHop(from: Int, to: Int): List<T> {
+    require(from in indices && to in indices)
+    return toMutableList().apply { add(to, removeAt(from)) }
+}
+
+internal fun hasRetiredConditions(value: Any): Boolean = when (value) {
+    is JSONObject -> value.keys().asSequence().any { it == "uid" || it == "package" || hasRetiredConditions(value.get(it)) }
+    is JSONArray -> (0 until value.length()).any { hasRetiredConditions(value.get(it)) }
+    else -> false
+}
+
 data class Profile(
     val nodes: List<Node> = emptyList(),
     val mode: String = "proxy",
     val preset: String = "auto",
     val root: Boolean = false,
+    val vpn: Boolean = false,
     val lan: Boolean = true,
-    val appMode: String = "all",
-    val packages: Set<String> = emptySet(),
+    val reviewRequired: Boolean = false,
     val rules: String = "[]",
     val dns: String = "",
     val custom: String = "",
     val upstreams: String = "{}",
     val theme: String = "system",
-    val accent: String = "jade",
+    val accent: String = "blue",
     val language: String = "system",
     val startOnBoot: Boolean = false,
     val subscription: String = "",
     val localPort: Int = 1080,
     val dnsPort: Int = 1053,
     val limits: Int = 256,
+    val chains: List<NodeChain> = emptyList(),
+    val activeChain: String? = null,
 ) {
     init {
-        require(mode in MODES && preset in PRESETS && appMode in listOf("all", "include", "exclude"))
+        require(!(root && vpn))
+        require(mode in MODES && preset in PRESETS)
         require(nodes.size <= 128 && nodes.distinctBy { it.name }.size == nodes.size)
-        require(packages.size <= 512 && packages.all { it.matches(Regex("[A-Za-z0-9_.]{1,255}")) })
+        require(chains.size <= 64 && chains.distinctBy { it.name }.size == chains.size)
+        chains.forEach { it.validate(nodes) }
+        require(activeChain == null || chains.any { it.name == activeChain })
+        require(!reviewRequired || (!root && !vpn && !startOnBoot))
         require(localPort in 1024..65535 && dnsPort in 1024..65535 && localPort != dnsPort)
         require(limits in 1..65536 && subscription.length <= 4096)
         require(theme in listOf("system", "light", "dark", "black"))
@@ -194,24 +236,38 @@ data class Profile(
         JSONObject(boundedJson(upstreams))
     }
 
-    fun selected(node: Node) = copy(nodes = listOf(node) + nodes.filterNot { it.name == node.name })
+    val chain get() = activeChain?.let { selected -> chains.single { it.name == selected } }
+
+    fun saveChain(original: String?, item: NodeChain, activate: Boolean): Profile {
+        require(original == null || chains.any { it.name == original })
+        val updated = if (original == null) chains + item else chains.map { if (it.name == original) item else it }
+        return copy(chains = updated, mode = if (activate && mode == "direct") "proxy" else mode,
+            activeChain = if (activate || original != null && original == activeChain) item.name else activeChain)
+    }
+
+    fun activate(name: String?) = copy(activeChain = name,
+        mode = if (name != null && mode == "direct") "proxy" else mode)
+
+    fun edited(previous: String, item: Node): Profile {
+        require(nodes.any { it.name == previous })
+        return copy(nodes = nodes.map { if (it.name == previous) item else it }, chains = chains.map { chain ->
+            chain.copy(hops = chain.hops.map { if (it == previous) item.name else it })
+        })
+    }
+
+    fun selected(node: Node): Profile {
+        require(activeChain == null)
+        return copy(nodes = listOf(node) + nodes.filterNot { it.name == node.name })
+    }
     fun merged(incoming: List<Node>): Profile {
         val replacements = incoming.associateBy { it.name }
         return copy(nodes = nodes.map { replacements[it.name] ?: it } +
             incoming.filter { c -> nodes.none { it.name == c.name } })
     }
 
-    fun guardArgs(uids: Set<Int>, own: Int): List<String> = buildList {
-        require(own > 0 && uids.all { it > 0 && it != own })
-        if (appMode != "all") {
-            require(uids.isNotEmpty())
-            add("--$appMode")
-            add(uids.sorted().joinToString(","))
-        }
-        if (lan) add("--lan")
-    }
-
     fun runtime(dir: File): String {
+        require(!reviewRequired)
+        require(!hasRetiredConditions(JSONArray(rules)))
         require(mode == "direct" || nodes.isNotEmpty())
         return JSONObject()
             .put("listen", "127.0.0.1:$localPort")
@@ -219,6 +275,7 @@ data class Profile(
             .put("control", File(dir, "control.sock").absolutePath)
             .put("nodes", JSONArray(nodes.map { it.fields() }))
             .put("mode", mode).put("preset", preset).put("transparent", root)
+            .put("chain", JSONArray(chain?.hops ?: emptyList<String>()))
             .put("rules", JSONArray(rules)).put("max_connections", limits)
             .put("upstreams", JSONObject(upstreams)).apply {
                 if (root) put("guard", File(dir, "guard.sock").absolutePath)
@@ -228,13 +285,15 @@ data class Profile(
     }
 
     fun serialize(): ByteArray = JSONObject()
-        .put("v", 1).put("mode", mode).put("preset", preset).put("root", root)
-        .put("lan", lan).put("appMode", appMode).put("packages", JSONArray(packages.toList()))
+        .put("v", 1).put("mode", mode).put("preset", preset).put("root", root).put("vpn", vpn)
+        .put("lan", lan).put("reviewRequired", reviewRequired)
         .put("rules", rules).put("dns", dns).put("custom", custom).put("upstreams", upstreams)
         .put("theme", theme).put("accent", accent).put("language", language)
         .put("startOnBoot", startOnBoot).put("subscription", subscription)
         .put("localPort", localPort).put("dnsPort", dnsPort).put("limits", limits)
         .put("nodes", JSONArray(nodes.map { it.fields().put("group", it.group) }))
+        .put("activeChain", activeChain)
+        .put("chains", JSONArray(chains.map { JSONObject().put("name", it.name).put("hops", JSONArray(it.hops)) }))
         .toString().toByteArray().also { require(it.size <= MAX_CONFIG) }
 
     companion object {
@@ -242,20 +301,28 @@ data class Profile(
             val j = JSONObject(boundedJson(raw.decodeToString(throwOnInvalidSequence = true)))
             require(j.getInt("v") == 1)
             val a = j.getJSONArray("nodes")
-            val p = j.getJSONArray("packages")
+            // Older restricted profiles must never silently capture the entire device.
+            val restricted = j.optBoolean("reviewRequired", false) || j.optString("appMode", "all") != "all" ||
+                hasRetiredConditions(JSONArray(boundedJson(j.getString("rules"))))
+            val chainList = if (j.has("chains")) j.getJSONArray("chains") else JSONArray()
             return Profile(
+                activeChain = if (j.has("activeChain")) j.getString("activeChain") else null,
+                chains = List(chainList.length()) { index ->
+                    val item = chainList.getJSONObject(index)
+                    val hops = item.getJSONArray("hops")
+                    NodeChain(item.getString("name"), List(hops.length()) { hops.getString(it) })
+                },
                 nodes = List(a.length()) {
                     val n = a.getJSONObject(it)
                     val g = n.remove("group") as String
                     Node(n.toString(), g)
                 },
-                mode = j.getString("mode"), preset = j.getString("preset"), root = j.getBoolean("root"),
-                lan = j.getBoolean("lan"), appMode = j.getString("appMode"),
-                packages = List(p.length()) { p.getString(it) }.toSet(),
+                mode = j.getString("mode"), preset = j.getString("preset"), root = !restricted && j.getBoolean("root"), vpn = !restricted && j.optBoolean("vpn", false),
+                lan = j.getBoolean("lan"), reviewRequired = restricted,
                 rules = j.getString("rules"), dns = j.getString("dns"), custom = j.getString("custom"),
                 upstreams = j.getString("upstreams"), theme = j.getString("theme"),
                 accent = j.getString("accent"), language = j.getString("language"),
-                startOnBoot = j.getBoolean("startOnBoot"), subscription = j.getString("subscription"),
+                startOnBoot = !restricted && j.getBoolean("startOnBoot"), subscription = j.getString("subscription"),
                 localPort = j.getInt("localPort"), dnsPort = j.getInt("dnsPort"), limits = j.getInt("limits"),
             )
         }
@@ -335,6 +402,6 @@ object Vault {
         require(raw.size in 49..MAX_CONFIG + 48 && raw.copyOf(4).contentEquals("LYR1".toByteArray()))
         val profile = open(derive(password, raw.copyOfRange(4, 20)), raw.copyOfRange(20, raw.size))
         // A restored file never opts the receiving phone into privilege or persistence.
-        return profile.copy(root = false, startOnBoot = false)
+        return profile.copy(root = false, vpn = false, startOnBoot = false)
     }
 }

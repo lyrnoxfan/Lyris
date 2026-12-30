@@ -25,17 +25,26 @@ use tokio::{
     time::timeout,
 };
 
-struct Pool(Vec<Peer>);
+struct Pool {
+    nodes: Vec<Arc<Peer>>,
+    chain: Option<crate::tunnel::Chain>,
+}
 impl Pool {
     fn candidates<'a>(&'a self, via: &'a str) -> impl Iterator<Item = &'a Peer> {
-        self.0
+        self.nodes
             .iter()
+            .map(Arc::as_ref)
             .filter(move |p| via == "proxy" || via == p.node.name)
     }
 }
 #[async_trait::async_trait]
 impl DnsRelay for Pool {
     async fn exchange(&self, via: &str, wire: &[u8]) -> Result<Vec<u8>> {
+        if via == "proxy"
+            && let Some(chain) = &self.chain
+        {
+            return timeout(SETUP, chain.dns(wire)).await?;
+        }
         for n in self.candidates(via) {
             if let Ok(Ok(res)) = timeout(SETUP, n.dns(wire, 0)).await {
                 return Ok(res);
@@ -57,7 +66,11 @@ impl App {
         let (router, settings) = cfg.validate()?;
         let mut peers = vec![];
         for n in &cfg.nodes {
-            peers.push(Peer::new(n.clone(), settings.clone(), stats.clone())?);
+            peers.push(Arc::new(Peer::new(
+                n.clone(),
+                settings.clone(),
+                stats.clone(),
+            )?));
         }
         for r in &cfg.rules {
             ensure!(
@@ -67,7 +80,15 @@ impl App {
                 "unknown outbound"
             );
         }
-        let pool = Arc::new(Pool(peers));
+        let chain = if cfg.chain.is_empty() {
+            None
+        } else {
+            Some(crate::tunnel::Chain::new(&peers, &cfg.chain)?)
+        };
+        let pool = Arc::new(Pool {
+            nodes: peers,
+            chain,
+        });
         let mut dns_cfg = cfg.dns.clone().unwrap_or_else(|| {
             if cfg.mode == "direct" || cfg.nodes.is_empty() {
                 DnsConfig::default()
@@ -107,9 +128,8 @@ impl App {
     }
     pub async fn changed(&self) {
         self.dns.network_changed();
-        for p in &self.pool.0 {
-            p.changed().await;
-        }
+        // An unreachable peer must not postpone probes of all healthy paths.
+        futures::future::join_all(self.pool.nodes.iter().map(|p| p.changed())).await;
     }
     fn route(
         &self,
@@ -167,6 +187,13 @@ impl App {
         if let Some(up) = self.cfg.upstreams.get(&via) {
             return Ok((inbound::upstream_tcp(up, &t).await?, live));
         }
+        if via == "proxy"
+            && let Some(chain) = &self.pool.chain
+        {
+            let result = timeout(SETUP, chain.tcp(t)).await??;
+            live.peer(&chain.label);
+            return Ok((result, live));
+        }
         for p in self.pool.candidates(&via) {
             if let Ok(Ok(stream)) = timeout(SETUP, p.tcp(t.clone(), 0)).await {
                 live.peer(&p.node.name);
@@ -182,6 +209,13 @@ impl App {
         }
         if let Some(up) = self.cfg.upstreams.get(&via) {
             return Ok((inbound::upstream_udp(up, &t).await?, live));
+        }
+        if via == "proxy"
+            && let Some(chain) = &self.pool.chain
+        {
+            let result = timeout(SETUP, chain.udp(t)).await??;
+            live.peer(&chain.label);
+            return Ok((result, live));
         }
         for p in self.pool.candidates(&via) {
             if let Ok(Ok(sock)) = timeout(SETUP, p.udp(t.clone(), 0)).await {
@@ -257,11 +291,17 @@ pub async fn control(path: &str, cmd: &str) -> Result<()> {
     println!("{body}");
     Ok(())
 }
-pub async fn run(file: &str) -> Result<()> {
+pub async fn run(file: &str, vpn: bool) -> Result<()> {
     let stats = Stats::new();
-    let initial = App::new(config::read(file)?, stats.clone())?;
+    let cfg: Client = config::read(file)?;
+    guard::validate_daemon_client(&cfg)?;
+    let initial = App::new(cfg, stats.clone())?;
+    ensure!(
+        !vpn || (!initial.cfg.transparent && !initial.router.requires_uid()),
+        "VPN mode requires transparent=false and no UID rules"
+    );
     // In transparent mode the only data path is the authenticated guard socket.
-    let listener = if initial.cfg.transparent {
+    let listener = if initial.cfg.transparent || vpn {
         None
     } else {
         Some(TcpListener::bind(&initial.cfg.listen).await?)
@@ -277,7 +317,7 @@ pub async fn run(file: &str) -> Result<()> {
         .cfg
         .dns_listen
         .clone()
-        .filter(|_| !initial.cfg.transparent);
+        .filter(|_| !initial.cfg.transparent && !vpn);
     let guard_path = initial
         .cfg
         .guard
@@ -292,7 +332,9 @@ pub async fn run(file: &str) -> Result<()> {
         }
     };
     let root = async {
-        if let Some(a) = guard_path {
+        if vpn {
+            crate::vpn::serve(state.clone()).await
+        } else if let Some(a) = guard_path {
             guard::serve(&a, state.clone()).await
         } else {
             std::future::pending().await
@@ -321,6 +363,10 @@ pub async fn run(file: &str) -> Result<()> {
         {
             let current = state.borrow();
             let new = Arc::get_mut(&mut app).unwrap();
+            ensure!(
+                !vpn || !new.router.requires_uid(),
+                "VPN cannot resolve connection UID"
+            );
             new.dns.inherit_leases(&current.dns);
             new.limit = current.limit.clone();
             ensure!(
@@ -354,6 +400,7 @@ pub async fn run(file: &str) -> Result<()> {
         let mut sock=reader.into_inner().into_inner();
         let response=match buf.trim(){
         "status"=>stats.snapshot(),
+        "summary"=>stats.summary(),
         "stop"=>serde_json::json!({"ok":true}),
         "reload" if reload().is_ok()=>serde_json::json!({"ok":true}),
         "network"=>{let a=state.borrow().clone();tokio::spawn(async move{a.changed().await;});serde_json::json!({"ok":true})},

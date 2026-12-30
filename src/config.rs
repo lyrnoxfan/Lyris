@@ -3,7 +3,7 @@ use crate::{
     fec::{Custom, Settings},
     router::{Router, Rule},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Read, os::unix::fs::PermissionsExt, path::Path};
 
@@ -48,6 +48,9 @@ pub struct Client {
     pub control: String,
     #[serde(default)]
     pub nodes: Vec<Node>,
+    /// Explicit entry-to-exit order. A configured chain is never a failover list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<String>,
     #[serde(default = "proxy")]
     pub mode: String,
     #[serde(default = "auto")]
@@ -128,6 +131,36 @@ impl Client {
                     && names.insert(&n.name),
                 "bad or duplicate node name"
             );
+        }
+        if !self.chain.is_empty() {
+            ensure!(
+                (2..=4).contains(&self.chain.len()),
+                "chain requires two to four nodes"
+            );
+            let mut endpoints = std::collections::HashSet::new();
+            let mut identities = std::collections::HashSet::new();
+            for name in &self.chain {
+                let node = self
+                    .nodes
+                    .iter()
+                    .find(|n| &n.name == name)
+                    .context("unknown chain node")?;
+                let target = crate::wire::Target::parse(&node.addr)?;
+                let host = target
+                    .host
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.to_canonical().to_string())
+                    .unwrap_or_else(|_| target.host.trim_end_matches('.').to_ascii_lowercase());
+                ensure!(
+                    endpoints.insert((host, target.port))
+                        && identities.insert((
+                            &node.ca,
+                            node.server_name.trim_end_matches('.').to_ascii_lowercase(),
+                            target.port
+                        )),
+                    "repeated chain endpoint"
+                );
+            }
         }
         for (name, url) in &self.upstreams {
             ensure!(
