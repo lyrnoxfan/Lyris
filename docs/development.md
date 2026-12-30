@@ -74,7 +74,7 @@ Cargo 依赖清单和许可文本收集工具不覆盖 Android 依赖。公开�
 
 `LYRIS_BIN=target/release/lyris python3 tests/recovery.py` exercises EOF-based cleanup, replay of emergency recovery, unrelated rule retention and a stale boot identifier. It uses the trusted local Debian/Ubuntu binaries and an ephemeral chroot in a private user and network namespace. Never run its internal worker directly. 该脚本使用预先写入的归属计划验证恢复命令，配合实际安装规则的命名空间测试。它不模拟 Android 杀后台的全部机制。
 
-`LYRIS_ROUNDS=64 LYRIS_BIN=target/release/lyris python3 tests/resource.py` creates 4096 short-lived operations and checks byte counters and file descriptors after each group. `python3 tests/migration.py` uses an isolated loopback UDP forwarder and changes both endpoint ports while a stream is live. 可用 LYRIS_BIN 指定对应内核。连接轮换与短时路径测试不能替代跨日稳定性测试。
+`LYRIS_ROUNDS=64 LYRIS_BIN=target/release/lyris python3 tests/churn.py` creates 4096 short-lived operations and checks byte counters and file descriptors after each group. `python3 tests/migration.py` uses an isolated loopback UDP forwarder and changes both endpoint ports while a stream is live. 可用 LYRIS_BIN 指定对应内核。连接轮换与短时路径测试不能替代跨日稳定性测试。
 
 ### 互通、MTU 与限额 / Interoperability, MTU and limits
 

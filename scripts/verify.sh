@@ -13,7 +13,7 @@ fi
 python3 tests/e2e.py
 python3 tests/lifecycle.py
 python3 tests/migration.py
-python3 tests/resource.py
+python3 tests/churn.py
 python3 tests/encrypted_dns.py
 python3 tests/config_schema.py
 scripts/linux/test-install.sh "$LYRIS_BIN"
