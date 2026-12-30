@@ -272,3 +272,18 @@ fn arbitrary_input_smoke_and_old_replay() {
     assert_eq!(decode(&mut dec, &frames).len(), 4100);
     assert!(decode(&mut dec, &frames).is_empty());
 }
+
+#[test]
+fn invalid_reconstruction_never_swallows_a_valid_source() {
+    let frames = send(&mut fixed(2, 1), 2);
+    let mut dec = Decoder::new();
+    // A nonzero error in the index of a parity symbol yields an out-of-range
+    // index in the second source reconstructed from row [3,2].
+    let mut bad = frames[2].to_vec();
+    bad[20] ^= 2;
+    assert!(dec.decode(&bad).unwrap().is_empty());
+    assert_eq!(dec.decode(&frames[0]).unwrap()[0], vec![0; 64]);
+    assert_eq!(dec.invalid_repairs(), 1);
+    assert_eq!(dec.recovered(), 0);
+    assert_eq!(dec.decode(&frames[1]).unwrap()[0], vec![1; 64]);
+}

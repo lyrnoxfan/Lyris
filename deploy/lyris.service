@@ -1,0 +1,44 @@
+[Unit]
+Description=Lyris authenticated proxy server
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/lyris/server.json
+ConditionPathExists=/etc/lyris/users.json
+
+[Service]
+Type=exec
+User=lyris
+Group=lyris
+WorkingDirectory=/etc/lyris
+UMask=0077
+ExecStartPre=/usr/local/bin/lyris check server.json --server
+ExecStart=/usr/local/bin/lyris server server.json
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+LimitNOFILE=8192
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/etc/lyris/invites
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+PrivateDevices=yes
+PrivateTmp=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

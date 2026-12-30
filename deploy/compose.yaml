@@ -1,0 +1,41 @@
+services:
+  lyris:
+    image: lyris:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        LYRIS_BINARY: ${LYRIS_BINARY:-target/release/lyris}
+    user: "${LYRIS_UID:-65532}:${LYRIS_GID:-65532}"
+    ports:
+      - "${LYRIS_PORT:-4433}:4433/tcp"
+      - "${LYRIS_PORT:-4433}:4433/udp"
+    read_only: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
+    volumes:
+      - type: bind
+        source: ${LYRIS_CONFIG_DIR:-./runtime}/server.json
+        target: /etc/lyris/server.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${LYRIS_CONFIG_DIR:-./runtime}/users.json
+        target: /etc/lyris/users.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${LYRIS_CONFIG_DIR:-./runtime}/invites
+        target: /etc/lyris/invites
+        bind: {create_host_path: false}
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"

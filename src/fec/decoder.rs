@@ -128,6 +128,7 @@ pub struct Decoder {
     codec: Codec,
     recovered: u64,
     limited: u64,
+    invalid_repairs: u64,
     budget: u64,
     refill: Instant,
 }
@@ -146,6 +147,7 @@ impl Decoder {
             codec: Codec::default(),
             recovered: 0,
             limited: 0,
+            invalid_repairs: 0,
             budget: BURST,
             refill: Instant::now(),
         }
@@ -159,6 +161,12 @@ impl Decoder {
     /// Groups skipped because decoding would exceed the work budget.
     pub fn limited(&self) -> u64 {
         self.limited
+    }
+
+    /// Invalid reconstructed groups. A malformed repair cannot cancel a valid
+    /// original that completed the same group.
+    pub fn invalid_repairs(&self) -> u64 {
+        self.invalid_repairs
     }
 
     pub fn decode(&mut self, packet: &[u8]) -> Result<Vec<Bytes>> {
@@ -240,15 +248,22 @@ impl Decoder {
         }
         g.slots[i] = Some(packet.to_vec());
         g.present += 1;
-        let complete = g.present == k;
+        let complete = if g.present == k {
+            self.groups.close(id)
+        } else {
+            None
+        };
         if let Some(f) = source {
             self.deliver(f, now, &mut out)?;
         }
-        if complete
-            && let Some(g) = self.groups.close(id)
+        if let Some(g) = complete
             && g.sources < k
+            && let Err(error) = self.recover(g, now, &mut out)
         {
-            self.recover(g, now, &mut out)?;
+            self.invalid_repairs = self.invalid_repairs.saturating_add(1);
+            if out.is_empty() {
+                return Err(error);
+            }
         }
         Ok(out)
     }
@@ -278,7 +293,8 @@ impl Decoder {
         }
         self.codec
             .get(k, g.slots.len() - k)?
-            .reconstruct_data(&mut g.slots)?;
+            .reconstruct_data(&mut g.slots)
+            .map_err(anyhow::Error::msg)?;
         for i in missing {
             let body = g.slots[i]
                 .as_deref()

@@ -15,7 +15,7 @@
     "default":["exit"],
     "strategy":"auto",
     "cache_capacity":512,
-    "timeout_ms":3000,
+    "timeout_ms":15000,
     "fake_ip":{"capacity":8192,"ttl":60,"grace":300},
     "rules":[
       {"suffix":"home.arpa","servers":["lan"],"fake_ip":false}
@@ -41,7 +41,7 @@
 
 按书写顺序匹配第一个域名后缀，忽略 ASCII 大小写和末尾根点，以标签边界匹配。国际化域名用 ASCII A-label。规则省略 `servers` 时继承默认组，省略 `default` 时仅使用第一台服务器。组内最多八台，超时、证书拒绝、SERVFAIL、问题或事务 ID 不符时按顺序切换。有效 NXDOMAIN 与空成功响应结束查询。所有候选失败返回 SERVFAIL。跨信任域的备用服务器会看到对应查询。
 
-`strategy` 支持 `auto`、`ipv4_first`、`ipv6_first`、`ipv4_only`、`ipv6_only`。自动模式并行请求 A 和 AAAA，首个成功结果优先，另一个地址族最多再等 75 ms。优先策略并行查询后排序。单栈策略对另一地址族的 DNS 查询返回空成功响应。直接传入的数字地址不经过地址族偏好。单次上游超时范围 50 至 30000 ms。调用方还可能有更短的总超时。
+`strategy` 支持 `auto`、`ipv4_first`、`ipv6_first`、`ipv4_only`、`ipv6_only`。自动模式并行请求 A 和 AAAA，首个成功结果优先，另一个地址族最多再等 75 ms。优先策略并行查询后排序。单栈策略对另一地址族的 DNS 查询返回空成功响应。直接传入的数字地址不经过地址族偏好。单次上游超时范围 50 至 30000 ms。省略整个 DNS 配置时，代理客户端的隧道默认值为 15000 ms。手动配置但未指定超时、直连和系统解析的默认值为 3000 ms。调用方还可能有更短的总超时。
 
 ## 缓存、地址与隐私
 

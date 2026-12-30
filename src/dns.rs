@@ -108,6 +108,9 @@ impl Default for DnsConfig {
 impl DnsConfig {
     pub fn tunnel() -> Self {
         Self {
+            // A cold QUIC path may need to time out before trying another
+            // node or the configured TCP transport.
+            timeout_ms: 15_000,
             servers: vec![DnsServer {
                 tag: "exit".into(),
                 address: "lyris://proxy".into(),

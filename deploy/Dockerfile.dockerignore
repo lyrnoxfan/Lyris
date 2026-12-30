@@ -1,0 +1,5 @@
+**
+!target/release/lyris
+!target/debug/lyris
+!dist/lyris-linux-amd64
+!dist/lyris-linux-arm64

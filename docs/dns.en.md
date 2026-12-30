@@ -15,7 +15,7 @@ The optional client `dns_listen` endpoint serves UDP and TCP on loopback. The Ro
     "default":["exit"],
     "strategy":"auto",
     "cache_capacity":512,
-    "timeout_ms":3000,
+    "timeout_ms":15000,
     "fake_ip":{"capacity":8192,"ttl":60,"grace":300},
     "rules":[{"suffix":"home.arpa","servers":["lan"],"fake_ip":false}]
   }
@@ -39,7 +39,7 @@ Replace documentation addresses with actual authorized resolvers. Use numeric ad
 
 The first matching label-boundary suffix wins. Use ASCII A-labels, with case and terminal root dots ignored. A rule without `servers` inherits the default group. An omitted `default` selects only the first server. Up to eight candidates per group are tried in order on timeouts, certificate failures, SERVFAIL, mismatched questions or IDs. Valid NXDOMAIN and empty success are final. Exhaustion yields SERVFAIL. Every configured fallback is a possible recipient of the query.
 
-Supported strategies are `auto`, `ipv4_first`, `ipv6_first`, `ipv4_only`, and `ipv6_only`. Auto races A and AAAA and waits up to 75 ms for the remaining family after the first success. Preference modes query both in parallel and order their results. Single-family modes return empty success for the other question type. Address literals bypass these DNS preferences. Per-upstream timeout is 50 to 30000 ms and the caller can impose a shorter total deadline.
+Supported strategies are `auto`, `ipv4_first`, `ipv6_first`, `ipv4_only`, and `ipv6_only`. Auto races A and AAAA and waits up to 75 ms for the remaining family after the first success. Preference modes query both in parallel and order their results. Single-family modes return empty success for the other question type. Address literals bypass these DNS preferences. Per-upstream timeout is 50 to 30000 ms. An omitted DNS section selects a 15000 ms tunnel timeout on proxy clients. Explicit DNS sections without a timeout, direct mode and system DNS default to 3000 ms. The caller may impose a shorter total deadline.
 
 ## Cache, addresses and privacy
 

@@ -32,7 +32,7 @@ impl Codec {
             .as_ref()
             .is_none_or(|rs| rs.data_shard_count() != k || rs.parity_shard_count() != p)
         {
-            self.0 = Some(ReedSolomon::new(k, p)?);
+            self.0 = Some(ReedSolomon::new(k, p).map_err(anyhow::Error::msg)?);
         }
         Ok(self.0.as_ref().expect("codec initialized"))
     }

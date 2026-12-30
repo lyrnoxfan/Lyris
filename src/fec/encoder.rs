@@ -185,7 +185,8 @@ impl Encoder {
         let mut repairs = vec![vec![0; width]; allowed];
         self.codec
             .get(k, allowed)?
-            .encode_sep(&g.sources, &mut repairs)?;
+            .encode_sep(&g.sources, &mut repairs)
+            .map_err(anyhow::Error::msg)?;
         for (i, body) in repairs.into_iter().enumerate() {
             let mut frame = BytesMut::with_capacity(GROUP_HEADER + width);
             frame.put_u8(REPAIR);

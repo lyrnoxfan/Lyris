@@ -73,6 +73,7 @@ pub struct Decision {
 }
 
 pub struct Router {
+    requires_uid: bool,
     forced: Option<&'static str>,
     rules: Vec<Predicate>,
 }
@@ -141,6 +142,7 @@ impl Sites {
 }
 
 struct Compiler<'a> {
+    requires_uid: bool,
     dir: &'a Path,
     count: usize,
     byte_budget: u64,
@@ -172,6 +174,9 @@ impl Compiler<'_> {
     }
 
     fn compile(&mut self, mut rule: Rule, depth: usize) -> Result<Predicate> {
+        // This path is shared by every nested predicate, including predicates
+        // loaded from rule files. Compute the policy requirement once per load.
+        self.requires_uid |= rule.uid.is_some() || rule.package.is_some();
         self.count += 1;
         ensure!(depth <= 12 && self.count <= 32768, "routing tree too large");
         ensure!(
@@ -342,6 +347,7 @@ impl Router {
             _ => bail!("invalid routing mode"),
         };
         let mut compiler = Compiler {
+            requires_uid: false,
             dir,
             count: 0,
             byte_budget: 96 << 20,
@@ -353,7 +359,14 @@ impl Router {
         Ok(Self {
             forced,
             rules: compiler.group(rules, 0)?,
+            requires_uid: forced.is_none() && compiler.requires_uid,
         })
+    }
+
+    /// Transparent flows must have an owner when active policy depends on an
+    /// application identity. Global modes bypass the rule tree entirely.
+    pub fn requires_uid(&self) -> bool {
+        self.requires_uid
     }
 
     pub fn decide(&self, flow: &Flow<'_>) -> String {
@@ -504,6 +517,42 @@ mod tests {
             serde_json::from_value::<Rule>(json!({"sufix":"typo.test","outbound":"direct"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn detects_uid_dependencies_in_all_predicate_sources() {
+        let dir = std::env::temp_dir().join(format!("lyris-uid-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("app.json"),
+            r#"[{"not":{"package":"example.app"}}]"#,
+        )
+        .unwrap();
+        for predicate in [
+            json!({"uid":10001}),
+            json!({"any":[{"all":[{"not":{"uid":10001}}]}]}),
+            json!({"not":{"package":"example.app"}}),
+            json!({"rule_set":"app"}),
+        ] {
+            let config =
+                rules(json!([{"all":[predicate],"outbound":"block"},{"outbound":"direct"}]));
+            assert!(
+                Router::with_rule_dir("rule", config.clone(), &dir)
+                    .unwrap()
+                    .requires_uid()
+            );
+            assert!(
+                !Router::with_rule_dir("proxy", config, &dir)
+                    .unwrap()
+                    .requires_uid()
+            );
+        }
+        assert!(
+            !Router::new("rule", rules(json!([{"network":"udp","outbound":"proxy"}])))
+                .unwrap()
+                .requires_uid()
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
