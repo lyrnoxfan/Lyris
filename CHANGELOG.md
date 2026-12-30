@@ -1,4 +1,4 @@
-# Unreleased
+# 0.3.3
 
 - 修复 Root TPROXY 在 Android `iptables -t mangle -S` 下因全字默认掩码误报 `guard_mark` 的问题，改为精确词元解析策略路由表与优先级。
 - 修复 Root `bpf2socks` 启动后无网络的问题：子进程保持 `euid=0` 同时 `setresgid(app_uid)` 防止自身循环和系统 `netd` DNS 误绕过；新增 `fd7a:7374:6572:6973::/64` IPv6 局部策略路由与回滚清理；接入 `NETLINK_SOCK_DIAG` O(1) 套接字属主查询并保留 `/proc/net/*` 回退；修正双栈端口预检与 UDP ASSOCIATE 非致命并发处理。
