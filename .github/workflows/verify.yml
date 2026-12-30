@@ -183,7 +183,7 @@ jobs:
             --out dist/android-latest/Lyris-latest-arm64-v8a.apk \
             client/android/app/build/outputs/apk/release/app-release-unsigned.apk
           client/android/scripts/verify-apk.sh \
-            target/aarch64-linux-android/release/lyris \
+            ../../target/aarch64-linux-android/release/lyris \
             ../../dist/android-latest/Lyris-latest-arm64-v8a.apk
           (cd dist/android-latest && sha256sum Lyris-latest-arm64-v8a.apk > SHA256SUMS && sha256sum -c SHA256SUMS)
       - name: Publish to the rolling android-latest prerelease
