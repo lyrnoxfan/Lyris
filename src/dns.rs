@@ -247,6 +247,56 @@ fn check_response(request: &Message, wire: &[u8]) -> Result<Message> {
     Ok(response)
 }
 
+/// Resolve the tunnel endpoint without recursively invoking Android netd.
+/// Keep the UDP fast path, with a TCP retry to the same resolver when UDP
+/// is filtered. The caller races resolvers and cancels outstanding requests.
+pub async fn bootstrap_node(peer: SocketAddr, host: &str) -> Result<(Vec<IpAddr>, u32)> {
+    let mut name = Name::from_ascii(host)?;
+    name.set_fqdn(true);
+    let mut query = Message::new(rand::random(), MessageType::Query, OpCode::Query);
+    query.metadata.recursion_desired = true;
+    query.add_query(Query::query(name.clone(), RecordType::A));
+    let wire = query.to_vec()?;
+    let exchange = |endpoint: Endpoint| {
+        let (query, wire) = (&query, &wire);
+        async move {
+            let data = endpoint.exchange(query, wire, None).await?;
+            let response = check_response(query, &data)?;
+            ensure!(
+                response.metadata.response_code == ResponseCode::NoError,
+                "node lookup failed"
+            );
+            Ok::<_, anyhow::Error>(response)
+        }
+    };
+    let response = match timeout(Duration::from_millis(500), exchange(Endpoint::Udp(peer))).await {
+        Ok(Ok(response)) => response,
+        _ => timeout(Duration::from_millis(700), exchange(Endpoint::Tcp(peer))).await??,
+    };
+    let mut current = name;
+    let mut ttl = 300;
+    for _ in 0..9 {
+        let mut ips = Vec::new();
+        let mut alias = None;
+        for rr in &response.answers {
+            if rr.name != current || rr.dns_class != DNSClass::IN {
+                continue;
+            }
+            match &rr.data {
+                RData::A(a) => ips.push(IpAddr::V4(a.0)),
+                RData::CNAME(c) => alias = Some(c.0.clone()),
+                _ => continue,
+            }
+            ttl = ttl.min(rr.ttl);
+        }
+        if !ips.is_empty() {
+            return Ok((ips, ttl));
+        }
+        current = alias.context("no matching node address")?;
+    }
+    bail!("node CNAME chain too long")
+}
+
 impl Dns {
     pub fn new(mut config: DnsConfig) -> Result<Self> {
         ensure!(

@@ -238,7 +238,11 @@ async fn main() -> Result<()> {
             )?;
             let start = std::time::Instant::now();
             let elapsed = if cloudflare {
-                timeout(tunnel::SETUP, p.cloudflare_probe()).await??
+                timeout(
+                    tunnel::SETUP + std::time::Duration::from_secs(3),
+                    p.cloudflare_probe(),
+                )
+                .await??
             } else {
                 timeout(tunnel::SETUP, p.probe()).await??;
                 start.elapsed()

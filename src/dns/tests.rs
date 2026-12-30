@@ -651,3 +651,29 @@ async fn both_families_survive_the_dial_candidate_limit() {
         assert!(ips.iter().take(8).any(IpAddr::is_ipv6));
     }
 }
+
+#[tokio::test]
+async fn node_bootstrap_falls_back_to_tcp_and_rejects_unrelated_addresses() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let peer = listener.local_addr()?;
+    let _silent_udp = UdpSocket::bind(peer).await?;
+    let server = async {
+        let (mut stream, _) = listener.accept().await?;
+        let mut req = vec![0; stream.read_u16().await? as usize];
+        stream.read_exact(&mut req).await?;
+        let mut msg = response(&req);
+        msg.add_answer(Record::from_rdata(
+            Name::from_ascii("other.test.")?,
+            1,
+            RData::A(A(Ipv4Addr::LOCALHOST)),
+        ));
+        let data = msg.to_vec()?;
+        stream.write_u16(data.len() as u16).await?;
+        stream.write_all(&data).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((ips, ttl), ()) = tokio::try_join!(bootstrap_node(peer, "node.test"), server)?;
+    assert_eq!(ips, vec!["192.0.2.1".parse::<IpAddr>()?]);
+    assert_eq!(ttl, 30);
+    Ok(())
+}

@@ -29,7 +29,7 @@ The default transport after import is h2. Edit the node to choose h3 or https. T
 ## Operations
 
 ```bash
-curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.5/lyris.sh -o lyris.sh
+curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.6/lyris.sh -o lyris.sh
 sudo bash lyris.sh registration off
 sudo bash lyris.sh registration window
 sudo bash lyris.sh node tablet

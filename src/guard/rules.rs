@@ -1094,7 +1094,7 @@ mod tests {
                 bridge.clone(),
                 limit.clone(),
             ));
-            let udp_task = tokio::spawn(sockets::udp_loop(udp, bridge, limit, true));
+            let udp_task = tokio::spawn(sockets::udp_loop(udp, bridge, limit.clone(), true));
             let dns: SocketAddr = "192.0.2.53:53".parse()?;
             let query=b"\x51\x32\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04echo\x04test\x00\x00\x01\x00\x01";
             let tcp = TcpSocket::new_v4()?;
@@ -1131,6 +1131,31 @@ mod tests {
             assert_eq!(remote, dns);
             assert_eq!(&buffer[..n], &answer);
             assert!(app.stats.snapshot()["transparent"].as_bool().unwrap());
+            // More distinct DNS source ports than the shared guard limit.
+            // The still-open TCP connection must survive both idle periods.
+            for _ in 0..2 {
+                let mut sockets = Vec::new();
+                for _ in 0..10 {
+                    let client = tokio::net::UdpSocket::bind("192.0.2.1:0").await?;
+                    socket2::SockRef::from(&client).set_mark(mark)?;
+                    client.send_to(query, dns).await?;
+                    let (n, remote) = client.recv_from(&mut buffer).await?;
+                    assert_eq!(remote, dns);
+                    assert_eq!(&buffer[..n], &answer);
+                    sockets.push(client);
+                }
+                timeout(Duration::from_secs(3), async {
+                    while limit.available_permits() < 15 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await?;
+            }
+            stream.write_u16(query.len() as u16).await?;
+            stream.write_all(query).await?;
+            assert_eq!(stream.read_u16().await? as usize, answer.len());
+            stream.read_exact(&mut buffer[..answer.len()]).await?;
+            assert_eq!(&buffer[..answer.len()], &answer);
             let generation = app.dns.stats().generation;
             health.write_u8(4).await?;
             while app.dns.stats().generation == generation {
@@ -1151,7 +1176,7 @@ mod tests {
             }
             Ok::<_, anyhow::Error>(())
         };
-        let result = timeout(Duration::from_secs(5), transfer).await;
+        let result = timeout(Duration::from_secs(10), transfer).await;
         cleanup(&lease)?;
         cleanup(&lease)?;
         assert_eq!(snapshot, tool(xt(false), "-w 2 -t mangle -S")?);

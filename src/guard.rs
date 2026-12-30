@@ -300,7 +300,13 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
         (true, 53) => loop {
             // Datagram boundaries are explicit. One malformed query must
             // not discard an unrelated, valid query queued on the same socket.
-            let q = timeout(IDLE, wire::read(&mut local, 65507)).await??;
+            // Both drivers keep a permit per source port. Android resolvers
+            // rotate ports rapidly. Expire only between queries, never while
+            // the upstream is working or a reply is being written.
+            let Ok(q) = timeout(Duration::from_secs(1), wire::read(&mut local, 65507)).await else {
+                return Ok(());
+            };
+            let q = q?;
             if let Ok(Ok(answer)) = timeout(SETUP * 2, app.dns.query_udp(&q)).await {
                 wire::write(&mut local, &answer).await?;
             }

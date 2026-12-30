@@ -29,7 +29,7 @@ use tokio::{
 
 // The TUN terminates TCP locally. Larger internal segments amortize TUN
 // syscalls. The outbound TCP and QUIC stacks still enforce path MTU.
-const MTU: usize = 8192;
+const MTU: usize = 16384;
 type Pair = (SocketAddr, SocketAddr);
 
 fn receive(socket: &UnixStream) -> io::Result<OwnedFd> {
@@ -95,11 +95,12 @@ pub async fn serve(state: State) -> Result<()> {
     socket.write_u8(1).await?;
     drop(socket);
     let input = async {
-        let mut buf = [0u8; MTU + 1];
+        let mut buf = vec![0u8; MTU + 1];
         loop {
             let mut guard = fd.readable().await?;
             let mut fed = 0usize;
-            while fed < 32 {
+            // Bound work even for a burst of discarded packets.
+            for _ in 0..32 {
                 match guard.try_io(|s| rustix::io::read(s, &mut buf[..]).map_err(Into::into)) {
                     Ok(Ok(0)) => bail!("TUN closed"),
                     Ok(Ok(n)) => {
@@ -119,13 +120,29 @@ pub async fn serve(state: State) -> Result<()> {
     };
     let output = async {
         while let Some(packet) = stack_out.next().await {
-            let packet = packet?;
-            let len = fd
-                .async_io(Interest::WRITABLE, |s| {
-                    rustix::io::write(s, &packet).map_err(Into::into)
-                })
-                .await?;
-            ensure!(len == packet.len(), "short TUN write");
+            let mut packet = packet?;
+            let mut ready = fd.writable().await?;
+            // Reuse readiness for packets already queued. A write is one
+            // whole IP packet. Retry the same packet after EAGAIN.
+            for index in 0..32 {
+                loop {
+                    match ready.try_io(|s| rustix::io::write(s, &packet).map_err(Into::into)) {
+                        Ok(n) => {
+                            ensure!(n? == packet.len(), "short TUN write");
+                            break;
+                        }
+                        Err(_) => ready = fd.writable().await?,
+                    }
+                }
+                if index == 31 {
+                    break;
+                }
+                use futures::FutureExt;
+                let Some(Some(next)) = stack_out.next().now_or_never() else {
+                    break;
+                };
+                packet = next?;
+            }
         }
         bail!("TUN output stopped")
     };
@@ -241,7 +258,7 @@ async fn forward_udp(
 ) -> Result<()> {
     let target = Target::new(dest.ip().to_string(), dest.port())?;
     let (mut packet, live) = timeout(SETUP * 2, app.udp(target, "vpn", None)).await??;
-    let mut buf = [0; MTU + 1];
+    let mut buf = vec![0; MTU + 1];
     loop {
         tokio::select! {
             Some(bytes)=rx.recv()=>{packet.send(&bytes).await?;live.sent(bytes.len());}

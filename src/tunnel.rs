@@ -63,46 +63,6 @@ pub(crate) fn clear_endpoint_cache() {
     direct_dns_cache().lock().unwrap().clear();
 }
 
-async fn query_direct_udp(server: SocketAddr, host: &str) -> Option<(Vec<std::net::IpAddr>, u32)> {
-    use hickory_proto::{
-        op::{Message, MessageType, OpCode, Query},
-        rr::{Name, RecordType},
-    };
-    let name = Name::from_ascii(host).ok()?;
-    let id: u16 = rand::random();
-    let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
-    msg.metadata.recursion_desired = true;
-    msg.add_query(Query::query(name, RecordType::A));
-    let wire = msg.to_vec().ok()?;
-    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
-    sock.send_to(&wire, server).await.ok()?;
-    let mut buf = [0u8; 1500];
-    let (n, from) = timeout(Duration::from_millis(1200), sock.recv_from(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    if from != server {
-        return None;
-    }
-    let resp = Message::from_vec(&buf[..n]).ok()?;
-    if resp.metadata.id != id {
-        return None;
-    }
-    let mut ips = Vec::new();
-    let mut min_ttl = 300u32;
-    for answer in &resp.answers {
-        if let Some(ip) = answer.data.ip_addr() {
-            ips.push(ip);
-            min_ttl = min_ttl.min(answer.ttl);
-        }
-    }
-    if ips.is_empty() {
-        None
-    } else {
-        Some((ips, min_ttl.clamp(30, 300)))
-    }
-}
-
 /// Resolves a proxy node address without deadlocking on Android netd when
 /// transparent DNS interception (bpf2socks / TPROXY) is active.
 pub(crate) async fn resolve_endpoint(addr: &str) -> Result<Vec<SocketAddr>> {
@@ -126,7 +86,7 @@ pub(crate) async fn resolve_endpoint(addr: &str) -> Result<Vec<SocketAddr>> {
                 .map(|ip| SocketAddr::new(ip, target.port))
                 .collect());
         }
-        // Run direct UDP queries from our own process (bypassed by bpf2socks
+        // Run direct bootstrap queries from our own process (bypassed by bpf2socks
         // self_bypass_gid, TPROXY uid-owner, and VPN disallowed-application).
         let resolvers: [SocketAddr; 3] = [
             "223.5.5.5:53".parse().expect("static IP"),
@@ -136,7 +96,7 @@ pub(crate) async fn resolve_endpoint(addr: &str) -> Result<Vec<SocketAddr>> {
         let mut set = tokio::task::JoinSet::new();
         for server in resolvers {
             let h = host_lower.clone();
-            set.spawn(async move { query_direct_udp(server, &h).await });
+            set.spawn(async move { lyris::dns::bootstrap_node(server, &h).await.ok() });
         }
         while let Some(res) = set.join_next().await {
             if let Ok(Some((ips, ttl))) = res {
@@ -723,19 +683,92 @@ async fn measure_204(
 ) -> Result<Duration> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let request =
-        format!("GET /generate_204 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    let start = std::time::Instant::now();
-    stream.write_all(request.as_bytes()).await?;
-    stream.flush().await?;
-    let mut line = String::new();
-    BufReader::new(stream.take(1024))
-        .read_line(&mut line)
-        .await?;
-    ensure!(
-        line.starts_with("HTTP/1.1 204 ") && line.ends_with("\r\n"),
-        "expected Cloudflare HTTP 204"
-    );
-    Ok(start.elapsed())
+        format!("GET /generate_204 HTTP/1.1\r\nHost: {host}\r\nCache-Control: no-cache\r\n\r\n");
+    let mut io = BufReader::new(&mut stream);
+    let mut samples = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let sample = async {
+            let start = std::time::Instant::now();
+            io.write_all(request.as_bytes()).await?;
+            io.flush().await?;
+            let mut line = String::new();
+            let mut headers = (&mut io).take(16384);
+            headers.read_line(&mut line).await?;
+            let elapsed = start.elapsed();
+            ensure!(
+                line.starts_with("HTTP/1.1 204 ") && line.ends_with("\r\n"),
+                "expected Cloudflare HTTP 204"
+            );
+            let mut close = false;
+            loop {
+                line.clear();
+                headers.read_line(&mut line).await?;
+                ensure!(line.ends_with("\r\n"), "truncated Cloudflare response");
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').context("invalid HTTP header")?;
+                if name.eq_ignore_ascii_case("connection")
+                    && value.trim().eq_ignore_ascii_case("close")
+                {
+                    close = true;
+                }
+            }
+            Ok::<_, anyhow::Error>((elapsed, close))
+        };
+        // A server may close a persistent connection after a valid response.
+        // Bound optional samples independently of cold connection setup.
+        let (elapsed, close) = if samples.is_empty() {
+            sample.await?
+        } else {
+            match timeout(Duration::from_secs(1), sample).await {
+                Ok(Ok(result)) => result,
+                _ => break,
+            }
+        };
+        samples.push(elapsed);
+        if close {
+            break;
+        }
+    }
+    samples.sort_unstable();
+    Ok(if samples.len() == 2 {
+        (samples[0] + samples[1]) / 2
+    } else {
+        samples[samples.len() / 2]
+    })
+}
+
+#[tokio::test]
+async fn probe_reuses_connection_and_rejects_truncation() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (client, server) = tokio::io::duplex(512);
+    let response = async move {
+        let mut server = BufReader::new(server);
+        for _ in 0..3 {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(server.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            server
+                .write_all(b"HTTP/1.1 204 No Content\r\nX-Test: ok\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    };
+    let (result, ()) = tokio::join!(measure_204(client, "test"), response);
+    result.unwrap();
+    let (client, mut server) = tokio::io::duplex(512);
+    server
+        .write_all(b"HTTP/1.1 204 No Content\r\n")
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+    assert!(measure_204(client, "test").await.is_err());
 }
 
 #[tokio::test]

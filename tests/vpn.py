@@ -141,7 +141,7 @@ def run(tmp, stack):
     fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH", b"lvpn", 0x1001))
     ip("addr", "add", "10.77.0.2/24", "dev", "lvpn")
     ip("-6", "addr", "add", "fd77:1975::2/64", "dev", "lvpn", "nodad")
-    ip("link", "set", "dev", "lvpn", "mtu", os.getenv("LYRIS_TEST_MTU", "8192"), "up")
+    ip("link", "set", "dev", "lvpn", "mtu", os.getenv("LYRIS_TEST_MTU", "16384"), "up")
     ip("route", "add", "198.18.0.0/15", "dev", "lvpn")
     ip("-6", "route", "add", "2001:2::/48", "dev", "lvpn")
     _, stream = bind(stack, socket.SOCK_STREAM)
