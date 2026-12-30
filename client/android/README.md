@@ -1,5 +1,15 @@
 # Lyris Android
 
+## 0.3.2
+
+[查看 Root 设置](../../docs/screens/main/settings-root.png)。首次安装默认 VPN，升级沿用已保存的模式。HTTPS 入口使用 [专用链接与 H2/H3 选择](../../docs/https.md)。Root 模式在设置里选择驱动。TPROXY 可单独开启 Wi-Fi、USB、蓝牙或以太网共享，默认全部关闭。先在系统里开启共享，再启动 Lyris。只接受系统报告为正在共享的下游，选择后若没有可用接口则启动失败。共享设备可能使用你的节点，请仅限可信网络。下游变化后检查状态，必要时重新启动。手机本地服务、DHCP 和链路本地地址不接管。
+
+bpf2socks 为实验性独立子进程，要求内核、cgroup、bpffs、SELinux 和 Root 策略均允许。它不支持共享，不会因探测失败自动改用另一个驱动。尚未验证 Realme / KernelSU。请先保留恢复脚本。独立构建前运行 `scripts/build-bridge.sh`，完整构建已包含此步。
+
+Fresh installs default to VPN. TPROXY can opt into already active and trusted tethering interfaces. Start tethering first, then start the daemon. Recheck after downstream changes. Experimental bpf2socks requires cgroups, BPF filesystem access and compatible device policy. It excludes tethering and fails closed on unsupported setup. The APK ships the standalone GPLv3 binary and source in `assets/bpf2socks-source.tar.gz`.
+
+[bpf2socks e95363c](https://github.com/Asterisk4Magisk/bpf2socks/tree/e95363ca969deee058742dfcd9bda5a88d2031c8) · [Pinned build and changes](scripts/build-bridge.sh)
+
 原生 Kotlin、Jetpack Compose 与 Material 3 客户端。最低 Android 10，目标 Android 17（API 37），仅 ARM64。使用独立的 Lyris Rust 可执行文件。系统安装器将它提取到只读原生库目录，普通代理进程使用应用 UID，Root 守护进程仅在明确开启透明接管后启动。单 APK 无需其他模块或 Termux。
 
 ## 传输选择与升级

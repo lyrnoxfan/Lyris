@@ -2,7 +2,7 @@
 
 [中文](protocol.md) · [Datagram coding](fec.en.md) · [Independent client](../tests/interop.py) · [Independent QUIC and FEC checks](../tests/quic_interop.py)
 
-This document and the DATAGRAM specification describe the 0.1 development format. A deployment consists of trusted relays. Each hop terminates TLS and can see the destination and clear proxy payload. Application TLS remains between the application and destination. Do not use a relay you do not trust.
+This document and the DATAGRAM specification describe the v1 format in 0.3.2. See [HTTPS](https.en.md) for the separate HTTP transport. A deployment consists of trusted relays. Each hop terminates TLS and can see the destination and clear proxy payload. Application TLS remains between the application and destination. Do not use a relay you do not trust.
 
 ## Establishing a connection
 
@@ -14,7 +14,7 @@ The client trusts the supplied public CA certificate and verifies time, purpose 
 
 All lengths are unsigned 32-bit big endian and exclude the four-byte prefix. A control frame is a length followed by a UTF-8 JSON object of at most 4096 bytes. Numbers are unsigned integers, including 64-bit IDs which require lossless parsing. Keys are case sensitive. Send no unknown or duplicate request fields. Field order and ASCII whitespace are insignificant. A malformed or truncated message terminates the stream. Implementations must check a length before allocation. A frame called binary below uses the same prefix followed by opaque bytes.
 
-1. Wait for TLS authentication. The client opens the first bidirectional QUIC stream (ID 0), or uses the TCP connection. Send one HELLO. QUIC waits for the reply before using other streams. TCP may pipeline a single operation header immediately after HELLO. Validate both replies in order before forwarding any payload.
+1. Wait for TLS authentication. The client opens the first bidirectional QUIC stream (ID 0), or uses the TCP connection. Send one HELLO. QUIC may pipeline the first operation header on stream 4. The server must process HELLO on stream 0 first. TCP may pipeline a single operation header immediately after HELLO. Validate both replies in order before forwarding any payload.
 2. A QUIC HELLO is `{"op":"hello","version":1,"datagram":true}`. A TCP HELLO sets `datagram` to false. A successful response is `{"code":0,"datagram":true}` for QUIC or the equivalent with false for TCP. Version or transport capability mismatch closes setup. A QUIC client can repeat HELLO on a new bidirectional stream to check a rebound path.
 3. For each operation open a new client-initiated bidirectional QUIC stream, or continue immediately after the TCP HELLO frame. Send one request and await one success response before sending application bytes. No server-created streams are needed.
 4. Every reply includes a boolean `datagram` and a u16 `code`. Zero permits transfer, 2 rejects an operation or an exhausted hop limit, 3 rejects a destination or failed dial. An unrecognized nonzero code is terminal. Absence of a reply, reset or EOF during setup fails that operation. Authentication, resource or parsing failures may abort without a reply. A client must not retry a failed operation by silently connecting directly.

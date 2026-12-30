@@ -1,5 +1,7 @@
 # Configuration, CLI and local control
 
+[HTTPS setup, registration policy, certificate renewal and transport values h2, h3, https](https.en.md)
+
 [中文](config.md) · [Deployment](deploy.en.md) · [DNS](dns.en.md) · [Routing](routing.en.md) · [Transport presets](fec.en.md) · [JSON schemas and local example](../configs/README.md)
 
 Lyris uses UTF-8 JSON. Server, client, standalone node and account registry files are distinct types. Core configuration rejects unknown fields and limits each input to 1 MiB. Use regular files with mode 0600. Files granting permissions to the group or other users are rejected. Relative paths resolve from the **process working directory**. The filename `-` reads stdin and makes the supplier responsible for protecting the input. Clients reading stdin cannot reload their configuration. Logs use stderr with a default filter of `lyris=info`. Set `RUST_LOG=lyris=warn` to reduce detail.

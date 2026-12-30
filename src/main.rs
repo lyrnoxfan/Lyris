@@ -8,6 +8,7 @@ mod server;
 mod stats;
 mod tunnel;
 mod vpn;
+mod web;
 mod wire;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};

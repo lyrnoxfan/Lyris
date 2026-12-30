@@ -49,7 +49,7 @@ def test_kit(tmp, binary):
                 if e.errno != errno.EIO:
                     raise
             links = [line for line in bytes(buf).splitlines() if line.startswith(b"lyris://")]
-            assert len(links) == 1 and links[0].startswith(b"lyris://s/")
+            assert len(links) == 1 and links[0].startswith(b"lyris://w/" if stage.name == "web" else b"lyris://s/")
             assert len(links[0]) <= 120
             return links[0]
 
@@ -145,6 +145,49 @@ def test_kit(tmp, binary):
     assert run("list").strip() == b"tablet"
     assert tracked[2].read_bytes() == initial[2]
     print("PASS terminal node, redirected output, offline kit, integrity, private files, enrollment, replay, revocation and reinstall")
+
+
+    # No host port, account or network changes. Check the exact shipped kit.
+    stage = tmp / "web"
+    stage.mkdir(mode=0o700)
+    env["DESTDIR"] = str(stage)
+    config = stage / "etc/lyris"
+    unit = stage / "etc/systemd/system/lyris.service"
+    cert, key, page = [tmp / n for n in ("site.pem", "site.key", "site.html")]
+    page.write_text("<!doctype html><title>site</title>")
+
+    def issue():
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec",
+                        "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
+                        "-subj", "/CN=www.example.org", "-addext", "subjectAltName=DNS:www.example.org",
+                        "-keyout", key, "-out", cert], capture_output=True, check=True)
+    issue()
+    run("https", "wrong.example.org", cert, key, page, ok=False)
+    assert not unit.exists()
+    link = terminal_node("https", "www.example.org", cert, key, page)
+    assert link.startswith(b"lyris://w/www.example.org:443/")
+    assert "AmbientCapabilities=CAP_NET_BIND_SERVICE" in unit.read_text()
+    assert (config / "site.key").stat().st_mode & 0o777 == 0o600
+    run("https", "www.example.org", cert, key, page, ok=False)
+    run("registration", "off")
+    assert json.loads((config / "server.json").read_bytes())["registration"] == "off"
+    run("node", "denied")
+    assert run("list").strip() == b"phone"
+    run("registration", "window")
+    assert terminal_node("invite", "second").startswith(b"lyris://w/")
+    old = key.read_bytes()
+    issue()
+    run("renew", cert, config / "site.key", ok=False)
+    assert old == (config / "site.key").read_bytes()
+    run("renew", cert, key)
+    assert key.read_bytes() == (config / "site.key").read_bytes() != old
+    run("update")
+    run("uninstall")
+    assert not unit.exists()
+    run("install")
+    assert "CapabilityBoundingSet=CAP_NET_BIND_SERVICE" in unit.read_text()
+    assert key.read_bytes() == (config / "site.key").read_bytes()
+    print("PASS HTTPS kit, name and key validation, registration, renewal and reinstall")
 
 
 if __name__ == "__main__":

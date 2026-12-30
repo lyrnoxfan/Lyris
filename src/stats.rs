@@ -18,6 +18,10 @@ pub struct Stats {
     pub send_drops: AtomicU64,
     pub queue_drops: AtomicU64,
     pub lost_packets: AtomicU64,
+    pub quic_sent: AtomicU64,
+    pub quic_cwnd: AtomicU64,
+    pub quic_mtu: AtomicU64,
+    pub quic_min_rtt: AtomicU64,
     pub recovered: AtomicU64,
     pub transparent: std::sync::atomic::AtomicBool,
     seq: AtomicU64,
@@ -132,6 +136,8 @@ impl Stats {
             }
         };
         json!({"version":env!("CARGO_PKG_VERSION"),"rss_kib":rss,"cpu_ms":cpu,"uptime":self.start.get_or_init(Instant::now).elapsed().as_secs(),"tx":self.tx.load(Relaxed),"rx":self.rx.load(Relaxed),"active":active,"rtt_ms":self.rtt_ms.load(Relaxed),"quic_fallbacks":self.quic_fallbacks.load(Relaxed),
+        "quic_sent":self.quic_sent.load(Relaxed),"quic_cwnd":self.quic_cwnd.load(Relaxed),
+        "quic_mtu":self.quic_mtu.load(Relaxed),"quic_min_rtt":self.quic_min_rtt.load(Relaxed),
         "fec_sent":self.fec_sent.load(Relaxed),"fec_skipped":self.fec_skipped.load(Relaxed),
         "send_drops":self.send_drops.load(Relaxed),"queue_drops":self.queue_drops.load(Relaxed),"lost_packets":self.lost_packets.load(Relaxed),"recovered":self.recovered.load(Relaxed),"transparent":self.transparent.load(Relaxed),"connections":flows.iter().map(|f|f.snapshot()).collect::<Vec<_>>()})
     }

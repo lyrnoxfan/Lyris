@@ -43,3 +43,9 @@ The guard installs owned chains and policy routes under a machine-wide lock, rec
 The pinned RustSec rescan found zero known vulnerabilities and zero warnings for 261 dependencies. No ignores were configured. Version 0.2 replaces the erasure backend and removes the affected transitive lru 0.7.8. Decoder work and recovery-plan diversity are bounded. This check does not cover unknown defects, Android libraries, system components or build tools.
 
 The VPN hands a single nonblocking descriptor to a same-UID peer through a private Unix socket. The VPN excludes the core itself and disables local proxy listeners. Root supervision can outlive the app. Stop it before updating or uninstalling. The offline data package must match two digests pinned at build time. See [recovery](docs/daemon.en.md).
+
+## HTTPS and Android Root in 0.3.2
+
+An HTTPS listener needs its own domain and a trusted TLS certificate. Do not put a TLS terminator, shared connection pool or CDN in front. Device authorization is bound to one outer connection using an exporter and an inner authenticated handshake. Website operators should limit access to private keys and renewal tooling. Recheck externally served certificates after every rotation. The protocol provides no guarantee against classification. See [wire details](docs/https.en.md).
+
+Tethering extends proxy use to other devices. Enable only on trusted downstream networks. BPF attachment and cleanup depend on vendor kernel and SELinux policy. The optional standalone GPLv3 helper runs privileged. Its pinned source, build instructions and license are bundled with the APK. Verify the release signature before granting Root. Use VPN until your device has passed recovery testing.

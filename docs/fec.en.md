@@ -39,18 +39,18 @@ Window is the connection-wide stream send and receive budget in MiB. Each stream
 
 | preset | CC | FEC | k / max p | repair cap | window | buffer | keepalive |
 |---|---|---|---|---|---|---|---|
-| auto | CUBIC | adaptive | 8 / 2 | 30% | 8 | 256 | 20 |
+| auto | BBR | adaptive | 8 / 2 | 30% | 24 | 256 | 20 |
 | balanced | CUBIC | adaptive | 12 / 2 | 20% | 8 | 256 | 20 |
-| performance | CUBIC | adaptive | 8 / 2 | 30% | 16 | 512 | 20 |
+| performance | BBR | adaptive | 8 / 2 | 30% | 32 | 512 | 20 |
 | low_latency | CUBIC | adaptive | 4 / 1 | 35% | 4 | 64 | 20 |
 | weak_network | CUBIC | adaptive | 8 / 4 | 50% | 8 | 256 | 20 |
 | power_saving | CUBIC | off | — | 0% | 2 | 64 | 0 |
 
 Aliases are latency, weak and power. These names identify tuning goals. Device-specific latency, throughput and energy effects require measurement.
 
-The following JSON excerpt applies to the server or client. Supply a custom object only for the custom preset. Unspecified fields inherit auto values. Modes are off, fixed and adaptive. CC choices are cubic, new_reno and bbr. Window range is 1–32 MiB, datagram buffer 16–2048 KiB, keepalive 0–120 seconds, repair cap 1–50%. With FEC enabled, the budget must cover at least one equal-length repair per group.
+The following JSON excerpt applies to the server or client. Supply a custom object only for the custom preset. Omitted custom fields default to CUBIC, an 8 MiB window and the other auto values. Modes are off, fixed and adaptive. CC choices are cubic, new_reno and bbr. Window range is 1–32 MiB, datagram buffer 16–2048 KiB, keepalive 0–120 seconds, repair cap 1–50%. With FEC enabled, the budget must cover at least one equal-length repair per group.
 
-Quinn 0.11.12 exposes BBR, which maintainers describe as experimental in [#2317](https://github.com/quinn-rs/quinn/issues/2317) and [#2627](https://github.com/quinn-rs/quinn/issues/2627). Only an explicit custom profile selects it.
+Quinn 0.11.12 exposes BBR, which maintainers describe as experimental in [#2317](https://github.com/quinn-rs/quinn/issues/2317) and [#2627](https://github.com/quinn-rs/quinn/issues/2627). Auto and performance enable it. Balanced keeps CUBIC. BBR uses the entire configured receive window per stream, other controllers half. The connection limit still applies.
 
 ```json
 {

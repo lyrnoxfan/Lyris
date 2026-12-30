@@ -122,6 +122,10 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
     // No package list, node names, hosts, account identifier, IPs, raw CLI output or private configuration.
     return JSONObject().put("android_api", Build.VERSION.SDK_INT).put("core", stat.version)
         .put("mode", p.mode).put("preset", p.preset).put("phase", state.phase.name)
+        .put("capture", if (p.root) p.rootDriver else if (p.vpn) "vpn" else "local")
+        .put("transport", (p.chain?.let { c -> p.nodes.find { it.name == c.hops.first() } } ?: p.nodes.firstOrNull())?.transport)
+        .put("quic_sent", stat.quicSent).put("quic_cwnd", stat.quicCwnd)
+        .put("quic_mtu", stat.quicMtu).put("quic_min_rtt", stat.quicMinRtt)
         .put("transparent", stat.transparent).put("uptime", stat.uptime)
         .put("active", stat.active).put("lost_packets", stat.lost).put("recovered", stat.recovered)
         .put("rtt_ms", stat.rtt).put("rss_kib", stat.rss)
@@ -210,7 +214,7 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
             Hint("$type · MTU ${link?.mtu?.takeIf { it > 0 } ?: dash}")
             Hint(t("系统私人 DNS", "Private DNS") + " · " +
                 if (link?.isPrivateDnsActive == true) t("开启", "Active") else t("未激活", "Inactive"))
-            Hint("Root · TPROXY · " + if (stat.transparent) t("运行中", "Active") else t("未验证", "Unverified"))
+            if (p.root) Hint("Root · ${p.rootDriver} · " + if (stat.transparent) t("运行中", "Active") else t("未验证", "Unverified"))
             Hint(t("当前预设", "Profile") + " · " + label(p.preset))
         }
         Hint(t("导出不包含目标、应用列表、节点名称或凭据。", "Exports omit destinations, apps, node names and credentials."))

@@ -49,7 +49,12 @@ fn all_profiles_and_custom_validation() {
         let decoded: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(s, decoded);
     }
-    for preset in ["auto", "weak", "performance"] {
+    for (preset, window) in [("auto", 24), ("performance", 32)] {
+        let s = Settings::new(preset, None).unwrap();
+        assert_eq!(s.cc, Congestion::Bbr);
+        assert_eq!(s.window_mib, window);
+    }
+    for preset in ["balanced", "weak", "latency", "power"] {
         assert_eq!(Settings::new(preset, None).unwrap().cc, Congestion::Cubic);
     }
     for cc in [Congestion::Cubic, Congestion::Bbr, Congestion::NewReno] {

@@ -38,7 +38,11 @@ pub struct Link<'a> {
 
 impl<'a> Link<'a> {
     pub fn parse(uri: &'a str) -> Result<Self> {
-        let mut parts = uri.strip_prefix(PREFIX).context("invalid link")?.split('/');
+        let mut parts = uri
+            .strip_prefix(PREFIX)
+            .or_else(|| uri.strip_prefix("lyris://w/"))
+            .context("invalid link")?
+            .split('/');
         let address = parts.next().context("missing address")?;
         let host = Target::parse(address)?;
         ensure!(host.authority() == address, "invalid address");

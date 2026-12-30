@@ -6,6 +6,9 @@
   "additionalProperties": false,
   "required": ["listen", "ca", "cert", "key", "users"],
   "properties": {
+    "registration":{"enum":["off","window","open"]},
+    "web":{"type":"object","required":["domain","chain","private_key","index"],"additionalProperties":false,
+      "properties":{"domain":{"type":"string"},"chain":{"type":"string"},"private_key":{"type":"string"},"index":{"type":"string"}}},
     "listen": {"$ref": "common.schema.json#/$defs/listener"},
     "ca": {"$ref": "common.schema.json#/$defs/der"},
     "cert": {"$ref": "common.schema.json#/$defs/der"},

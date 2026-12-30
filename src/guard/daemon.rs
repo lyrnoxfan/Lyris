@@ -184,6 +184,19 @@ fn spawn_session() -> Result<()> {
             b'P' => "guard_policy",
             b'A' => "guard_rules",
             b'F' => "recover",
+            b'4' => "guard_mangle4",
+            b'6' => "guard_mangle6",
+            b'I' => "guard_ip_rule",
+            b'T' => "guard_table",
+            b'M' => "guard_mark",
+            b'X' => "guard_conflict",
+            b'V' => "guard_tunnel",
+            b'J' => "guard_journal",
+            b'H' => "guard_share",
+            b'B' => "guard_bpf",
+            b'D' => "guard_bridge",
+            b'N' => "guard_link",
+            b'Y' => "guard_check",
             _ => break,
         };
     }
@@ -392,19 +405,24 @@ fn event(fd: &std::os::fd::OwnedFd) -> io::Result<Option<bool>> {
     )))
 }
 
-pub(super) async fn network_events(mut health: tokio::net::unix::OwnedWriteHalf) -> Result<()> {
+pub(super) async fn network_events(
+    mut health: tokio::net::unix::OwnedWriteHalf,
+    lease: &super::rules::Lease,
+) -> Result<()> {
     use tokio::io::{AsyncWriteExt, Interest};
     if env::var_os(SESSION).is_none() {
         return std::future::pending().await;
     }
     let Ok(events) = route_events() else {
+        ensure!(!lease.sharing(), "cannot supervise sharing");
         return std::future::pending().await;
     };
     loop {
         let mut link = match events.async_io(Interest::READABLE, event).await {
             Ok(Some(link)) => link,
             Ok(None) => continue,
-            Err(_) => return std::future::pending().await,
+            Err(_) if !lease.sharing() => return std::future::pending().await,
+            Err(e) => return Err(e.into()),
         };
         // Coalesce the address/route burst of a single network switch.
         tokio::time::sleep(Duration::from_millis(450)).await;
@@ -416,8 +434,9 @@ pub(super) async fn network_events(mut health: tokio::net::unix::OwnedWriteHalf)
             }
         }
         if link {
-            super::rules::check_tunnel()?
+            super::rules::check_tunnel()?;
         }
+        lease.check_sharing()?;
         health.write_u8(4).await?;
     }
 }

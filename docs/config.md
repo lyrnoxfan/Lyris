@@ -1,5 +1,7 @@
 # 配置文件、CLI 与本地控制
 
+[HTTPS 入口、注册开关、证书续期与 h2、h3、https 配置](https.md)
+
 [English](config.en.md) · [部署](deploy.md) · [DNS](dns.md) · [路由](routing.md) · [传输预设](fec.md) · [JSON Schema 与无凭据示例](../configs/README.md)
 
 Lyris 使用 UTF-8 JSON。服务端、客户端、独立节点和用户表是不同类型。核心配置拒绝未知字段，单个配置文件最多 1 MiB。使用普通文件并设置为 0600，读取器会拒绝组或其他用户有权限的文件。路径相对于**进程工作目录**解析。命令使用 `-` 读取标准输入时，文件权限由输入提供者负责，客户端不能从标准输入热重载。日志写入标准错误，默认过滤器为 `lyris=info`，可用 `RUST_LOG=lyris=warn` 调整。

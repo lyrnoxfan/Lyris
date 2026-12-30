@@ -77,10 +77,8 @@ pub fn init(
     rustls::pki_types::ServerName::try_from(server_name.as_str())?;
     let mut p = CertificateParams::new(Vec::<String>::new())?;
     p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-    p.distinguished_name.push(
-        DnType::CommonName,
-        format!("Lyris {}", encode(rand::random::<[u8; 8]>())),
-    );
+    p.distinguished_name
+        .push(DnType::CommonName, encode(rand::random::<[u8; 16]>()));
     let k = KeyPair::generate()?;
     let ca = encode(p.self_signed(&k)?.der());
     let authority = Authority {
@@ -91,6 +89,8 @@ pub fn init(
     };
     let (cert, key) = leaf(&Issuer::new(p, k), &server_name, true)?;
     let cfg = Server {
+        web: None,
+        registration: config::Registration::Window,
         listen,
         ca,
         cert,
@@ -252,6 +252,37 @@ pub fn compact_link(dir: &Path, node: &Node) -> Result<String> {
     Ok(uri)
 }
 
+pub fn active_grant(dir: &str, id: &str) -> bool {
+    if id.len() != 43 || decode(id).is_err() {
+        return false;
+    }
+    let path = Path::new(dir).join(id);
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|md| md.is_file() && md.len() <= 16384)
+    {
+        return false;
+    }
+    path.to_str()
+        .and_then(|path| config::read::<Grant>(path).ok())
+        .is_some_and(|g| g.expires > OffsetDateTime::now_utc().unix_timestamp())
+}
+pub fn registration(c: &Server) -> Option<&str> {
+    let dir = c.invites.as_deref()?;
+    match c.registration {
+        config::Registration::Off => None,
+        config::Registration::Open => Some(dir),
+        config::Registration::Window => fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .any(|f| {
+                f.file_name()
+                    .to_str()
+                    .is_some_and(|id| active_grant(dir, id))
+            })
+            .then_some(dir),
+    }
+}
 pub fn redeem(dir: &str, token: &str) -> Result<Node> {
     ensure!(token.len() == 43, "invalid token");
     let file = Path::new(dir).join(digest(token));

@@ -11,6 +11,7 @@ if [[ -z "${LYRIS_BIN:-}" ]]; then
     export LYRIS_BIN="$PWD/target/debug/lyris"
 fi
 python3 tests/e2e.py
+python3 tests/web.py
 python3 tests/client_chain.py
 bash tests/device_check.sh
 python3 tests/lifecycle.py

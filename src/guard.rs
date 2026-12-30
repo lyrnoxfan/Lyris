@@ -1,5 +1,6 @@
 //! Root owns only marked loopback interception, sockets and the reversible rule set.
 //! Routing, credentials, TLS and parsing of remote data stay in the unprivileged app.
+mod bridge;
 mod daemon;
 mod rules;
 mod sockets;
@@ -38,6 +39,11 @@ pub struct Options {
     pub exclude: Vec<u32>,
     #[arg(long)]
     pub lan: bool,
+    /// Only explicitly selected Android tethered downstreams. Never an uplink wildcard.
+    #[arg(long, value_delimiter=',',value_parser=["wifi","usb","bluetooth","ethernet"], conflicts_with_all=["include","exclude","bpf2socks"])]
+    pub share: Vec<String>,
+    #[arg(long, conflicts_with_all=["include","exclude","ipv4_only"])]
+    pub bpf2socks: bool,
     /// Explicitly for isolated IPv4-only test networks.
     #[arg(long)]
     pub ipv4_only: bool,
@@ -87,9 +93,15 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     ensure!((1..=2).contains(&response), "guard handshake failed");
     let verify_uid = response == 2 || !opt.include.is_empty() || !opt.exclude.is_empty();
     daemon::stage(b'S')?;
-    let (tcp4, udp4) = sockets::listen(false)?;
+    let (tcp4, udp4) = if opt.bpf2socks {
+        ensure!(!verify_uid, "BPF driver has no user routing metadata");
+        (tokio::net::TcpListener::bind("127.0.0.1:0").await?, None)
+    } else {
+        let (t, u) = sockets::listen(false)?;
+        (t, Some(u))
+    };
     let port4 = tcp4.local_addr()?.port();
-    let six = if opt.ipv4_only {
+    let six = if opt.ipv4_only || opt.bpf2socks {
         None
     } else {
         Some(sockets::listen(true)?)
@@ -107,11 +119,28 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
         .spawn()?;
     let result = async {
         daemon::stage(b'A')?;
-        rules::apply(&lock)?;
+        let helper = if opt.bpf2socks {
+            Some(bridge::start(&opt, lock.tag(), port4).await?)
+        } else {
+            rules::apply(&lock)?;
+            None
+        };
         session.write_u8(3).await?;
         daemon::stage(b'R')?;
         let (mut health, network) = session.into_split();
         let limit = Arc::new(Semaphore::new(256));
+        let v4 = async {
+            if let Some(child) = helper {
+                return bridge::serve(tcp4, opt.clone(), limit.clone(), child).await;
+            }
+            let Some(udp) = udp4 else {
+                bail!("missing socket")
+            };
+            tokio::select! {
+                r=tcp_loop(tcp4,opt.clone(),limit.clone())=>r,
+                r=sockets::udp_loop(udp,opt.clone(),limit.clone(),verify_uid)=>r,
+            }
+        };
         let v6 = async {
             let Some((tcp, udp)) = six else {
                 return std::future::pending::<Result<()>>().await;
@@ -129,9 +158,8 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
         tokio::select! {
             _=crate::shutdown()=>Ok(()),
             _=health.read_u8()=>Ok(()),
-            r=daemon::network_events(network)=>r,
-            r=tcp_loop(tcp4,opt.clone(),limit.clone())=>r,
-            r=sockets::udp_loop(udp4,opt.clone(),limit.clone(),verify_uid)=>r,
+            r=daemon::network_events(network,&lock)=>r,
+            r=v4=>r,
             r=v6=>r,
             _=supervision=>bail!("supervisor stopped"),
         }

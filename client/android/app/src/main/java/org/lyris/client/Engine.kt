@@ -49,6 +49,7 @@ data class Reading(
     val rss: Long = 0, val cpuMs: Long? = null, val version: String = "", val cpuPct: Long? = null,
     val sendDrops: Long? = null, val queueDrops: Long? = null,
     val quicFallbacks: Long? = null, val fecSent: Long? = null, val fecSkipped: Long? = null,
+    val quicSent: Long? = null, val quicCwnd: Long? = null, val quicMtu: Long? = null, val quicMinRtt: Long? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
         val sent = j.getLong("tx")
@@ -81,7 +82,8 @@ data class Reading(
             if (at != 0L && elapsed <= 5000 && cpu != null && cpuMs != null) {
                 (cpu - cpuMs).coerceAtLeast(0) * 100 / elapsed
             } else null, j.counter("send_drops"), j.counter("queue_drops"),
-            j.counter("quic_fallbacks"), j.counter("fec_sent"), j.counter("fec_skipped"))
+            j.counter("quic_fallbacks"), j.counter("fec_sent"), j.counter("fec_skipped"),
+            j.counter("quic_sent"), j.counter("quic_cwnd"), j.counter("quic_mtu"), j.counter("quic_min_rtt"))
     }
 }
 
@@ -168,7 +170,7 @@ class Native(private val ctx: Context, private val dir: File = ctx.noBackupFiles
         if (cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }) {
             throw RootStartFailure("vpn")
         }
-        val args = listOf("daemon", guard.absolutePath, "$uid") + if (profile.lan) listOf("--lan") else emptyList()
+        val args = listOf("daemon", guard.absolutePath, "$uid") + profile.guardArgs()
         invoke(args,
             runtime(profile), privileged = true, seconds = 20)
     }

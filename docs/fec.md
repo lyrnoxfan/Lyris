@@ -39,18 +39,18 @@
 
 | preset | 拥塞控制 | FEC | k / 最大 p | 修复上限 | 窗口 | 队列 | 保活 |
 |---|---|---|---|---|---|---|---|
-| auto | CUBIC | 自适应 | 8 / 2 | 30% | 8 | 256 | 20 |
+| auto | BBR | 自适应 | 8 / 2 | 30% | 24 | 256 | 20 |
 | balanced | CUBIC | 自适应 | 12 / 2 | 20% | 8 | 256 | 20 |
-| performance | CUBIC | 自适应 | 8 / 2 | 30% | 16 | 512 | 20 |
+| performance | BBR | 自适应 | 8 / 2 | 30% | 32 | 512 | 20 |
 | low_latency | CUBIC | 自适应 | 4 / 1 | 35% | 4 | 64 | 20 |
 | weak_network | CUBIC | 自适应 | 8 / 4 | 50% | 8 | 256 | 20 |
 | power_saving | CUBIC | 关闭 | — | 0% | 2 | 64 | 0 |
 
 `latency`、`weak`、`power` 是对应长名称的别名。这些名称表达调参方向。性能、时延及省电收益需要针对设备和链路另行实测。
 
-以下为客户端或服务端配置片段。仅当 preset 为 custom 时提供 custom 对象。省略其中字段则沿用 auto 值。mode 支持 off、fixed、adaptive。cc 支持 cubic、new_reno、bbr。允许窗口 1 至 32 MiB，缓冲 16 至 2048 KiB，保活 0 至 120 秒，修复上限 1% 至 50%，启用纠错时必须能支付至少一个等长修复片。
+以下为客户端或服务端配置片段。仅当 preset 为 custom 时提供 custom 对象。custom 省略字段使用 CUBIC、8 MiB 窗口，其余同 auto。mode 支持 off、fixed、adaptive。cc 支持 cubic、new_reno、bbr。允许窗口 1 至 32 MiB，缓冲 16 至 2048 KiB，保活 0 至 120 秒，修复上限 1% 至 50%，启用纠错时必须能支付至少一个等长修复片。
 
-Quinn 0.11.12 提供 BBR，但维护者在 [#2317](https://github.com/quinn-rs/quinn/issues/2317)、[#2627](https://github.com/quinn-rs/quinn/issues/2627) 中将其标为实验性实现，仅通过 custom 显式选择。
+Quinn 0.11.12 提供 BBR，但维护者在 [#2317](https://github.com/quinn-rs/quinn/issues/2317)、[#2627](https://github.com/quinn-rs/quinn/issues/2627) 中将其标为实验性实现。自动、性能预设使用该实现，均衡保留 CUBIC。BBR 单流可用全部接收窗口，其他算法为一半，均受连接总窗口限制。
 
 ```json
 {

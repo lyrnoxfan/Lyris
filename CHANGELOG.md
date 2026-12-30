@@ -1,3 +1,10 @@
+# 0.3.2
+
+- 增加自有域名的 HTTPS 入口、网页、HTTP/2 和 HTTP/3 复用、独立的网站和设备验证、注册策略及证书更新。旧节点沿用 v1。
+- 首装默认 VPN。Root 新增分阶段诊断、实验性 bpf2socks 和可选的 TPROXY 网络共享。保留原用户的接管方式。
+- 原生 QUIC 减少首次请求等待，增加路径统计。自动和性能预设改用实验性 BBR，均衡仍使用 CUBIC。
+- Optional operator-hosted HTTPS, connection-bound device identity, multiplexing, staged Root diagnostics, VPN on first install and QUIC tuning. See [limits](docs/https.en.md).
+
 # 0.3.1
 
 - 安装脚本输出短链接，导入后默认使用 TCP。每个节点可以单独选择 TCP、UDP · QUIC 或自动，保留旧链接兼容性。

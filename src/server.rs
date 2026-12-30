@@ -1,3 +1,5 @@
+use bytes::Bytes;
+mod web;
 use crate::{
     config::{self, Server},
     identity::{self, Users},
@@ -123,6 +125,7 @@ struct Account {
     slots: Arc<Semaphore>,
 }
 struct Service {
+    index: Bytes,
     cfg: Server,
     settings: Settings,
     next: Option<Peer>,
@@ -187,6 +190,12 @@ impl Service {
         let dns = Dns::new(cfg.dns.clone())?;
         Ok(Self {
             flows: Arc::new(Semaphore::new(cfg.max_connections)),
+            index: cfg
+                .web
+                .as_ref()
+                .map(web::index)
+                .transpose()?
+                .unwrap_or_default(),
             cfg,
             settings,
             next,
@@ -392,11 +401,14 @@ async fn tls_session(
             .client_hello()
             .alpn()
             .is_some_and(|mut a| a.any(|p| p == identity::ENROLL));
+        if registering {
+            identity::registration(&svc.cfg).context("registration closed")?;
+        }
         let mut tls = inc
             .into_stream(if registering { enroll } else { main })
             .await?;
         if registering {
-            let dir = svc.cfg.invites.as_deref().context("enrollment off")?;
+            let dir = identity::registration(&svc.cfg).context("enrollment off")?;
             let token = wire::read(&mut tls, 64).await?;
             let node = identity::redeem(dir, std::str::from_utf8(&token)?)?;
             ensure!(
@@ -437,6 +449,9 @@ fn tls_configs(
 )> {
     let main = Arc::new(identity::server_tls(&s.cfg, false)?);
     let enroll = Arc::new(identity::server_tls(&s.cfg, true)?);
+    if let Some(web) = &s.cfg.web {
+        return self::web::configs(web, &s.settings);
+    }
     let mut qc = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(main.clone())?,
     ));
@@ -456,7 +471,7 @@ pub async fn run(file: &str) -> Result<()> {
     let (qc, mut main, mut enroll) = tls_configs(&svc)?;
     let addr = svc.cfg.listen.parse()?;
     let listener = TcpListener::bind(addr).await?;
-    let ep = quinn::Endpoint::server(qc, addr)?;
+    let ep = crate::tunnel::endpoint(addr, Some(qc))?;
     let limits = Arc::new(Semaphore::new(svc.cfg.max_connections));
     let (generations, current) = watch::channel(svc.clone());
     let mut reload = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -473,7 +488,7 @@ pub async fn run(file: &str) -> Result<()> {
         _=reload.recv()=>{
             let next=(|| -> Result<_> {
                 let mut s=Service::load(config::read(file)?)?;
-                ensure!(s.cfg.listen==svc.cfg.listen && s.cfg.max_connections==svc.cfg.max_connections, "restart required");
+                ensure!(s.cfg.web.is_some()==svc.cfg.web.is_some() && s.cfg.listen==svc.cfg.listen && s.cfg.max_connections==svc.cfg.max_connections, "restart required");
                 s.flows=svc.flows.clone();
                 for (key,user) in &mut s.accounts{
                     if let Some(old)=svc.accounts.get(key) {
@@ -488,7 +503,7 @@ pub async fn run(file: &str) -> Result<()> {
             })();
             match next {
                 Ok((s,(q,m,e)))=>{
-                    let revoked=svc.cfg.bytes_per_second!=s.cfg.bytes_per_second || svc.cfg.ca!=s.cfg.ca || svc.accounts.keys().any(|k|!s.accounts.contains_key(k));
+                    let revoked=svc.cfg.registration!=s.cfg.registration || svc.cfg.invites!=s.cfg.invites || svc.cfg.bytes_per_second!=s.cfg.bytes_per_second || svc.cfg.ca!=s.cfg.ca || svc.accounts.keys().any(|k|!s.accounts.contains_key(k));
                     ep.set_server_config(Some(q));
                     main=m;
                     enroll=e;
@@ -502,11 +517,11 @@ pub async fn run(file: &str) -> Result<()> {
         },
         incoming=ep.accept()=>{
         let Some(inc)=incoming else{bail!("listener closed")};let Ok(slot)=limits.clone().try_acquire_owned() else{inc.refuse();continue};
-        let service=current.clone();tasks.spawn(async move{let _slot=slot;if quic_session(inc,service).await.is_err(){tracing::debug!("QUIC session ended");}});
+        let service=current.clone();tasks.spawn(async move{let _slot=slot;let web=service.borrow().cfg.web.is_some();let result=if web {web::quic(inc,service).await}else{quic_session(inc,service).await};if result.is_err(){tracing::debug!("QUIC session ended");}});
         },
         accepted=listener.accept()=>{
         let (sock,_)=accepted?;let Ok(slot)=limits.clone().try_acquire_owned()else{continue};
-        let (s,m,e)=(svc.clone(),main.clone(),enroll.clone());tasks.spawn(async move{let _slot=slot;if tls_session(sock,s,m,e).await.is_err(){tracing::debug!("TCP session ended");}});
+        let (s,m,e,rx)=(svc.clone(),main.clone(),enroll.clone(),current.clone());tasks.spawn(async move{let _slot=slot;let result=if s.cfg.web.is_some(){web::tcp(sock,m,rx).await}else{tls_session(sock,s,m,e).await};if result.is_err(){tracing::debug!("TCP session ended");}});
         }
         }
     }

@@ -49,7 +49,7 @@
         "ca": {"$ref": "#/$defs/der"},
         "cert": {"$ref": "#/$defs/der"},
         "key": {"$ref": "#/$defs/der", "writeOnly": true},
-        "transport": {"enum": ["quic", "tcp", "auto"], "default": "quic"}
+        "transport": {"enum": ["quic", "tcp", "auto", "h2", "h3", "https"], "default": "quic"}
       }
     },
     "maxConnections": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 256},

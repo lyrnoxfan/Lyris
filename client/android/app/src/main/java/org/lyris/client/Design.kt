@@ -73,6 +73,9 @@ private val LocalChinese = staticCompositionLocalOf { false }
     "weak" -> t("弱网", "Weak network")
     "power" -> t("省电", "Power saving")
     "custom" -> t("自定义", "Custom")
+    "h2" -> "HTTP/2"
+    "h3" -> "HTTP/3"
+    "https" -> t("HTTPS 自动", "HTTPS auto")
     "quic" -> "QUIC"
     "tcp" -> "TCP"
     "core" -> t("内核无法启动，请检查配置和端口", "Check the configuration and ports")
@@ -80,6 +83,19 @@ private val LocalChinese = staticCompositionLocalOf { false }
     "guard_lock" -> t("上一次接管尚未退出，请检查残留进程", "Previous root session still owns the lock")
     "guard_core" -> t("独立内核启动失败，请检查权限与配置", "Detached core startup failed. Check permissions and configuration.")
     "guard_socket" -> t("无法创建双栈透明套接字", "Could not open dual-stack transparent sockets")
+    "guard_mangle4" -> t("无法读取 IPv4 mangle 规则，请检查 iptables", "Cannot read IPv4 mangle rules")
+    "guard_mangle6" -> t("无法读取 IPv6 mangle 规则，请检查 ip6tables", "Cannot read IPv6 mangle rules")
+    "guard_ip_rule" -> t("ip 无法读取策略规则", "Cannot read ip rule")
+    "guard_table" -> t("ip 无法读取路由表或找不到空闲表", "Cannot read or allocate a routing table")
+    "guard_mark" -> t("系统已占用可用的路由标记，请检查其他代理", "No free routing mark. Check other proxies")
+    "guard_conflict" -> t("检测到其他透明代理规则，请先停止它", "Another transparent proxy owns active rules")
+    "guard_tunnel" -> t("检测到活动的 VPN 或隧道接口", "An active tunnel or VPN was detected")
+    "guard_journal" -> t("Root 无法保存恢复记录，请检查目录权限", "Cannot save the Root recovery journal")
+    "guard_share" -> t("无法确认下游接口，请先开启系统网络共享或取消共享选择", "No matching downstream found. Start system tethering or clear sharing")
+    "guard_bpf" -> t("bpf2socks 检测失败，请检查 cgroup、BPF 文件系统和权限", "bpf2socks probe failed. Check cgroups, bpffs and permissions")
+    "guard_bridge" -> t("bpf2socks 桥接进程启动失败", "bpf2socks bridge failed to start")
+    "guard_link" -> t("无法获取网络接口列表", "Cannot read network interfaces")
+    "guard_check" -> t("路由安装后校验失败，已请求回滚", "Route verification failed. Rollback requested")
     "guard_policy" -> t("策略路由预检失败，请检查 VPN、其他代理或 ip 命令", "Policy preflight failed. Check VPNs, other proxies and ip support.")
     "guard_rules" -> t("TPROXY 规则安装失败，请检查 iptables 和 IPv6 支持", "TPROXY setup failed. Check iptables and IPv6 support.")
     "guard" -> t("检查 Root、VPN 冲突和双栈 TPROXY", "Check root access, VPN conflicts and dual-stack TPROXY")

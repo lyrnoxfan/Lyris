@@ -1,5 +1,7 @@
 # Linux 部署与运维
 
+[HTTPS 入口、注册开关、证书续期与 h2、h3、https 配置](https.md)
+
 [English](deploy.en.md) · [DNS](dns.md) · [路由](routing.md)
 
 以下步骤适用于自主管理的 Linux 服务器。系统服务和容器二选一，同一地址上的 TCP 与 UDP 端口不能重复占用。示例使用非特权端口 4433。仅向授权网络开放必要端口，保留默认的私网与元数据地址限制。用实际可达地址和证书名称替换 `proxy.example.org`。

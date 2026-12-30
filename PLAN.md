@@ -22,3 +22,10 @@
 - 在 RMX8899 上先验证紧急恢复，再核对 netd 标记、双卡、后台限制、自身 UID 防环、VPN 授权撤销和热点。Verify recovery first, then test netd marks, dual SIM, background limits, loop prevention, VPN revocation and tethering.
 - 增加非导出设备证书签发流程，持续跟踪依赖风险，开展长时间覆盖率引导的模糊测试。Design device-owned keys, monitor dependency advisories and run sustained coverage-guided fuzzing.
 - 在公开分发前解决许可清单、远端权限和签名密钥管理。Resolve license notices, repository access and owner-managed signing before public distribution.
+
+## 0.3.2
+
+- [x] Verify real website requests, connection binding implementation, H2/H3 forwarding, registration controls and staged installer.
+- [x] Test active versus inactive tunnel handling, Linux TPROXY recovery and TUN ingress.
+- [ ] Confirm KernelSU on RMX8899, bpf2socks recovery, downstream sharing and Doze on hardware.
+- [ ] Compare mobile QUIC with repeat measurements across real networks and check BBR fairness. Evaluate HTTP Datagrams separately.

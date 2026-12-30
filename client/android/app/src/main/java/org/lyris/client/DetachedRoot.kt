@@ -12,7 +12,20 @@ internal class RecoveryNeeded : Exception()
 internal class RootStartFailure(val code: String) : Exception()
 
 internal fun rootFailure(stage: String): String = when (stage) {
-    "guard_lock", "guard_core", "guard_socket", "guard_policy", "guard_rules", "recover" -> stage
+    "guard_lock", "guard_core", "guard_socket", "guard_policy", "guard_rules",
+    "guard_mangle4",
+    "guard_mangle6",
+    "guard_ip_rule",
+    "guard_table",
+    "guard_mark",
+    "guard_conflict",
+    "guard_tunnel",
+    "guard_journal",
+    "guard_share",
+    "guard_bpf",
+    "guard_bridge",
+    "guard_link",
+    "guard_check", "recover" -> stage
     else -> "guard"
 }
 

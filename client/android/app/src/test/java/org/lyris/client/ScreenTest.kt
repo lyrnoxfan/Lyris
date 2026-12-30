@@ -60,6 +60,7 @@ class ScreenTest {
 
     @Test fun firstRunNavigationAndLifecycle() {
         ui.waitUntil(30_000) { ui.onAllNodesWithText("Proxy nodes").fetchSemanticsNodes().isNotEmpty() }
+        ui.runOnIdle { assertTrue(checkNotNull(ViewModelProvider(ui.activity)[AppModel::class.java].config.value).vpn) }
         capture("home")
         ui.onNodeWithContentDescription("Add node").performClick()
         ui.onNodeWithText("Import from file").assertExists()
@@ -126,6 +127,18 @@ class ScreenTest {
         tab("设置")
         ui.onNodeWithText("性能预设").assertExists()
         capture("settings-zh-black")
+        ui.runOnIdle {
+            ViewModelProvider(ui.activity)[AppModel::class.java].config.value = Profile(root = true, language = "zh")
+        }
+        ui.onNodeWithText("Root 接管方式").performClick()
+        ui.onNodeWithText("bpf2socks").performClick()
+        ui.onNodeWithText("取消").performClick()
+        ui.onNodeWithText("网络共享").performClick()
+        for (name in listOf("Wi-Fi 热点", "USB 网络共享", "蓝牙网络共享", "以太网共享")) {
+            ui.onNodeWithText(name).performScrollTo().performClick()
+        }
+        ui.onNodeWithText("取消").performClick()
+        capture("settings-root")
         tab("节点")
         // Ephemeral UI fixtures use reserved example names and random invalid DER.
         // No networking, provisioning, simulated latency or stored key material.

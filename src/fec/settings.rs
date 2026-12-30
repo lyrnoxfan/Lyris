@@ -101,14 +101,19 @@ impl Settings {
             "custom parameters require the custom preset"
         );
         let c = match name.as_str() {
-            "auto" => Custom::default(),
+            "auto" => Custom {
+                cc: Congestion::Bbr,
+                window_mib: 24,
+                ..Default::default()
+            },
             "balanced" => Custom {
                 data_shards: 12,
                 max_extra_percent: 20,
                 ..Default::default()
             },
             "performance" => Custom {
-                window_mib: 16,
+                cc: Congestion::Bbr,
+                window_mib: 32,
                 datagram_buffer_kib: 512,
                 ..Default::default()
             },
@@ -143,7 +148,11 @@ impl Settings {
         let buffer = usize::from(self.datagram_buffer_kib) << 10;
         let interval = u64::from(self.keepalive_secs);
         t.receive_window(VarInt::from_u32(window))
-            .stream_receive_window(VarInt::from_u32(window / 2))
+            .stream_receive_window(VarInt::from_u32(if self.cc == Congestion::Bbr {
+                window
+            } else {
+                window / 2
+            }))
             .send_window(u64::from(window))
             .max_idle_timeout(Some(
                 VarInt::from_u32((interval.max(20) * 3000) as u32).into(),

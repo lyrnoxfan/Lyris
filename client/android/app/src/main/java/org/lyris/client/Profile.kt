@@ -26,8 +26,9 @@ import javax.net.ssl.HttpsURLConnection
 const val MAX_CONFIG = 1_048_576
 const val NODE_URI = "lyris://v1/"
 const val INVITE_URI = "lyris://enroll/"
+const val WEB_URI = "lyris://w/"
 const val SHORT_URI = "lyris://s/"
-fun isInvitation(text: String) = text.startsWith(INVITE_URI) || text.startsWith(SHORT_URI)
+fun isInvitation(text: String) = text.startsWith(INVITE_URI) || text.startsWith(SHORT_URI) || text.startsWith(WEB_URI)
 private const val KEY = "lyris.profiles.v1"
 val MODES = listOf("proxy", "rules", "mainland", "direct")
 val PRESETS = listOf("auto", "balanced", "performance", "latency", "weak", "power", "custom")
@@ -91,7 +92,7 @@ private fun nodeJson(raw: String): JSONObject {
     require(safeLabel(name) && name !in listOf("direct", "proxy", "block"))
     endpoint(j.getString("addr"))
     require(j.getString("server_name").matches(Regex("[0-9a-zA-Z.:_-]{1,253}")))
-    require(j.optString("transport", "quic") in setOf("quic", "tcp", "auto"))
+    require(j.optString("transport", "quic") in setOf("quic", "tcp", "auto", "h2", "h3", "https"))
     for (key in listOf("ca", "cert", "key")) {
         require(decode(j.getString(key)).size in 32..16384)
     }
@@ -146,9 +147,9 @@ fun parseNodes(raw: String): List<Node> {
 }
 
 fun invitationAddress(uri: String): String {
-    if (uri.startsWith(SHORT_URI)) {
+    if (uri.startsWith(SHORT_URI) || uri.startsWith(WEB_URI)) {
         require(uri.length <= 400)
-        val parts = uri.removePrefix(SHORT_URI).split('/')
+        val parts = uri.substring(SHORT_URI.length).split('/')
         require(parts.size == 3 && parts[0].length <= 260)
         endpoint(parts[0])
         require(parts[0].all { it in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._:[]" })
@@ -209,6 +210,9 @@ internal fun hasRetiredConditions(value: Any): Boolean = when (value) {
     else -> false
 }
 
+internal val networkModes = listOf("vpn_mode", "root_mode", "local_mode")
+internal val sharingKinds = listOf("wifi", "usb", "bluetooth", "ethernet")
+
 data class Profile(
     val nodes: List<Node> = emptyList(),
     val mode: String = "proxy",
@@ -231,9 +235,12 @@ data class Profile(
     val limits: Int = 256,
     val chains: List<NodeChain> = emptyList(),
     val activeChain: String? = null,
+    val bpf: Boolean = false,
+    val sharing: Set<String> = emptySet(),
 ) {
     init {
         require(!(root && vpn))
+        require(sharing.all { it in sharingKinds } && (!bpf || sharing.isEmpty()))
         require(mode in MODES && preset in PRESETS)
         require(nodes.size <= 128 && nodes.distinctBy { it.name }.size == nodes.size)
         require(chains.size <= 64 && chains.distinctBy { it.name }.size == chains.size)
@@ -253,6 +260,18 @@ data class Profile(
         if (dns.isNotBlank()) JSONObject(boundedJson(dns))
         if (custom.isNotBlank()) JSONObject(boundedJson(custom))
         JSONObject(boundedJson(upstreams))
+    }
+
+    val rootDriver get() = if (bpf) "bpf2socks" else "TPROXY"
+
+    internal fun guardArgs(): List<String> = buildList {
+        require(root && !vpn && !reviewRequired)
+        if (lan) add("--lan")
+        if (bpf) add("--bpf2socks")
+        if (sharing.isNotEmpty()) {
+            add("--share")
+            add(sharingKinds.filter { it in sharing }.joinToString(","))
+        }
     }
 
     val chain get() = activeChain?.let { selected -> chains.single { it.name == selected } }
@@ -315,7 +334,7 @@ data class Profile(
     }
 
     internal fun canApplyToRoot(next: Profile) = root && next.root && !next.reviewRequired &&
-        lan == next.lan && limits == next.limits && localPort == next.localPort && dnsPort == next.dnsPort
+        bpf == next.bpf && sharing == next.sharing && lan == next.lan && limits == next.limits && localPort == next.localPort && dnsPort == next.dnsPort
 
     fun runtime(dir: File): String {
         require(!reviewRequired)
@@ -339,6 +358,7 @@ data class Profile(
     fun serialize(): ByteArray = JSONObject()
         .put("v", 1).put("mode", mode).put("preset", preset).put("root", root).put("vpn", vpn)
         .put("lan", lan).put("reviewRequired", reviewRequired)
+        .put("bpf", bpf).put("sharing", JSONArray(sharing.toList()))
         .put("rules", rules).put("dns", dns).put("custom", custom).put("upstreams", upstreams)
         .put("theme", theme).put("accent", accent).put("language", language)
         .put("startOnBoot", startOnBoot).put("subscription", subscription)
@@ -371,6 +391,11 @@ data class Profile(
                 },
                 mode = j.getString("mode"), preset = j.getString("preset"), root = !restricted && j.getBoolean("root"), vpn = !restricted && j.optBoolean("vpn", false),
                 lan = j.getBoolean("lan"), reviewRequired = restricted,
+                bpf = !restricted && j.optBoolean("bpf"),
+                sharing = if (restricted || !j.has("sharing")) emptySet() else j.getJSONArray("sharing").let { a ->
+                    require(a.length() <= sharingKinds.size)
+                    List(a.length()) { a.getString(it) }.toSet()
+                },
                 rules = j.getString("rules"), dns = j.getString("dns"), custom = j.getString("custom"),
                 upstreams = j.getString("upstreams"), theme = j.getString("theme"),
                 accent = j.getString("accent"), language = j.getString("language"),
@@ -417,7 +442,7 @@ object Vault {
     @Synchronized
     fun load(ctx: Context): Profile {
         val f = file(ctx)
-        if (!f.baseFile.exists() && !File(f.baseFile.path + ".bak").exists()) return Profile()
+        if (!f.baseFile.exists() && !File(f.baseFile.path + ".bak").exists()) return Profile(vpn = true)
         return open(key(false), f.openRead().use { it.bounded(MAX_CONFIG + 28) })
     }
 
@@ -454,6 +479,6 @@ object Vault {
         require(raw.size in 49..MAX_CONFIG + 48 && raw.copyOf(4).contentEquals("LYR1".toByteArray()))
         val profile = open(derive(password, raw.copyOfRange(4, 20)), raw.copyOfRange(20, raw.size))
         // A restored file never opts the receiving phone into privilege or persistence.
-        return profile.copy(root = false, vpn = false, startOnBoot = false)
+        return profile.copy(root = false, vpn = false, startOnBoot = false, bpf = false, sharing = emptySet())
     }
 }

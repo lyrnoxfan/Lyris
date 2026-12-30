@@ -29,10 +29,20 @@ digest=$(lyris_hash "$src")
 if [ -n "${LYRIS_SHA256:-}" ]; then
     [ "$LYRIS_SHA256" = "$digest" ] || lyris_fail "Binary SHA-256 mismatch"
 fi
-unit_digest=$(lyris_hash "$unit")
 mkdir -p -- "$state"
 exec 9<"$state"
 flock -x 9
+# Only the HTTPS installer requests a privileged port. Track the rendered
+# service by its own digest so update and uninstall still protect local edits.
+rendered=
+if [ -f "$state/authority/https-domain" ]; then
+    rendered=$(mktemp "$state/unit.XXXXXXXX")
+    trap 'rm -f -- "$rendered"' EXIT
+    sed -e 's/^AmbientCapabilities=$/AmbientCapabilities=CAP_NET_BIND_SERVICE/' \
+        -e 's/^CapabilityBoundingSet=$/CapabilityBoundingSet=CAP_NET_BIND_SERVICE/' "$unit" > "$rendered"
+    unit=$rendered
+fi
+unit_digest=$(lyris_hash "$unit")
 old_bin=
 old_unit=
 if [ -f "$state/installed" ]; then
@@ -62,7 +72,7 @@ for d in "$root/usr/local/bin" "$root/etc/systemd/system"; do
     if [ ! -d "$d" ]; then install -d -m 0755 "$d"; fi
 done
 tmp=
-lyris_cleanup() { if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi; }
+lyris_cleanup() { if [ -n "$rendered" ]; then rm -f -- "$rendered"; fi; if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi; }
 trap lyris_cleanup EXIT
 trap 'exit 1' HUP INT TERM
 lyris_publish() {

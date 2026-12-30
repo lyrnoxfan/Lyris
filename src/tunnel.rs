@@ -25,6 +25,33 @@ use tokio::{
 pub const SETUP: Duration = Duration::from_secs(10);
 pub const IDLE: Duration = Duration::from_secs(120);
 
+// The receive queue of one UDP socket serves every stream. Ask for headroom
+// on both ends, without changing global limits or requiring elevated privileges.
+fn socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let sock = std::net::UdpSocket::bind(addr)?;
+    sock.set_nonblocking(true)?;
+    let fd = socket2::SockRef::from(&sock);
+    const GOAL: usize = 4 * 1024 * 1024;
+    if fd.recv_buffer_size().is_ok_and(|n| n < GOAL) {
+        let _ = fd.set_recv_buffer_size(GOAL);
+    }
+    if fd.send_buffer_size().is_ok_and(|n| n < GOAL) {
+        let _ = fd.set_send_buffer_size(GOAL);
+    }
+    Ok(sock)
+}
+pub fn endpoint(
+    addr: SocketAddr,
+    config: Option<quinn::ServerConfig>,
+) -> std::io::Result<Endpoint> {
+    Endpoint::new(
+        Default::default(),
+        config,
+        socket(addr)?,
+        Arc::new(quinn::TokioRuntime),
+    )
+}
+
 pub fn check_protocol(c: &Connection) -> Result<()> {
     let handshake = c
         .handshake_data()
@@ -120,6 +147,10 @@ impl Mux {
                         let total=now.sent_packets.saturating_sub(last.sent_packets);
                         let lost=now.lost_packets.saturating_sub(last.lost_packets);
                         stats.lost_packets.fetch_add(lost,Relaxed);
+                        stats.quic_sent.fetch_add(total,Relaxed);
+                        stats.quic_cwnd.store(now.cwnd,Relaxed);
+                        stats.quic_mtu.store(u64::from(now.current_mtu),Relaxed);
+                        stats.quic_min_rtt.store(now.min_rtt.as_millis() as u64,Relaxed);
                         let ms=now.rtt.as_millis() as u64;
                         stats.rtt_ms.store(ms,Relaxed);
                         if total>0 {
@@ -308,6 +339,7 @@ impl Packet {
 }
 
 pub struct Peer {
+    web: crate::web::Pool,
     pub node: Node,
     settings: Settings,
     stats: Arc<Stats>,
@@ -318,12 +350,14 @@ pub struct Peer {
 impl Peer {
     pub fn new(node: Node, settings: Settings, stats: Arc<Stats>) -> Result<Self> {
         ensure!(
-            matches!(node.transport.as_str(), "tcp" | "quic" | "auto"),
+            crate::web::selected(&node)
+                || matches!(node.transport.as_str(), "tcp" | "quic" | "auto"),
             "unsupported transport"
         );
         ServerName::try_from(node.server_name.clone())?;
         let tls = identity::client_tls(&node.ca, Some(&node))?;
         Ok(Self {
+            web: Default::default(),
             node,
             settings,
             stats,
@@ -332,10 +366,10 @@ impl Peer {
             tls: Arc::new(tls),
         })
     }
-    async fn connect(&self) -> Result<Arc<Mux>> {
+    async fn connect(&self, request: Option<&Request>) -> Result<(Arc<Mux>, Option<Stream>)> {
         let mut lock = self.conn.lock().await;
         if let Some(c) = lock.as_ref().filter(|m| m.conn.close_reason().is_none()) {
-            return Ok(c.clone());
+            return Ok((c.clone(), None));
         }
         // Coalesce concurrent UDP black-hole probes. Authentication and
         // protocol errors never select the compatibility transport.
@@ -357,13 +391,14 @@ impl Peer {
             .take(4)
             .collect::<Vec<_>>();
         for addr in addrs {
-            let Ok(mut ep) = Endpoint::client(
+            let Ok(mut ep) = endpoint(
                 if addr.is_ipv4() {
                     "0.0.0.0:0"
                 } else {
                     "[::]:0"
                 }
                 .parse()?,
+                None,
             ) else {
                 continue;
             };
@@ -386,20 +421,34 @@ impl Peer {
             check_protocol(&conn)?;
             let mux = Mux::new(conn, self.settings.clone(), self.stats.clone(), Some(ep));
             let mut h = mux.stream().await?;
-            let hello = wire::request(
+            // Stream zero is always HELLO. After 1-RTT TLS authentication,
+            // enqueue the first operation on stream four before waiting for
+            // HELLO. The server validates HELLO before accepting stream four.
+            // No application bytes or 0-RTT credentials are sent here.
+            wire::send(
                 &mut h,
-                Request::Hello {
+                &Request::Hello {
                     version: 1,
                     datagram: true,
                 },
             )
             .await?;
-            ensure!(hello.datagram, "missing datagram support");
+            let pending = if let Some(req) = request {
+                let mut first = mux.stream().await?;
+                wire::send(&mut first, req).await?;
+                Some(first)
+            } else {
+                None
+            };
+            ensure!(
+                wire::reply(&mut h).await?.datagram,
+                "missing datagram support"
+            );
             self.stats
                 .rtt_ms
                 .store(mux.conn.rtt().as_millis() as u64, Relaxed);
             *lock = Some(mux.clone());
-            return Ok(mux);
+            return Ok((mux, pending));
         }
         if self.node.transport == "auto" {
             *self.retry_after.lock().unwrap() =
@@ -408,6 +457,7 @@ impl Peer {
         Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "QUIC path unavailable").into())
     }
     pub async fn changed(&self) {
+        self.web.clear().await;
         let mut lock = self.conn.lock().await;
         *self.retry_after.lock().unwrap() = None;
         if let Some(c) = lock.as_ref() {
@@ -417,8 +467,7 @@ impl Peer {
                 "[::]:0"
             };
             if let Some(ep) = &c._endpoint
-                && let Ok(socket) = std::net::UdpSocket::bind(addr)
-                && socket.set_nonblocking(true).is_ok()
+                && let Ok(socket) = socket(addr.parse().expect("static wildcard"))
                 && ep.rebind(socket).is_ok()
                 && matches!(
                     timeout(Duration::from_secs(3), async {
@@ -443,9 +492,26 @@ impl Peer {
         }
     }
     async fn open(&self, request: Option<Request>) -> Result<(Stream, Option<Arc<Mux>>)> {
+        if crate::web::selected(&self.node) {
+            return Ok((
+                self.web
+                    .open(
+                        &self.node,
+                        &self.settings,
+                        self.tls.clone(),
+                        request.context("web flow")?,
+                    )
+                    .await?,
+                None,
+            ));
+        }
         if self.node.transport != "tcp" {
-            match self.connect().await {
-                Ok(m) => {
+            match self.connect(request.as_ref()).await {
+                Ok((m, Some(mut first))) => {
+                    wire::reply(&mut first).await?;
+                    return Ok((first, Some(m)));
+                }
+                Ok((m, None)) => {
                     let mut stream = m.stream().await?;
                     if let Some(req) = request {
                         wire::request(&mut stream, req).await?;
@@ -467,6 +533,10 @@ impl Peer {
         Ok((self.wrap(Box::new(tcp), request).await?, None))
     }
     async fn wrap(&self, tcp: Stream, request: Option<Request>) -> Result<Stream> {
+        ensure!(
+            !crate::web::selected(&self.node),
+            "web transport supported only as chain entry"
+        );
         let tls = tokio_rustls::TlsConnector::from(self.tls.clone())
             .connect(ServerName::try_from(self.node.server_name.clone())?, tcp)
             .await?;
@@ -495,6 +565,12 @@ impl Peer {
         Ok(s)
     }
     pub async fn probe(&self) -> Result<()> {
+        if crate::web::selected(&self.node) {
+            return self
+                .web
+                .probe(&self.node, &self.settings, self.tls.clone())
+                .await;
+        }
         let _ = self.open(None).await?;
         Ok(())
     }
@@ -536,6 +612,10 @@ impl Chain {
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!((2..=4).contains(&hops.len()), "invalid chain length");
+        ensure!(
+            !hops.iter().skip(1).any(|p| crate::web::selected(&p.node)),
+            "web requires chain entry"
+        );
         Ok(Self {
             hops,
             label: names.join(" → "),
@@ -591,37 +671,43 @@ impl Chain {
     }
 }
 pub async fn enroll(uri: &str) -> Result<Node> {
-    let (addr, host, token, tls, pin, expected_name) = if uri.starts_with(crate::compact::PREFIX) {
-        let link = crate::compact::Link::parse(uri)?;
-        let tls = link.tls()?;
-        (
-            link.address.to_owned(),
-            link.host,
-            link.token.to_owned(),
-            tls,
-            link.pin.to_owned(),
-            None,
-        )
+    let (addr, host, token, tls, pin, expected_name) =
+        if uri.starts_with(crate::compact::PREFIX) || uri.starts_with("lyris://w/") {
+            let link = crate::compact::Link::parse(uri)?;
+            let tls = link.tls()?;
+            (
+                link.address.to_owned(),
+                link.host,
+                link.token.to_owned(),
+                tls,
+                link.pin.to_owned(),
+                None,
+            )
+        } else {
+            let invite: identity::Invite = serde_json::from_slice(&identity::decode(
+                uri.strip_prefix("lyris://enroll/")
+                    .context("invalid invite")?,
+            )?)?;
+            let tls = identity::client_tls(&invite.ca, None)?;
+            let pin = identity::digest(identity::decode(&invite.ca)?);
+            (
+                invite.addr,
+                invite.server_name,
+                invite.token,
+                tls,
+                pin,
+                Some(invite.name),
+            )
+        };
+    let socket: Stream = if uri.starts_with("lyris://w/") {
+        crate::web::registration(&addr, &host, &token).await?
     } else {
-        let invite: identity::Invite = serde_json::from_slice(&identity::decode(
-            uri.strip_prefix("lyris://enroll/")
-                .context("invalid invite")?,
-        )?)?;
-        let tls = identity::client_tls(&invite.ca, None)?;
-        let pin = identity::digest(identity::decode(&invite.ca)?);
-        (
-            invite.addr,
-            invite.server_name,
-            invite.token,
-            tls,
-            pin,
-            Some(invite.name),
-        )
+        let tcp = TcpStream::connect(&addr).await?;
+        tcp.set_nodelay(true)?;
+        Box::new(tcp)
     };
-    let tcp = TcpStream::connect(&addr).await?;
-    tcp.set_nodelay(true)?;
     let mut conn = tokio_rustls::TlsConnector::from(Arc::new(tls))
-        .connect(ServerName::try_from(host.clone())?, tcp)
+        .connect(ServerName::try_from(host.clone())?, socket)
         .await?;
     ensure!(
         conn.get_ref().1.alpn_protocol() == Some(identity::ENROLL),
@@ -637,5 +723,9 @@ pub async fn enroll(uri: &str) -> Result<Node> {
         "enrollment mismatch"
     );
     identity::client_tls(&n.ca, Some(&n))?;
+    let mut n = n;
+    if uri.starts_with("lyris://w/") {
+        n.transport = "h2".into();
+    }
     Ok(n)
 }

@@ -1,3 +1,11 @@
+# 0.3.2 验证记录 · Verification record
+
+- `cargo test --locked` 常规套件 56 项通过，3 项隔离或专项测试默认跳过。另用 `scripts/test-tproxy.sh` 在独立网络命名空间通过透明接管测试。Rustfmt、Clippy 严格检查通过。Cargo audit 本次锁文件无已知漏洞报告，不覆盖 Android 平台与独立 C 程序。
+- `tests/web.py` 使用临时证书和本机服务。curl 独立验证 HTTP/2、HTTP/3 首页 200 及三种未授权 POST 的 404。验证不受信任的证书、一次性导入、注册关闭与重载、设备撤销，三种传输选择均通过并发 TCP 数据校验和 UDP 报文回显。`tests/quick_install.py` 测试真实安装包、伪终端、域名错配、密钥错配、续期、卸载和重装，未改宿主服务。
+- `tests/daemon.py` 在无外网的隔离容器中验证守护进程、原地更新、崩溃清理、休眠隧道和活跃隧道冲突。`tests/vpn.py` 分别用 TCP 和 QUIC 验证 TUN、双栈 DNS、首次 TLS、重置和清理。独立 Python QUIC 客户端完成双向认证、并行流、UDP 及纠删恢复。
+- `tests/quic_path.py --rtt 280 --loss 3 --kib 768` 使用可复现的延迟和随机丢包中继，记录建连、首字节、首字节后吞吐及实际丢包数。在 v0.3.1 本地对照中，默认配置一次为 0.34 Mbps，同版手动 BBR 加大窗口一次为 3.14 Mbps。该实验同时改变拥塞控制和窗口，短传输包含慢启动，不能单独归因，也不能预测真实线路。
+- No handset, mobile carrier, public CA deployment or DPI resistance assessment. Tethering and bpf2socks remain experimental. Local tests cover isolated Linux interception, enrollment, real H2/H3 streams, DNS, TUN, key mismatches, revocation and recovery. Host UI rendering cannot validate a specific device.
+
 # 0.3.1 验证记录 · Verification record
 
 - 安装脚本在伪终端的本地 IPv4 样例中输出 113 字节的短链接。旧完整配置约 1950 字节。脚本支持刷新、更新和保留原凭据。验证错误签发者指纹、错误主机、重复兑换和撤销后认证失败。

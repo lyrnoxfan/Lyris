@@ -197,7 +197,8 @@ private fun duration(s: Long) =
         "logs" -> Logs(model, dismiss)
         "restore", "backup" -> BackupPanel(model, sheet == "restore", dismiss)
         "preset", "appearance", "limits", "rules", "upstreams" -> Editor(sheet, p, model, dismiss)
-        "root" -> Panel("Root · TPROXY", dismiss, t("启用", "Enable"), {
+        "driver", "sharing" -> RootOptions(sheet, p, model, state, dismiss)
+        "root" -> Panel("Root · ${p.rootDriver}", dismiss, t("启用", "Enable"), {
             model.save(completed = dismiss) { it.copy(root = true, vpn = false) }
         }) {
             Hint(t("启动时会请求 KernelSU 权限。守护进程独立接管 IPv4、IPv6 的 TCP、UDP 和 DNS。退出应用后仍会运行，请回到首页或使用磁贴停止。",
@@ -273,7 +274,7 @@ private fun duration(s: Long) =
                     ) {
                         StatusDot(dotColor, active = running || state.problem.isNotBlank(), size = 7.dp)
                         Spacer(Modifier.width(5.dp))
-                        Text(if (p.root) "Root · TPROXY" else if (p.vpn) "VPN" else t("本地代理", "Local proxy"),
+                        Text(if (p.root) "Root · ${p.rootDriver}" else if (p.vpn) "VPN" else t("本地代理", "Local proxy"),
                             fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
                     }
                     Spacer(Modifier.weight(1f))

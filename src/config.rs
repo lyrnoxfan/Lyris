@@ -186,7 +186,27 @@ impl Client {
 }
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
+pub struct Web {
+    pub domain: String,
+    pub chain: String,
+    pub private_key: String,
+    pub index: String,
+}
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Registration {
+    Off,
+    #[default]
+    Window,
+    Open,
+}
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Server {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<Web>,
+    #[serde(default)]
+    pub registration: Registration,
     pub listen: String,
     pub ca: String,
     pub cert: String,

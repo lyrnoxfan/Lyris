@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.3.2 支持可选自有域名 HTTPS、HTTP/2 和 HTTP/3、VPN 首选、Root 错误细分、实验性 bpf2socks 与 TPROXY 共享。参见 docs/https.md 和 TEST_REPORT.md。真机验证尚未完成。
 - 0.3.1 增加短链接与 TCP 默认值，保留每节点传输选择。Root 启动有明确就绪反馈，兼容配置走私有套接字热更新。设备实测仍需 RMX8899 与 KernelSU，请勿将隔离容器或 Linux TUN 成绩视为手机实测。
 - v0.3.0 将正式 APK、对应的 Android 内核、双架构 Linux 安装包、在线与单文件安装器一起发布。首次安装默认在终端显示 phone 节点，支持 node、invite、revoke。下次发版同步调整 Cargo 版本、Android 版本、lyris.sh 的固定标签与 README 的 APK 链接。
 - 仓库 `lyrnoxfan/Lyris` 的 `main` 保留 0.1.0 历史和发布标签。签发目录、签名密钥与备份均不得放进仓库。提交身份仅用本仓库的 `lyrnoxfan <114891841+lyrnoxfan@users.noreply.github.com>`。

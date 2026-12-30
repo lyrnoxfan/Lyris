@@ -196,6 +196,9 @@ def main():
     # shutdown even after the APK process is gone.
     pid, parent = start()
     run("ip", "link", "add", "tun-test", "type", "veth", "peer", "name", "test3")
+    time.sleep(0.5)
+    assert CONTROL.exists(), "dormant tunnel should be harmless"
+    run("ip", "link", "set", "tun-test", "up")
     wait(lambda: not CONTROL.exists())
     run("ip", "link", "del", "tun-test")
     cleanup()

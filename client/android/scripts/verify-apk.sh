@@ -14,6 +14,8 @@ manifest=$("$tools/aapt2" dump xmltree "$apk" --file AndroidManifest.xml)
 [[ $manifest == *android.permission.BIND_VPN_SERVICE* && $manifest == *android.net.VpnService* ]]
 [[ $manifest != *android.permission.QUERY_ALL_PACKAGES* && $manifest != *'E: queries'* ]]
 unzip -p "$apk" lib/arm64-v8a/liblyris.so | cmp "$binary" -
+unzip -p "$apk" lib/arm64-v8a/libbpf2socks.so | cmp build/bridge/libbpf2socks.so -
+unzip -p "$apk" assets/bpf2socks-source.tar.gz | cmp build/bridge/bpf2socks-source.tar.gz -
 python3 - "$apk" <<'PY'
 import struct
 from pathlib import Path

@@ -74,7 +74,7 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    for (option in listOf("local_mode", "root_mode", "vpn_mode")) {
+                    for (option in networkModes) {
                         val active = mode == option
                         Box(
                             Modifier.weight(1f).heightIn(min = 38.dp).clip(CircleShape)
@@ -99,10 +99,20 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                     }
                 }
                 Hint(when {
-                    p.root -> t("Root · TPROXY，退出应用后独立运行", "Root · TPROXY continues after closing the app")
+                    p.root -> t("Root · ${p.rootDriver}，退出应用后独立运行", "Root · ${p.rootDriver} stays active after closing the app")
                     p.vpn -> t("启动时请求 VPN 权限，关闭其他 VPN 后使用", "Requests VPN permission on start. Disconnect other VPNs first.")
                     else -> t("本地代理不会修改系统网络", "Local mode leaves system networking unchanged")
                 })
+            }
+            if (p.root) {
+                InsetDivider(start = 15.dp)
+                Option(Icons.Rounded.Tune, t("Root 接管方式", "Root driver"), p.rootDriver, inCard = true) { show("driver") }
+                if (!p.bpf) {
+                    InsetDivider()
+                    Option(Icons.Rounded.Lan, t("网络共享", "Tethering"),
+                        if (p.sharing.isEmpty()) t("关闭", "Off") else t("已选 ${p.sharing.size} 项", "${p.sharing.size} selected"),
+                        inCard = true) { show("sharing") }
+                }
             }
             InsetDivider(start = 15.dp)
             Option(Ink.speed, t("性能预设", "Performance profile"), label(p.preset), inCard = true) { show("preset") }
@@ -242,9 +252,9 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
             "preset" -> {
                 Choices(PRESETS, preset) { preset = it }
                 Hint(when (preset) {
-                    "auto" -> t("CUBIC · 自适应 FEC · 8 MiB 窗口", "CUBIC · Adaptive FEC · 8 MiB window")
+                    "auto" -> t("BBR（实验性）· 自适应 FEC · 24 MiB 窗口", "BBR (experimental) · Adaptive FEC · 24 MiB window")
                     "balanced" -> t("CUBIC · 冗余预算 20%", "CUBIC · 20% repair budget")
-                    "performance" -> t("CUBIC · 16 MiB 窗口", "CUBIC · 16 MiB window")
+                    "performance" -> t("BBR（实验性）· 32 MiB 窗口", "BBR (experimental) · 32 MiB window")
                     "latency" -> t("CUBIC · 每组 4 个数据分片", "CUBIC · Four data shards per group")
                     "weak" -> t("CUBIC · 冗余预算 50%", "CUBIC · 50% repair budget")
                     "power" -> t("关闭 FEC 和保活", "FEC and keepalive disabled")
@@ -290,6 +300,41 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                 JsonField(text, { text = it }, "JSON")
                 if (!valid) Hint(t("请输入有效的规则 JSON 数组，且每项须含非空 outbound。",
                     "Enter a valid JSON array where every rule has a non-empty outbound."), true)
+            }
+        }
+    }
+}
+
+@Composable internal fun RootOptions(sheet: String, p: Profile, model: AppModel, state: EngineState, dismiss: () -> Unit) {
+    var bpf by remember(p.bpf) { mutableStateOf(p.bpf) }
+    var sharing by remember(p.sharing) { mutableStateOf(p.sharing) }
+    val driver = sheet == "driver"
+    val editable = p.root && !state.running && !state.busy
+    Panel(if (driver) t("Root 接管方式", "Root driver") else t("网络共享", "Tethering"), dismiss,
+        enabled = editable, onApply = {
+            model.save(completed = dismiss) {
+                it.copy(bpf = bpf, sharing = if (bpf) emptySet() else sharing)
+            }
+        }) {
+        if (!editable) Hint(t("请先停止代理再更改接管设置。", "Stop the proxy before changing interception."), true)
+        if (driver) {
+            Choices(listOf("TPROXY", "bpf2socks"), if (bpf) "bpf2socks" else "TPROXY", caption = { it }) {
+                bpf = it == "bpf2socks"
+            }
+            Hint(if (bpf) t("实验性。需要系统允许 eBPF 和 cgroup 挂载。保存后关闭网络共享，检测失败时不会自动切换模式。",
+                "Experimental. Requires eBPF and cgroups. Saving disables tethering. A failed probe stops setup.")
+            else t("通过策略路由接管本机 TCP 和 UDP，也可为共享设备代理。", "Use policy routing for local and tethered TCP and UDP."))
+        } else {
+            Hint(t("请先打开系统共享，再启动代理。只接管已识别的下游接口。共享设备会使用你的节点流量。",
+                "Enable system tethering before starting. Only confirmed downstream interfaces use your data plan."))
+            val names = listOf(t("Wi-Fi 热点", "Wi-Fi hotspot"), t("USB 网络共享", "USB tethering"),
+                t("蓝牙网络共享", "Bluetooth tethering"), t("以太网共享", "Ethernet tethering"))
+            val patterns = listOf("wlan+ · ap+ · softap+", "rndis+ · usb+ · ncm+", "bnep+ · bt-pan+", "eth+")
+            val icons = listOf(Icons.Rounded.Wifi, Icons.Rounded.Usb, Icons.Rounded.Bluetooth, Icons.Rounded.Lan)
+            sharingKinds.forEachIndexed { index, kind ->
+                Toggle(icons[index], names[index], patterns[index], kind in sharing) {
+                    sharing = if (it) sharing + kind else sharing - kind
+                }
             }
         }
     }

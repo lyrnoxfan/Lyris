@@ -9,6 +9,20 @@ import java.security.SecureRandom
 import java.util.Base64
 
 class ProfileTest {
+    @Test fun rootBridgeAndSharingHaveDisjointArguments() {
+        assertEquals(listOf("vpn_mode", "root_mode", "local_mode"), networkModes)
+        val p = Profile(root = true, sharing = setOf("ethernet", "wifi"))
+        assertEquals(listOf("--lan", "--share", "wifi,ethernet"), Profile.deserialize(p.serialize()).guardArgs())
+        val b = p.copy(bpf = true, sharing = emptySet())
+        assertEquals(listOf("--lan", "--bpf2socks"), Profile.deserialize(b.serialize()).guardArgs())
+        assertFalse(p.canApplyToRoot(b))
+        assertFalse(p.canApplyToRoot(p.copy(sharing = emptySet())))
+        assertTrue(runCatching { p.copy(bpf = true) }.isFailure)
+        assertTrue(runCatching { p.copy(sharing = setOf("wlan+")) }.isFailure)
+        assertFalse(Profile.deserialize(Profile(vpn = false).serialize()).vpn)
+        assertEquals("guard_mark", rootFailure("guard_mark"))
+    }
+
     @Test fun rootUpdatesKeepTheExistingLeaseOnlyWhenCompatible() {
         val root = Profile(root = true)
         assertTrue(root.canApplyToRoot(root.copy(mode = "mainland", preset = "latency")))
@@ -20,6 +34,10 @@ class ProfileTest {
     @Test fun compactImportOnlyPreviewsValidatedHosts() {
         val token = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32))
         val path = "/$token/$token"
+        val web = WEB_URI + "proxy.example.org:443" + path
+        assertTrue(isInvitation(web))
+        assertEquals("proxy.example.org:443", invitationAddress(web))
+        assertTrue(runCatching { invitationAddress(web + "?token") }.isFailure)
         for (addr in listOf("127.0.0.1:4433", "[2001:db8::1]:4433", "proxy.example.org:4433")) {
             val uri = SHORT_URI + addr + path
             assertTrue(isInvitation(uri))

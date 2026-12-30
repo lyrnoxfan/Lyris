@@ -25,17 +25,34 @@ struct Plan {
     include: Vec<u32>,
     exclude: Vec<u32>,
     lan: bool,
+    #[serde(default)]
+    downstream: Vec<String>,
+    #[serde(default)]
+    bpf: bool,
 }
 pub(super) struct Lease {
     _lock: File,
     plan: Plan,
 }
 impl Lease {
+    pub(super) fn sharing(&self) -> bool {
+        !self.plan.downstream.is_empty()
+    }
+    pub(super) fn check_sharing(&self) -> Result<()> {
+        if self.sharing() {
+            let state = tethering()?;
+            ensure!(
+                self.plan.downstream.iter().all(|dev| state.contains(dev)),
+                "sharing stopped"
+            );
+        }
+        Ok(())
+    }
     pub(super) fn tag(&self) -> u32 {
         self.plan.tag
     }
 }
-fn root() -> PathBuf {
+pub(super) fn root() -> PathBuf {
     #[cfg(test)]
     if let Some(dir) = std::env::var_os("LYRIS_TEST_STATE") {
         return PathBuf::from(dir);
@@ -176,15 +193,12 @@ fn tunnel_conflict(line: &str) -> bool {
         return false;
     };
     let name = name.split('@').next().unwrap_or_default();
-    // Linux can expose its dormant IP-in-IP fallback device even when
-    // no VPN exists. Do not confuse it with a live tun0 or WireGuard.
-    if name == "tunl0"
-        && flags.contains("state DOWN")
-        && !flags.split(['<', '>', ',']).any(|f| f == "UP")
-    {
-        return false;
-    }
-    name.starts_with("tun") || name.starts_with("wg")
+    // Android kernels may report dormant tunl0 or fallback devices as
+    // UNKNOWN instead of DOWN. The administrative IFF_UP flag is authoritative.
+    let up = flags
+        .split_once('>')
+        .is_none_or(|(set, _)| set.trim_start_matches('<').split(',').any(|f| f == "UP"));
+    up && (name.starts_with("tun") || name.starts_with("wg"))
 }
 
 pub(super) fn check_tunnel() -> Result<()> {
@@ -194,7 +208,103 @@ pub(super) fn check_tunnel() -> Result<()> {
     );
     Ok(())
 }
+
+fn kind(dev: &str) -> Option<&'static str> {
+    if dev.is_empty()
+        || dev.len() > 15
+        || !dev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    [
+        ("wifi", &["wlan", "ap", "softap"][..]),
+        ("usb", &["rndis", "usb", "ncm"]),
+        ("bluetooth", &["bnep", "bt-pan"]),
+        ("ethernet", &["eth"]),
+    ]
+    .into_iter()
+    .find(|(_, prefixes)| prefixes.iter().any(|prefix| dev.starts_with(prefix)))
+    .map(|(kind, _)| kind)
+}
+
+// Only the current-state block is authoritative. Ignore historical state
+// transitions, upstream Wi-Fi and local-only hotspots. Never pass dump text to a shell.
+fn tethered(snapshot: &str) -> Vec<String> {
+    let mut devices = Vec::new();
+    let mut current = false;
+    for line in snapshot.lines().map(str::trim) {
+        if line == "Tether state:" {
+            current = true;
+            continue;
+        }
+        if !current || line.is_empty() {
+            continue;
+        }
+        let Some((name, status)) = line.split_once(" - ") else {
+            break;
+        };
+        if kind(name).is_some()
+            && status == "TetheredState - lastError = 0"
+            && !devices.iter().any(|n| n == name)
+        {
+            devices.push(name.to_owned());
+        }
+    }
+    devices
+}
+fn tethering() -> Result<Vec<String>> {
+    ensure!(cfg!(target_os = "android"), "Android tethering required");
+    Ok(tethered(&tool("dumpsys", "-t 2 tethering")?))
+}
+
+fn mark_value(v: &str) -> Option<u32> {
+    if let Some(hex) = v.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        v.parse().ok()
+    }
+}
+fn occupied_marks(inventory: &str) -> Result<u32> {
+    let mut occupied = 0;
+    // A netd --and-mark is a keep mask. Counting preserved bits as
+    // allocated, or treating every hex constant as a mark, exhausts the pool.
+    for line in inventory.lines() {
+        let mut words = line.split_ascii_whitespace();
+        while let Some(op) = words.next() {
+            if !matches!(
+                op,
+                "fwmark"
+                    | "--mark"
+                    | "--set-mark"
+                    | "--set-xmark"
+                    | "--tproxy-mark"
+                    | "--and-mark"
+                    | "--or-mark"
+                    | "--xor-mark"
+                    | "--nfmask"
+            ) {
+                continue;
+            }
+            let spec = words.next().context("missing mark")?;
+            let (value, mask) = spec
+                .split_once('/')
+                .map_or((spec, None), |(v, m)| (v, Some(m)));
+            let value = mark_value(value).context("unknown mark")?;
+            occupied |= match (op, mask) {
+                ("--and-mark", None) => !value,
+                (_, Some(mask)) => value | mark_value(mask).context("unknown mask")?,
+                _ => value,
+            };
+        }
+    }
+    Ok(occupied)
+}
+
 pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> {
+    use super::daemon::stage;
+    stage(b'L')?;
     let file = lock(opt.uid)?;
     file.try_lock().context("active supervisor")?;
     if path(opt.uid).exists() {
@@ -205,41 +315,55 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
         opt.include.len() + opt.exclude.len() <= 512,
         "UID list too long"
     );
-    let mut used = String::new();
-    for six in families(v6) {
-        let family = if six { "-6" } else { "-4" };
-        let rules = tool(xt(six), "-w 2 -t mangle -S")?;
+    stage(b'N')?;
+    let links = tool("ip", "link show")?;
+    stage(b'V')?;
+    ensure!(!links.lines().any(tunnel_conflict), "active VPN or tunnel");
+    let mut downstream = Vec::new();
+    if !opt.share.is_empty() {
+        stage(b'H')?;
+        downstream = tethering()?
+            .into_iter()
+            .filter(|d| kind(d).is_some_and(|k| opt.share.iter().any(|v| v == k)))
+            .collect();
         ensure!(
-            !rules.contains("TPROXY") && !rules.contains("LYR_"),
-            "another transparent proxy is active"
+            !downstream.is_empty() && downstream.len() <= 16,
+            "no selected downstream"
         );
-        used.push_str(&rules);
-        used.push_str(&tool("ip", &format!("{family} -N rule show"))?);
-        used.push_str(&tool("ip", &format!("{family} -N route show table all"))?);
     }
-    check_tunnel()?;
-    // Reject any bit used by another explicit selector, including masked zero tests.
-    let mut occupied = 0u32;
-    for word in used.split_ascii_whitespace() {
-        for n in word.split('/') {
-            if let Some(n) = n.strip_prefix("0x")
-                && let Ok(mask) = u32::from_str_radix(n, 16)
-            {
-                occupied |= mask;
-            }
+    let mut used = String::new();
+    if !opt.bpf2socks {
+        for six in families(v6) {
+            let family = if six { "-6" } else { "-4" };
+            stage(if six { b'6' } else { b'4' })?;
+            let rules = tool(xt(six), "-w 2 -t mangle -S")?;
+            stage(b'X')?;
+            ensure!(
+                !rules.contains("-j TPROXY") && !rules.contains("LYR_"),
+                "another transparent proxy is active"
+            );
+            used.push_str(&rules);
+            stage(b'I')?;
+            used.push_str(&tool("ip", &format!("{family} -N rule show"))?);
+            stage(b'T')?;
+            used.push_str(&tool("ip", &format!("{family} -N route show table all"))?);
         }
     }
+    stage(b'M')?;
+    let occupied = occupied_marks(&used)?;
     let mark = (21..29)
         .rev()
         .map(|bit| 1u32 << bit)
         .find(|m| m & occupied == 0)
         .context("no unclaimed fwmark bit")?;
+    stage(b'T')?;
     let table = (28000..29000)
         .find(|i| !used.contains(&i.to_string()))
         .context("routing tables in use")?;
     let priority = (9050..9100)
         .find(|i| !used.contains(&format!("{i}:")))
         .context("routing priority in use")?;
+    stage(b'J')?;
     let p = Plan {
         uid: opt.uid,
         tag: rand::random(),
@@ -252,6 +376,8 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
         include: opt.include.clone(),
         exclude: opt.exclude.clone(),
         lan: opt.lan,
+        downstream,
+        bpf: opt.bpf2socks,
     };
     let temp = root().join(format!("{}.tmp", p.tag));
     let mut f = OpenOptions::new()
@@ -274,6 +400,10 @@ impl Plan {
             && (9050..9100).contains(&self.priority)
             && self.mark.is_power_of_two()
             && (21..29).contains(&self.mark.trailing_zeros())
+            && self.downstream.len() <= 16
+            && self.downstream.iter().all(|d| kind(d).is_some())
+            && (self.downstream.is_empty()
+                || (!self.bpf && self.include.is_empty() && self.exclude.is_empty()))
             && self.v4 > 0
             && self.v6 != Some(0)
             && self.include.len() + self.exclude.len() <= 512
@@ -331,6 +461,15 @@ impl Plan {
                 self.priority, self.table
             ),
         ]
+    }
+    fn hooks(&self) -> Vec<String> {
+        let (out, pre) = self.chains();
+        let mut hooks = vec![format!("PREROUTING -i lo -j {pre}")];
+        for dev in &self.downstream {
+            hooks.push(format!("PREROUTING -i {dev} -j LYR_S{:08x}", self.tag));
+        }
+        hooks.push(format!("OUTPUT -j {out}"));
+        hooks
     }
     fn entries(&self, six: bool, port: u16) -> Vec<String> {
         let (out, pre) = self.chains();
@@ -393,12 +532,39 @@ impl Plan {
             }
             rules.push(format!("-A {pre} -p {proto} -m mark --mark {m:#x}/{m:#x} -j TPROXY --on-ip {address} --on-port {port} --tproxy-mark {m:#x}/{m:#x}"));
         }
+        if !self.downstream.is_empty() {
+            let share = format!("LYR_S{:08x}", self.tag);
+            rules.push(format!("-N {share}"));
+            // Never redirect access to the handset itself (including Android
+            // DHCP/DNS services), multicast, discovery, or link-local traffic.
+            rules.push(format!("-A {share} -m addrtype --dst-type LOCAL -j RETURN"));
+            for cidr in skip {
+                rules.push(format!("-A {share} -d {cidr} -j RETURN"));
+            }
+            if !six {
+                rules.push(format!("-A {share} -p udp --dport 67:68 -j RETURN"));
+            }
+            if self.lan {
+                let private: &[&str] = if six {
+                    &["fc00::/7"]
+                } else {
+                    &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+                };
+                for net in private {
+                    rules.push(format!("-A {share} -d {net} -j RETURN"));
+                }
+            }
+            for proto in ["tcp", "udp"] {
+                rules.push(format!("-A {share} -p {proto} -j TPROXY --on-ip {address} --on-port {port} --tproxy-mark {m:#x}/{m:#x}"));
+            }
+        }
         rules
     }
 }
 pub(super) fn apply(l: &Lease) -> Result<()> {
     let p = &l.plan;
-    let (out, pre) = p.chains();
+    ensure!(!p.bpf, "unexpected bridge");
+    let hooks = p.hooks();
     for six in families(p.v6) {
         let entries = p.entries(six, if six { p.v6.unwrap() } else { p.v4 });
         if transaction(six, &entries).is_err() {
@@ -410,18 +576,19 @@ pub(super) fn apply(l: &Lease) -> Result<()> {
             tool("ip", &route)?;
         }
         let family = if six { "-6" } else { "-4" };
+        super::daemon::stage(b'Y')?;
         ensure!(
             p.policy_present(&tool("ip", &format!("{family} -N rule show"))?)
                 && p.route_present(&tool("ip", &format!("{family} -N route show table all"))?),
             "policy routing verification failed"
         );
-        tool(
-            xt(six),
-            &format!("-w 2 -t mangle -I PREROUTING 1 -i lo -j {pre}"),
-        )?;
+        super::daemon::stage(b'A')?;
     }
-    for six in families(p.v6) {
-        tool(xt(six), &format!("-w 2 -t mangle -I OUTPUT 1 -j {out}"))?;
+    for hook in hooks {
+        let (chain, action) = hook.split_once(' ').context("hook")?;
+        for six in families(p.v6) {
+            tool(xt(six), &format!("-w 2 -t mangle -I {chain} 1 {action}"))?;
+        }
     }
     Ok(())
 }
@@ -437,14 +604,17 @@ fn remove(uid: u32) -> Result<()> {
         File::open(root())?.sync_all()?;
         return Ok(());
     }
+    if p.bpf {
+        super::bridge::cleanup(uid, p.tag)?;
+        fs::remove_file(path(uid))?;
+        File::open(root())?.sync_all()?;
+        return Ok(());
+    }
     let (out, pre) = p.chains();
     let mut failed = false;
     for six in families(p.v6) {
         let call = |text: &str| tool(xt(six), &format!("-w 2 -t mangle {text}"));
-        for hook in [
-            format!("OUTPUT -j {out}"),
-            format!("PREROUTING -i lo -j {pre}"),
-        ] {
+        for hook in p.hooks().into_iter().rev() {
             if call(&format!("-C {hook}")).is_ok() && call(&format!("-D {hook}")).is_err() {
                 failed = true;
             }
@@ -475,7 +645,9 @@ fn remove(uid: u32) -> Result<()> {
                 let _ = call(&entry);
             }
         }
-        failed |= call("-S").map_or(true, |s| s.contains(&out) || s.contains(&pre));
+        failed |= call("-S").map_or(true, |s| {
+            s.contains(&out) || s.contains(&pre) || s.contains(&format!("LYR_S{:08x}", p.tag))
+        });
         failed |= rules().map_or(true, |s| p.policy_present(&s));
         failed |= routes().map_or(true, |s| p.route_present(&s));
     }
@@ -526,6 +698,17 @@ pub fn watch(uid: u32, tag: u32) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn android_inventory() {
+        assert_eq!(occupied_marks("-A OUTPUT -j MARK --and-mark 0xffefffff\n-A o -m connmark --mark 0x0/0x200000\nfwmark 0x10000/0x1ffff\n--uid-owner 0xffffffff").unwrap(),0x310000|0xffff);
+        assert!(occupied_marks("fwmark bad").is_err());
+        assert!(!tunnel_conflict("3: tun0: <NOARP> mtu 1440 state UNKNOWN"));
+        let sample = "Tether state:\n wlan0 - AvailableState - lastError = 0\n ap0 - TetheredState - lastError = 0\n usb0 - TetheredState - lastError = 0\n rmnet0 - TetheredState - lastError = 0\n eth+ - TetheredState - lastError = 0\nUpstream:\n wlan1 - TetheredState - lastError = 0";
+        assert_eq!(tethered(sample), ["ap0", "usb0"]);
+        assert_eq!(kind("bt-pan0"), Some("bluetooth"));
+        assert_eq!(kind("eth0"), Some("ethernet"));
+        assert!(kind("wlan0 -j DROP").is_none());
+    }
     #[test]
     fn kernel_fallback_is_not_an_active_vpn() {
         assert!(!tunnel_conflict(
@@ -641,6 +824,8 @@ mod tests {
             exclude: vec![],
             lan: false,
             ipv4_only: true,
+            share: vec![],
+            bpf2socks: false,
         };
         let (listener, udp) = sockets::listen(false)?;
         let port = listener.local_addr()?.port();
@@ -816,6 +1001,8 @@ mod tests {
             include: vec![10441],
             exclude: vec![],
             lan: true,
+            downstream: vec![],
+            bpf: false,
         };
         assert!(plan.valid());
         assert!(plan.policy_present("9060: from all fwmark 0x2000000/0x2000000 lookup 28400"));

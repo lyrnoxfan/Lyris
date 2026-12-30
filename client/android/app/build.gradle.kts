@@ -11,8 +11,8 @@ android {
         applicationId = "org.lyris.client"
         minSdk = 29
         targetSdk = 37
-        versionCode = 4
-        versionName = "0.3.1"
+        versionCode = 5
+        versionName = "0.3.2"
         ndk { abiFilters += "arm64-v8a" }
     }
     buildTypes {
@@ -30,7 +30,7 @@ android {
     }
     packaging.jniLibs {
         useLegacyPackaging = true
-        keepDebugSymbols += "**/liblyris.so"
+        keepDebugSymbols += listOf("**/liblyris.so", "**/libbpf2socks.so")
     }
     testOptions {
         unitTests.isIncludeAndroidResources = true
@@ -71,6 +71,7 @@ val core = providers.gradleProperty("lyrisCore")
 val nativeDir = layout.buildDirectory.dir("generated/lyris/jniLibs")
 val stageCore by tasks.registering(Sync::class) {
     from(core) { rename { "liblyris.so" } }
+    from(rootProject.file("build/bridge/libbpf2socks.so"))
     into(nativeDir.map { it.dir("arm64-v8a") })
 }
 android.sourceSets.getByName("main").jniLibs.directories.add(nativeDir.get().asFile.path)
@@ -78,6 +79,8 @@ tasks.configureEach {
     if (name.startsWith("merge") && name.endsWith("JniLibFolders")) dependsOn(stageCore)
     if (name in listOf("packageDebug", "packageRelease", "packageReleaseBundle", "packageDebugBundle")) {
         doFirst {
+            check(rootProject.file("build/bridge/libbpf2socks.so").isFile &&
+                rootProject.file("build/bridge/bpf2socks-source.tar.gz").isFile) { "Run scripts/build-bridge.sh first" }
             val binary = file(core.get())
             check(binary.isFile) { "Build the ARM64 Lyris core first (see README.md)." }
             val magic = binary.inputStream().use { it.readNBytes(20) }
@@ -87,6 +90,16 @@ tasks.configureEach {
             }
         }
     }
+}
+
+val bridgeAssets = layout.buildDirectory.dir("generated/lyris/bridge")
+val stageBridge by tasks.registering(Sync::class) {
+    from(rootProject.file("build/bridge/bpf2socks-source.tar.gz"))
+    into(bridgeAssets)
+}
+android.sourceSets.getByName("main").assets.directories.add(bridgeAssets.get().asFile.path)
+tasks.configureEach {
+    if (name.endsWith("Assets") || name.contains("lint", ignoreCase = true)) dependsOn(stageBridge)
 }
 
 // Preserve all sources, license notices and indexes as one independent data set.

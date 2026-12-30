@@ -12,6 +12,9 @@ usage() {
     cat <<'HELP'
 bash lyris.sh                          自动安装并在终端显示手机节点
 sudo bash lyris.sh install HOST [PORT] 安装，默认 TCP + UDP 4433
+sudo bash lyris.sh https DOMAIN [CHAIN KEY HTML] 新装 HTTPS，TCP + UDP 443
+sudo bash lyris.sh renew [CHAIN KEY]  更新 HTTPS 证书
+sudo bash lyris.sh registration off|window|open  关闭、按邀请开放、常开注册
 sudo bash lyris.sh node NAME           新建设备或重新生成短链接
 sudo bash lyris.sh invite NAME         给新设备签发一次性邀请
 sudo bash lyris.sh list                查看已授权的设备名
@@ -24,6 +27,11 @@ HELP
 case "$action" in
     help|-h|--help) usage; exit 0;;
     install) (( $# <= 3 )) || fail '用法见 bash lyris.sh help';;
+    https)
+        [[ ( $# == 2 || $# == 5 ) && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+[.][a-zA-Z]+$ ]] || fail '请指定自己的域名和可选的证书链、私钥及首页绝对路径'
+        ;;
+    renew) [[ $# == 1 || $# == 3 ]] || fail '请同时指定证书链和私钥';;
+    registration) [[ $# == 2 && $2 =~ ^(off|window|open)$ ]] || fail '请选择 off、window 或 open';;
     node|invite|revoke)
         [[ $# == 2 && $2 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}$ ]] || fail '请输入设备名，可用字母、数字、下划线和短横线'
         ;;
@@ -41,8 +49,8 @@ esac
 # Fetch as the invoking account. Only the verified local kit runs under sudo.
 if [[ -z $root && -z ${LYRIS_BIN:-} && ! -e $base/kit.sha256 &&
       ! -e $base/lyris-linux-$arch && ! -e $base/target/release/lyris &&
-      ( $action == install || $action == update || ! -f $base/scripts/linux/uninstall.sh ) ]]; then
-    tag=v0.3.1
+      ( $action == https || $action == install || $action == update || ! -f $base/scripts/linux/uninstall.sh ) ]]; then
+    tag=v0.3.2
     repo=lyrnoxfan/Lyris
     url=https://github.com/$repo/releases/download/$tag
     asset=Lyris-linux-$arch.tar.gz
@@ -102,6 +110,19 @@ if [[ $action == uninstall ]]; then
     [[ -d $admin ]] || fail '没有一键脚本管理的实例'
     exec bash "$helpers/uninstall.sh"
 fi
+domain=
+if [[ $action == https ]]; then
+    [[ ! -e $admin ]] || fail 'https 用于全新安装。拒绝更换已有节点的协议和身份'
+    domain=$2
+    chain=${3:-$root/etc/letsencrypt/live/$domain/fullchain.pem}
+    key=${4:-$root/etc/letsencrypt/live/$domain/privkey.pem}
+    html=${5:-$root/var/www/html/index.html}
+    for file in "$chain" "$key" "$html"; do
+        [[ $file == /* && -f $file ]] || fail '请准备好证书链、私钥和 HTML 首页，使用绝对路径'
+    done
+    action=install
+    set -- install "$domain" 443
+fi
 if [[ $action == install || $action == update ]]; then
     source_bin=${LYRIS_BIN:-"$base/lyris-linux-$arch"}
     if [[ -z ${LYRIS_BIN:-} && ! -f $source_bin ]]; then
@@ -150,7 +171,7 @@ if [[ ! -d $admin ]]; then
         read -r host
     fi
     port=${3:-${PORT:-4433}}
-    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port >= 1024 && port <= 65535 )) || fail '端口范围为 1024–65535'
+    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port >= 1024 && port <= 65535 )) || [[ -n $domain && $port == 443 ]] || fail '端口范围为 1024–65535'
     if [[ $host == *:* ]]; then
         [[ $host =~ ^[[:xdigit:]:.]+$ && $host != :: ]] || fail '请输入不带方括号的 IPv6 地址'
         addr="[$host]:$port"; listen="[::]:$port"
@@ -159,6 +180,23 @@ if [[ ! -d $admin ]]; then
         addr="$host:$port"; listen="0.0.0.0:$port"
     fi
     "$source_bin" init --dir "$work/new" --addr "$addr" --listen "$listen" --server-name "$host"
+    if [[ -n $domain ]]; then
+        for file in site.pem site.key index.html; do
+            [[ ! -e $conf/$file && ! -L $conf/$file ]] || fail "已有文件 $file"
+        done
+        install -m600 -- "$chain" "$work/new/site.pem"
+        install -m600 -- "$key" "$work/new/site.key"
+        install -m600 -- "$html" "$work/new/index.html"
+        printf '%s\n' "$domain" > "$work/new/https-domain"
+        python3 -I - "$work/new/server.json" "$domain" <<'WEB'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+config = json.loads(path.read_bytes())
+config["web"] = dict(domain=sys.argv[2], chain="site.pem", private_key="site.key", index="index.html")
+path.write_text(json.dumps(config, indent=2))
+WEB
+    fi
     (cd "$work/new" && "$source_bin" check server.json --server)
     printf '%s\n' "$addr" >"$work/new/endpoint"
     # Survive an interrupted first start, without restoring a revoked phone.
@@ -178,9 +216,9 @@ fi
 # destination filesystem so a concurrent reader never sees partial JSON.
 publish_private() {
     local tmp
-    tmp=$(mktemp "$conf/.new.XXXXXXXX")
-    install -m 0600 -- "$1" "$tmp"
-    if [[ -z $root ]]; then chown lyris:lyris "$tmp"; fi
+    tmp=$(mktemp "$conf/.new.XXXXXXXX") || return 1
+    install -m 0600 -- "$1" "$tmp" || return 1
+    if [[ -z $root ]]; then chown lyris:lyris "$tmp" || return 1; fi
     mv -fT -- "$tmp" "$2"
 }
 validate_service() {
@@ -194,6 +232,12 @@ if [[ $action == install ]]; then
     if [[ ! -f $state/installed || ! -x $bin || ! -f $unit ]]; then
         bash "$helpers/install.sh" "$source_bin"
     fi
+    if [[ -f $admin/https-domain ]]; then
+        for file in site.pem site.key index.html; do
+            [[ ! -L $conf/$file ]] || fail '拒绝符号链接'
+            if [[ ! -e $conf/$file ]]; then publish_private "$admin/$file" "$conf/$file"; fi
+        done
+    fi
     for file in server.json users.json; do
         [[ ! -L $conf/$file ]] || fail '配置不能为符号链接'
         if [[ ! -e $conf/$file ]]; then publish_private "$admin/$file" "$conf/$file"; fi
@@ -203,6 +247,54 @@ fi
 for file in server.json users.json; do
     [[ -f $conf/$file && ! -L $conf/$file ]] || fail "缺少安全的 $file"
 done
+reload_config() {
+    validate_service "$bin" && { [[ -n $root ]] || systemctl reload lyris.service; }
+}
+if [[ $action == registration || $action == renew ]]; then
+    mkdir "$work/check"
+    files=(server.json users.json)
+    if [[ -f $admin/https-domain ]]; then files+=(site.key site.pem index.html); fi
+    for file in "${files[@]}"; do
+        [[ -f $conf/$file && ! -L $conf/$file ]] || fail '需要完整的一键安装配置'
+        cp -- "$conf/$file" "$work/$file"
+        cp -- "$work/$file" "$work/check/$file"
+    done
+    mkdir "$work/check/invites"
+    if [[ $action == registration ]]; then
+        changed=(server.json)
+        python3 -I - "$work/check/server.json" "$2" <<'MODE'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+config = json.loads(path.read_bytes())
+config["registration"] = sys.argv[2]
+path.write_text(json.dumps(config, indent=2))
+MODE
+    else
+        [[ -f $admin/https-domain ]] || fail '仅支持 HTTPS 实例'
+        live=$root/etc/letsencrypt/live/$(<"$admin/https-domain")
+        chain=${2:-$live/fullchain.pem}
+        key=${3:-$live/privkey.pem}
+        [[ $chain == /* && $key == /* && -f $chain && -f $key ]] || fail '请提供证书链和私钥的绝对路径'
+        changed=(site.key site.pem)
+        install -m600 -- "$key" "$work/check/site.key"
+        install -m600 -- "$chain" "$work/check/site.pem"
+    fi
+    (cd "$work/check" && "$bin" check server.json --server)
+    apply_config() {
+        local file
+        for file in "${changed[@]}"; do publish_private "$work/check/$file" "$conf/$file" || return 1; done
+        reload_config
+    }
+    if ! apply_config; then
+        for file in "${changed[@]}"; do publish_private "$work/$file" "$conf/$file"; done
+        reload_config || fail '请检查服务日志'
+        fail '已恢复旧配置'
+    fi
+    for file in "${changed[@]}"; do mv -fT "$work/check/$file" "$admin/$file"; done
+    printf '配置已校验并更新。\n'
+    exit 0
+fi
 if [[ $action == update ]]; then
     validate_service "$source_bin"
     cp -- "$bin" "$work/previous"
@@ -253,6 +345,13 @@ if [[ $action == list ]]; then
 fi
 
 cmp -s "$admin/users.json" "$conf/users.json" || fail '运行端授权表已手动修改，请先核对'
+if [[ $action == node || $action == invite ]]; then
+    if grep -Eq '"registration"[[:space:]]*:[[:space:]]*"off"' "$conf/server.json"; then
+        printf '注册已关闭。已有设备不受影响。签发前请执行 registration window。\n' >&2
+        exit 0
+    fi
+    if [[ -f $admin/https-domain ]]; then action=node; fi
+fi
 forget_link() {
     local id
     if [[ -f $profile.grant && ! -L $profile.grant ]]; then
@@ -282,8 +381,12 @@ show_node() {
     printf '%s\n' "$id" > "$work/grant"
     mv -fT "$work/grant" "$profile.grant"
     publish_private "${grants[0]}" "$conf/invites/$id"
-    printf '\n复制下面一行到 Lyris 0.3.1 及以上版本「节点 → ＋ → 从剪贴板导入」。\n'
-    cat "$work/link"
+    printf '\n复制下面一行到 Lyris 0.3.2 及以上版本「节点 → ＋ → 从剪贴板导入」。\n'
+    if [[ -f $admin/https-domain ]]; then
+        sed 's|^lyris://s/|lyris://w/|' "$work/link"
+    else
+        cat "$work/link"
+    fi
     printf '\nTCP · 10 分钟内导入一次。导入后可长期使用。重新生成请运行本脚本的 node %s。\n' "$device"
 }
 profiles=$admin/nodes
