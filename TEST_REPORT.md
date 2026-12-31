@@ -1,3 +1,23 @@
+# main（0.3.21 之后）验证记录
+
+- 针对实机 HTTPS V2（HTTP/2 100–200 Mbps、HTTP/3 ~300 Mbps）速率瓶颈与 Android Root 三驱动设置繁杂问题完成优化：
+  1. `src/web.rs` 与 `src/server/web.rs`：客户端与服务端 `h2` 显式配置 `.max_send_buffer_size(4 * 1024 * 1024)`（突破 `h2` 0.4 默认 400 KiB 单流发送缓冲瓶颈，服务端同步提升 `max_concurrent_streams` / QUIC 双向流至 256）；将 `h2_body` 的 `1 MiB duplex` + 写协程双拷贝改为 `H2Body` 直接驱动 `h2::SendStream::reserve_capacity`/`poll_capacity`/`send_data`；为 H2 与 H3 统一加入活跃流计数并按性能预设扩展连接池（`window_mib >= 16` 时 H2 最多 6 条、H3 最多 3 条 QUIC 连接），在首次真实流量建立后后台预热备用连接，避免测速并发建流全部落入首条连接。
+  2. `src/fec/settings.rs`、`src/tunnel.rs`、`src/vpn.rs`：QUIC 提升 `initial_mtu(1350)`、拥塞控制初始窗口（BBR `256 KiB` / CUBIC & NewReno `128 KiB`）与 UDP 套接字缓冲（`8 MiB`）；`netstack-smoltcp` 收发缓冲设为 `1 MiB` 减少每条 TCP SYN 零填充开销。
+  3. Android（`Settings.kt`、`Client.kt`、`Profile.kt`、`DetachedRoot.kt`）：主设置页移除「Root 接管方式」三选一入口，状态与通知在默认模式简洁显示「Root」，底层兼容模式与 IPv6 DNS 开关保留在「紧急恢复」弹窗内；默认 TPROXY 模式遇到内核/iptables 兼容性错误且回滚干净时，自动回退一次至 Root TUN。
+- 验证结果：`cargo fmt && bash scripts/verify.sh`（Clippy `-D warnings`、全部 Rust 单元测试与全部 Python 端到端/Web/DNS/Schema 测试）、独立命名空间真实 TUN 回归 `tests/vpn.py`（默认/H2/H3）及 Android `./gradlew :app:testDebugUnitTest --rerun-tasks`（含精简后 Root UI 与 `shouldFallbackToRootTun` 单测）全部通过。
+- Linux x86_64 同机隔离真实 TUN（Release 构建，`performance` 预设，`LYRIS_VPN_BENCH_MIB=16`，150 ms 项另测 `64 MiB` 稳态）：
+
+| 隧道 | 额外 RTT (ms) | 首字节 (ms) | TCP 回显 (Mbps) | TCP 下载 (Mbps) | UDP IPv4 / IPv6 (Mbps) |
+|---|---:|---:|---:|---:|---:|
+| VPN h2 | 0 | 1.37 | 3785.20 | 8499.58 | — |
+| VPN h2 | 40 | 84.44 | 772.62 | 1558.53 | — |
+| VPN h2 | 100 | 204.30 | 423.41 | 650.19 | — |
+| VPN h2（64 MiB 稳态） | 150 | 303.74 | 379.92 | 466.69 | — |
+| VPN h3 | 0 | 2.37 | 2219.20 | 4306.99 | 219.61 / 218.39 |
+| VPN quic | 0 | 1.44 | 1495.95 | 4639.14 | 217.50 / 225.74 |
+
+- 限制说明：当前容器内核缺少 `iptable_mangle` 模块，未运行 `scripts/test-tproxy.sh` 与 `scripts/test-root-tun.sh`；Linux 同机隔离压测不替代 Android 实机公网千兆带宽与 KernelSU/SELinux 验证（实测 H2 满速时请确保服务端 `lyris` 也同步升级以生效服务端 4 MiB H2 发送缓冲）。
+
 # 0.3.21 验证记录
 
 - 格式、Clippy、78 项常规 Rust 测试通过，另有 4 项默认跳过。单独运行 scripts/test-root-tun.sh、scripts/test-tproxy.sh（含纯 TPROXY）、tests/web.py、tests/vpn.py（域名 h2、h3、https）通过。覆盖无 IPv6 路由时的 UDP 地址回退、开流拒绝、网卡属性通知和清理。

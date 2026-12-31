@@ -144,14 +144,16 @@ class ScreenTest {
         ui.runOnIdle {
             ViewModelProvider(ui.activity)[AppModel::class.java].config.value = Profile(root = true, language = "zh")
         }
-        ui.onNodeWithText("Root 接管方式").performClick()
-        ui.onNodeWithText("Root TUN").performClick()
-        ui.onNodeWithText("bpf2socks").performClick()
-        ui.onNodeWithText("取消").performClick()
+        ui.onNodeWithText("Root 接管方式").assertDoesNotExist()
         ui.onNodeWithText("网络共享").performClick()
         for (name in listOf("Wi-Fi 热点", "USB 网络共享", "蓝牙网络共享", "以太网共享")) {
             ui.onNodeWithText(name).performScrollTo().performClick()
         }
+        ui.onNodeWithText("取消").performClick()
+        ui.onNodeWithText("紧急恢复").performScrollTo().performClick()
+        ui.onNodeWithText("底层接管与 IPv6 DNS 选项").performClick()
+        ui.onNodeWithText("兼容虚拟网卡").performClick()
+        ui.onNodeWithText("eBPF 桥接").performClick()
         ui.onNodeWithText("取消").performClick()
         capture("settings-root")
         tab("节点")

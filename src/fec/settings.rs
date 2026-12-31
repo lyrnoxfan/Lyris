@@ -154,6 +154,7 @@ impl Settings {
                 window / 2
             }))
             .send_window(u64::from(window))
+            .initial_mtu(1350)
             .max_idle_timeout(Some(
                 VarInt::from_u32((interval.max(20) * 3000) as u32).into(),
             ))
@@ -162,13 +163,25 @@ impl Settings {
             .datagram_send_buffer_size(buffer);
         match self.cc {
             Congestion::Cubic => {
-                t.congestion_controller_factory(Arc::new(congestion::CubicConfig::default()))
+                let mut cfg = congestion::CubicConfig::default();
+                if self.window_mib >= 8 {
+                    cfg.initial_window(128 * 1024);
+                }
+                t.congestion_controller_factory(Arc::new(cfg))
             }
             Congestion::NewReno => {
-                t.congestion_controller_factory(Arc::new(congestion::NewRenoConfig::default()))
+                let mut cfg = congestion::NewRenoConfig::default();
+                if self.window_mib >= 8 {
+                    cfg.initial_window(128 * 1024);
+                }
+                t.congestion_controller_factory(Arc::new(cfg))
             }
             Congestion::Bbr => {
-                t.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()))
+                let mut cfg = congestion::BbrConfig::default();
+                if self.window_mib >= 16 {
+                    cfg.initial_window(256 * 1024);
+                }
+                t.congestion_controller_factory(Arc::new(cfg))
             }
         };
     }

@@ -267,7 +267,11 @@ data class Profile(
 
     val rootDriver get() = if (rootTun) "Root TUN" else if (bpf) "bpf2socks" else "TPROXY"
 
-    val rootLabel get() = if (rootTun) rootDriver else "Root · $rootDriver"
+    val rootLabel get() = when {
+        rootTun -> "Root · TUN"
+        bpf -> "Root · eBPF"
+        else -> "Root"
+    }
 
     internal fun guardArgs(): List<String> = buildList {
         require(root && !vpn && !reviewRequired)

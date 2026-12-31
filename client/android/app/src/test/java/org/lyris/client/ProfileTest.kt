@@ -46,6 +46,17 @@ class ProfileTest {
         assertTrue(runCatching { p.copy(sharing = setOf("wlan+")) }.isFailure)
         assertFalse(Profile.deserialize(Profile(vpn = false).serialize()).vpn)
         assertEquals("guard_mark", rootFailure("guard_mark"))
+        val plainRoot = Profile(root = true)
+        assertEquals("Root", plainRoot.rootLabel)
+        assertEquals("Root · TUN", tun.rootLabel)
+        assertEquals("Root · eBPF", b.rootLabel)
+        assertTrue(shouldFallbackToRootTun(plainRoot, "guard_mangle4"))
+        assertTrue(shouldFallbackToRootTun(plainRoot, "guard_socket"))
+        assertFalse(shouldFallbackToRootTun(plainRoot, "guard_timeout"))
+        assertFalse(shouldFallbackToRootTun(plainRoot, "vpn"))
+        assertFalse(shouldFallbackToRootTun(p, "guard_mangle4"))
+        assertFalse(shouldFallbackToRootTun(b, "guard_mangle4"))
+        assertFalse(shouldFallbackToRootTun(tun, "guard_mangle4"))
     }
 
     @Test fun rootUpdatesKeepTheExistingLeaseOnlyWhenCompatible() {

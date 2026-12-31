@@ -7,7 +7,7 @@ use crate::{
     tunnel::{self, SETUP},
     wire::{self, Request, Stream},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use bytes::{Buf, Bytes, BytesMut};
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{sync::Arc, time::Duration};
@@ -121,32 +121,40 @@ async fn chunks_preserve_short_and_bulk_writes() -> Result<()> {
     Ok(())
 }
 
-fn h2_body(
-    mut tx: h2::SendStream<Bytes>,
-    mut rx: h2::RecvStream,
-    active: Option<ActiveGuard>,
-) -> Stream {
-    let (mut r, app) = tokio::io::duplex(1024 * 1024);
-    let (drop_tx, cancel) = tokio::sync::oneshot::channel();
-    let mut pending = Bytes::new();
-    let mut eof = false;
-    let mut deferred = None;
-    let read: Receive = Box::new(move |cx, buf| {
-        if let Some(err) = deferred.take() {
+struct H2Body {
+    tx: h2::SendStream<Bytes>,
+    rx: h2::RecvStream,
+    pending: Bytes,
+    eof: bool,
+    closed: bool,
+    deferred: Option<io::Error>,
+    _active: Option<ActiveGuard>,
+}
+
+impl tokio::io::AsyncRead for H2Body {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Cx<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(err) = self.deferred.take() {
             return Poll::Ready(Err(err));
         }
-        if eof {
+        if self.eof {
             return Poll::Ready(Ok(()));
         }
         let start = buf.filled().len();
-        let mut consumed = consume(&mut pending, buf);
+        let mut consumed = consume(&mut self.pending, buf);
         // Drain immediately queued HTTP/2 DATA frames into a single read and
         // batch the flow-control credit release once per application read.
         for _ in 0..64 {
             if buf.remaining() == 0 {
                 break;
             }
-            let result = match rx.poll_data(cx) {
+            let result = match self.rx.poll_data(cx) {
                 Poll::Pending if consumed > 0 => break,
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(result) => result,
@@ -156,60 +164,94 @@ fn h2_body(
                     if data.is_empty() {
                         continue;
                     }
-                    pending = data;
-                    consumed += consume(&mut pending, buf);
+                    self.pending = data;
+                    consumed += consume(&mut self.pending, buf);
                 }
                 Some(Err(e)) if consumed > 0 => {
-                    deferred = Some(io::Error::other(e));
+                    self.deferred = Some(io::Error::other(e));
                     break;
                 }
                 Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
                 None => {
-                    eof = true;
+                    self.eof = true;
                     break;
                 }
             }
         }
         if consumed > 0 {
-            rx.flow_control()
+            self.rx
+                .flow_control()
                 .release_capacity(consumed)
                 .map_err(io::Error::other)?;
             return Poll::Ready(Ok(()));
         }
-        if eof || buf.filled().len() > start {
+        if self.eof || buf.filled().len() > start {
             Poll::Ready(Ok(()))
         } else {
             cx.waker().wake_by_ref();
             Poll::Pending
         }
-    });
-    tokio::spawn(async move {
-        let output = async {
-            let mut buf = BytesMut::new();
-            loop {
-                let mut data = next_chunk(&mut r, &mut buf).await?;
-                if data.is_empty() {
-                    tx.send_data(Bytes::new(), true)?;
-                    break;
+    }
+}
+
+impl tokio::io::AsyncWrite for H2Body {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Cx<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.closed {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        }
+        let want = buf.len().min(256 * 1024);
+        if self.tx.capacity() < want {
+            self.tx.reserve_capacity(want);
+        }
+        let cap = if self.tx.capacity() > 0 {
+            self.tx.capacity()
+        } else {
+            match std::task::ready!(self.tx.poll_capacity(cx)) {
+                Some(Ok(n)) if n > 0 => n,
+                Some(Ok(_)) => {
+                    self.tx.reserve_capacity(want);
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
-                while !data.is_empty() {
-                    tx.reserve_capacity(data.len());
-                    let n = futures::future::poll_fn(|cx| tx.poll_capacity(cx))
-                        .await
-                        .context("HTTP stream ended")??;
-                    if n > 0 {
-                        tx.send_data(data.split_to(data.len().min(n)), false)?
-                    }
-                }
+                Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
+                None => return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
             }
-            Ok::<_, anyhow::Error>(())
         };
-        drain(output, cancel).await;
-    });
-    Box::new(Body {
-        io: app,
-        read,
-        _cancel: drop_tx,
+        let n = want.min(cap);
+        self.tx
+            .send_data(Bytes::copy_from_slice(&buf[..n]), false)
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Cx<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Cx<'_>) -> Poll<io::Result<()>> {
+        if !self.closed {
+            self.closed = true;
+            let _ = self.tx.send_data(Bytes::new(), true);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn h2_body(tx: h2::SendStream<Bytes>, rx: h2::RecvStream, active: Option<ActiveGuard>) -> Stream {
+    Box::new(H2Body {
+        tx,
+        rx,
+        pending: Bytes::new(),
+        eof: false,
+        closed: false,
+        deferred: None,
         _active: active,
     })
 }
@@ -222,8 +264,9 @@ pub fn h2_pipe(tx: h2::SendStream<Bytes>, rx: h2::RecvStream) -> Stream {
 // h3 has separate request-stream types on the two sides.
 macro_rules! pipe {
     ($func:ident,$side:ident) => {
-        pub fn $func(
+        fn $func(
             stream: h3::$side::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+            active: Option<ActiveGuard>,
         ) -> Stream {
             let (mut tx, mut rx) = stream.split();
             let (mut r, app) = tokio::io::duplex(1024 * 1024);
@@ -306,13 +349,17 @@ macro_rules! pipe {
                 io: app,
                 read,
                 _cancel: drop_tx,
-                _active: None,
+                _active: active,
             })
         }
     };
 }
-pipe!(h3_client, client);
-pipe!(h3_server, server);
+pipe!(h3_client_body, client);
+pipe!(h3_server_body, server);
+
+pub fn h3_server(stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>) -> Stream {
+    h3_server_body(stream, None)
+}
 
 #[derive(Clone)]
 enum Sender {
@@ -353,16 +400,15 @@ impl Session {
         } else {
             None
         };
+        let guard = if initial.is_some() {
+            self.active
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(ActiveGuard(self.active.clone()))
+        } else {
+            None
+        };
         match self.sender.clone() {
             Sender::H2(s) => {
-                // Count in-flight opens, including the wait for response headers.
-                let guard = if initial.is_some() {
-                    self.active
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Some(ActiveGuard(self.active.clone()))
-                } else {
-                    None
-                };
                 let mut sender = s.ready().await?;
                 let (resp, mut tx) =
                     sender.send_request(builder.version(http::Version::HTTP_2).body(())?, false)?;
@@ -384,7 +430,7 @@ impl Session {
                     stream.recv_response().await?.status() == 200,
                     "HTTP/3 request refused"
                 );
-                Ok(h3_client(stream))
+                Ok(h3_client_body(stream, guard))
             }
         }
     }
@@ -426,6 +472,7 @@ async fn h2_connect(addr: &str, host: &str) -> Result<Session> {
         .initial_window_size(16 << 20)
         .max_frame_size(256 * 1024)
         .initial_connection_window_size(32 << 20)
+        .max_send_buffer_size(4 * 1024 * 1024)
         .max_header_list_size(16384)
         .handshake(tls)
         .await?;
@@ -499,9 +546,21 @@ pub async fn registration(addr: &str, host: &str, token: &str) -> Result<Stream>
         .await
 }
 
-// Spread concurrent HTTP/2 flows across up to four independent TCP connections
-// on demand so one lossy TCP stream cannot cap multi-stream throughput.
-const H2_POOL_MAX: usize = 4;
+// Spread concurrent HTTP/2 and HTTP/3 flows across multiple independent
+// connections so a single TCP/UDP flow or single mobile CPU core cannot cap
+// aggregate throughput on high-RTT links.
+fn pool_limit(use_h2: bool, settings: &lyris::fec::Settings) -> usize {
+    if settings.window_mib <= 2 {
+        return 1;
+    }
+    if use_h2 {
+        if settings.window_mib >= 16 { 6 } else { 4 }
+    } else if settings.window_mib >= 16 {
+        3
+    } else {
+        2
+    }
+}
 
 #[derive(Default)]
 pub struct Pool {
@@ -598,6 +657,25 @@ impl Pool {
             .unwrap_or(0);
         cache.sessions[best].clone()
     }
+    fn spawn_extra(
+        cache: &mut PoolState,
+        node: &Node,
+        settings: &lyris::fec::Settings,
+        tls: &Arc<rustls::ClientConfig>,
+        use_h2: bool,
+        count: usize,
+    ) {
+        for _ in 0..count {
+            let node = node.clone();
+            let settings = settings.clone();
+            let tls = tls.clone();
+            cache.expanding.spawn(async move {
+                let (session, _) =
+                    timeout(SETUP, Self::establish(&node, &settings, tls, use_h2)).await??;
+                Ok(session)
+            });
+        }
+    }
     async fn session(
         &self,
         node: &Node,
@@ -620,28 +698,31 @@ impl Pool {
             cache.expanding = tokio::task::JoinSet::new();
             // Serialize the first handshake. No active connection means a
             // burst of cold flows must not all bypass the pool size limit.
-            let (session, fell_back) = Self::establish(node, settings, tls, want_h2).await?;
+            let (session, fell_back) =
+                Self::establish(node, settings, tls.clone(), want_h2).await?;
             if fell_back {
                 cache.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
             }
+            let is_h2 = matches!(session.sender, Sender::H2(_));
             cache.sessions.push(session.clone());
+            // Pre-warm companion connections on real traffic so multi-stream
+            // bursts (e.g. speedtests and downloads) immediately fan out across
+            // independent TCP/QUIC connections instead of pinning onto one flow.
+            if scale {
+                let limit = pool_limit(is_h2, settings);
+                let warm = (limit - 1).min(if is_h2 { 3 } else { 1 });
+                Self::spawn_extra(&mut cache, node, settings, &tls, is_h2, warm);
+            }
             return Ok(session);
         }
-        // A request with a healthy authenticated connection should not
-        // wait for another TCP, TLS and device handshake. Grow the pool for
-        // subsequent streams without replaying any application request.
-        if want_h2
-            && scale
-            && cache.sessions.len() + cache.expanding.len() < H2_POOL_MAX
+        let is_h2 = matches!(cache.sessions[0].sender, Sender::H2(_));
+        let limit = pool_limit(is_h2, settings);
+        // Grow the pool asynchronously up to `limit` under concurrent load.
+        if scale
+            && cache.sessions.len() + cache.expanding.len() < limit
             && cache.sessions.iter().all(|s| s.active.load(Relaxed) > 0)
         {
-            let node = node.clone();
-            let settings = settings.clone();
-            cache.expanding.spawn(async move {
-                let (session, _) =
-                    timeout(SETUP, Self::establish(&node, &settings, tls, true)).await??;
-                Ok(session)
-            });
+            Self::spawn_extra(&mut cache, node, settings, &tls, is_h2, 1);
         }
         Ok(Self::pick(&mut cache))
     }
@@ -679,6 +760,7 @@ impl Pool {
 
 #[tokio::test]
 async fn authenticated_flow_sends_control_before_headers_and_checks_status() -> Result<()> {
+    use anyhow::Context;
     let (client, server) = tokio::io::duplex(8192);
     let (sender, driver) = h2::client::handshake(client).await?;
     let session = Session {

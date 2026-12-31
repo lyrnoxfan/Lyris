@@ -85,7 +85,7 @@ pub(super) fn configs(
     ));
     let mut t = quinn::TransportConfig::default();
     settings.apply(&mut t);
-    t.max_concurrent_bidi_streams(128u32.into());
+    t.max_concurrent_bidi_streams(256u32.into());
     qc.transport_config(Arc::new(t));
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let tls = Arc::new(tls);
@@ -361,11 +361,12 @@ pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
     let mut h2 = timeout(
         SETUP,
         h2::server::Builder::new()
-            .max_concurrent_streams(128)
+            .max_concurrent_streams(256)
             .max_header_list_size(16384)
             .initial_window_size(16 << 20)
             .max_frame_size(256 * 1024)
             .initial_connection_window_size(32 << 20)
+            .max_send_buffer_size(4 * 1024 * 1024)
             .handshake(io),
     )
     .await??;

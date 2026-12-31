@@ -54,7 +54,12 @@ internal object DetachedRoot {
         var submitted = false
         var ready = false
         try {
-            native.daemon(profile)
+            try {
+                native.daemon(profile)
+            } catch (e: RootStartFailure) {
+                if (!shouldFallbackToRootTun(profile, e.code) || native.control.exists() || native.guard.exists()) throw e
+                native.daemon(profile.copy(rootTun = true, sharing = emptySet()))
+            }
             submitted = true
             val result = withTimeoutOrNull(2_000L) {
                 var reading: Reading? = null
@@ -134,6 +139,11 @@ internal object DetachedRoot {
 internal fun needsRootAttach(state: EngineState, monitoring: Boolean) =
     state.detached && state.running && state.stats.transparent && !monitoring
 
+
+internal fun shouldFallbackToRootTun(profile: Profile, code: String): Boolean =
+    profile.root && !profile.bpf && !profile.rootTun && profile.sharing.isEmpty() && code in setOf(
+        "guard_socket", "guard_mangle4", "guard_mangle6", "guard_mark", "guard_rules", "guard_conflict",
+    )
 
 internal fun rootDiscovery(before: EngineState, reading: Reading?): EngineState = when {
     before.busy || before.problem == "recover" || before.running && !before.detached -> before

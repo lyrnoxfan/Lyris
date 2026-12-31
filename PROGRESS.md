@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- main（0.3.21 之后）：突破 HTTPS V2（HTTP/2 & HTTP/3）高 RTT 与并发测速限速——客户端与服务端 `h2` 均设置 `max_send_buffer_size(4 MiB)`（消除 `h2` 0.4 默认 400 KiB 每流发送缓冲上限）、`h2_body` 改为零 `duplex` 直写 `h2::SendStream`、首条真实流量建连后后台预热并发连接池（H2 最多 6 条、H3 最多 3 条 QUIC 连接并按活跃流数均衡分发），QUIC 启用 `initial_mtu(1350)`、`BbrConfig::initial_window(256 KiB)` / `Cubic/NewReno(128 KiB)` 与 `8 MiB` UDP 套接字缓冲，`netstack-smoltcp` 收发缓冲调优为 1 MiB 降低每次 SYN 内存开销；精简 Android Root 设置界面（主设置页移除三个驱动选项、显示简洁「Root」状态，底层兼容模式与 IPv6 DNS 开关收敛至「紧急恢复」入口，且默认 TPROXY 启动遇到内核/iptables 兼容性错误时自动回退至 Root TUN）。`scripts/verify.sh`、`tests/vpn.py`（默认/H2/H3 及高 RTT Release 压测）与 Android `:app:testDebugUnitTest` 全量通过；真机公网带宽与 Root 实机切换待设备复测。
 - 0.3.21：减少 HTTPS v2 新流等待，隔离全局 TPROXY 的 UDP 归属查询，过滤 Root 链路属性通知。新增自动 DNS IPv6 选项、重置统计和 Root TUN 下载基准。手机公网速率待验证。
 - 0.3.20：新增独立 Root TUN 驱动，使用临时网卡、策略路由和 Lyris 自有数据通道。旧配置保留原驱动。
 - 0.3.19：Root IPv4 TCP 兼容路径、独立 UDP DNS 请求、只接回已有会话、HTTP/2 连接池按需后台扩容。手机实测待确认。

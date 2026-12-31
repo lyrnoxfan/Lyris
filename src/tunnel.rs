@@ -31,7 +31,7 @@ fn socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let sock = std::net::UdpSocket::bind(addr)?;
     sock.set_nonblocking(true)?;
     let fd = socket2::SockRef::from(&sock);
-    const GOAL: usize = 4 * 1024 * 1024;
+    const GOAL: usize = 8 * 1024 * 1024;
     if fd.recv_buffer_size().is_ok_and(|n| n < GOAL) {
         let _ = fd.set_recv_buffer_size(GOAL);
     }
