@@ -77,6 +77,14 @@ struct FlowHeader {
     uid: Option<u32>,
 }
 
+fn flow_uid_allowed(uid: Option<u32>, app_uid: u32, port: u16) -> bool {
+    // Android netd/root DNS is intentionally accepted for 53/853. The app UID
+    // itself is the only identity that would create a self-loop; real Android
+    // application UIDs are never zero. Tests run the bridge as UID 0, so keep
+    // that legacy DNS exception here as well.
+    uid != Some(app_uid) || (app_uid == 0 && matches!(port, 53 | 853))
+}
+
 fn decode_flow_header(
     data: &[u8],
     expected_udp: bool,
@@ -457,7 +465,11 @@ async fn tcp_session(mut tcp: TcpStream, opt: Arc<Options>, token: Arc<[u8; 32]>
     );
     crate::tunnel::tune_tcp_stream(&tcp)?;
     let hdr = timeout(SETUP, read_tcp_header(&mut tcp, &token[..])).await??;
-    if hdr.uid.is_some() && !opt.accepts(hdr.uid, hdr.dst.port()) {
+    // Only the core's own UID must never be proxied (loop prevention). Root
+    // (uid 0) and unknown owners were forwarded by 0.3.21 as well; Android no
+    // longer has UID-based routing, so rejecting them would only break system
+    // traffic that bpf2socks legitimately hands to the core.
+    if !flow_uid_allowed(hdr.uid, opt.uid, hdr.dst.port()) {
         bail!("bridge UID policy rejected flow");
     }
     let mut remote = timeout(SETUP, channel(&opt, hdr.dst, false, hdr.uid)).await??;
@@ -521,7 +533,7 @@ async fn udp_loop(
                 tasks.spawn(async move {
                     let _permit = permit;
                     let run = async {
-                        if hdr.uid.is_some() && !opt.accepts(hdr.uid, hdr.dst.port()) {
+                        if !flow_uid_allowed(hdr.uid, opt.uid, hdr.dst.port()) {
                             anyhow::bail!("bridge UID policy rejected flow");
                         }
                         let mut upstream = Packet::framed(Box::new(channel(&opt, hdr.dst, true, hdr.uid).await?));
@@ -742,5 +754,14 @@ mod tests {
         // TCP/UDP connection because 127.128/9 is not 127.0.0.1.
         assert_eq!(config["bridgeListenAddress"], "0.0.0.0");
         assert_eq!(config["socksHost"], "127.0.0.1");
+    }
+
+    #[test]
+    fn root_dns_is_not_rejected_by_loop_prevention() {
+        assert!(flow_uid_allowed(Some(0), 0, 53));
+        assert!(flow_uid_allowed(Some(0), 0, 853));
+        assert!(!flow_uid_allowed(Some(0), 0, 443));
+        assert!(!flow_uid_allowed(Some(10101), 10101, 443));
+        assert!(flow_uid_allowed(Some(10102), 10101, 443));
     }
 }

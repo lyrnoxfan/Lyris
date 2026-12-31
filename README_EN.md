@@ -2,7 +2,7 @@
 
 A self-hosted proxy tuned for mainland China network conditions. The server runs as a single binary with TLS 1.3 mutual authentication and HTTPS V2 (443 co-hosted static site + HTTP/2 & HTTP/3), paired with a single Android APK supporting rootless VPN as well as Root bpf2socks.
 
-[Download Android APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.23/Lyris-v0.3.23-arm64-v8a.apk) · [Offline Linux Installer](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh) · [Release Notes](https://github.com/lyrnoxfan/Lyris/releases/latest) · [中文](README.md)
+[Download Android APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.24/Lyris-v0.3.24-arm64-v8a.apk) · [Offline Linux Installer](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh) · [Release Notes](https://github.com/lyrnoxfan/Lyris/releases/latest) · [中文](README.md)
 
 ---
 
@@ -58,7 +58,7 @@ bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/ly
 
 ### Step 2: Connect from Android
 
-1. **Install the app**: Download and install the [Android APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.23/Lyris-v0.3.23-arm64-v8a.apk) (Android 10+, ARM64).
+1. **Install the app**: Download and install the [Android APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.24/Lyris-v0.3.24-arm64-v8a.apk) (Android 10+, ARM64).
 2. **Import the node**: Copy the link, open **Nodes → ＋ → Import from clipboard**, and confirm the server address.
 3. **Connect**: Select the node, tap the power button, and approve the Android VPN prompt (fresh installs default to rootless **VPN** mode).
 4. **Customize**:

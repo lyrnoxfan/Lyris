@@ -106,6 +106,13 @@ pub(super) async fn wait_until_free(uid: u32) -> Result<()> {
     Ok(())
 }
 fn program_path(program: &str) -> String {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("LYRIS_TEST_BIN") {
+        return PathBuf::from(dir)
+            .join(program)
+            .to_string_lossy()
+            .into_owned();
+    }
     let dir = if cfg!(target_os = "android") {
         "/system/bin"
     } else {
@@ -284,8 +291,12 @@ pub(super) fn prepare(opt: &Options, v4: u16) -> Result<Lease> {
     stage(b'L')?;
     let file = lock(opt.uid)?;
     file.try_lock().context("active supervisor")?;
-    if path(opt.uid).exists() {
-        remove(opt.uid)?;
+    if let Err(error) = remove(opt.uid) {
+        // A leftover 0.3.21 TPROXY/Root TUN journal that could not be rolled
+        // back must not be silently ignored: starting bpf2socks next to live
+        // mangle rules would black-hole every marked packet.
+        super::daemon::stage(b'X')?;
+        return Err(error);
     }
     let _ = fs::remove_file(stop(opt.uid));
     stage(b'N')?;
@@ -423,23 +434,292 @@ pub(super) fn apply_bpf(l: &Lease) -> Result<()> {
     Ok(())
 }
 
-fn remove(uid: u32) -> Result<()> {
-    if !path(uid).exists() {
-        return Ok(());
+// ---- Upgrade path: journals written by 0.3.21 and earlier -----------------
+//
+// 0.3.22 dropped the TPROXY/Root TUN installer but also its rollback, so an
+// unclean 0.3.21 exit left a journal that made every later bpf2socks start
+// fail. The removal path below is kept (and unit-tested) purely so upgrades
+// and `lyris recover` can still retire an old session's exact rules.
+#[derive(Deserialize)]
+struct Journal {
+    uid: u32,
+    tag: u32,
+    boot: String,
+    mark: u32,
+    table: u32,
+    priority: u32,
+    v4: u16,
+    #[serde(default)]
+    v6: Option<u16>,
+    #[serde(default)]
+    downstream: Vec<String>,
+    #[serde(default)]
+    bpf: bool,
+    #[serde(default)]
+    redirect_tcp: bool,
+    #[serde(default)]
+    root_tun: bool,
+}
+fn valid_dev(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+impl Journal {
+    fn sane(&self) -> bool {
+        self.uid >= 10000
+            && self.mark.is_power_of_two()
+            && (21..31).contains(&self.mark.trailing_zeros())
+            && (28000..29000).contains(&self.table)
+            && (9050..9100).contains(&self.priority)
+            && self.downstream.len() <= 16
+            && self.downstream.iter().all(|d| valid_dev(d))
     }
-    let p: Plan = serde_json::from_reader(File::open(path(uid))?)?;
-    ensure!(p.uid == uid, "invalid recovery plan");
-    if p.boot != boot_id()? {
-        // Policy routes are ephemeral. Never target new-boot resources.
-        fs::remove_file(path(uid))?;
-        File::open(root())?.sync_all()?;
-        return Ok(());
+    fn plan(&self) -> Plan {
+        Plan {
+            uid: self.uid,
+            tag: self.tag,
+            boot: self.boot.clone(),
+            mark: self.mark,
+            table: self.table,
+            priority: self.priority,
+            v4: self.v4,
+            bpf: self.bpf,
+        }
     }
-    ensure!(
-        p.valid(),
-        "legacy non-bpf plan is not supported; stop the old session first"
-    );
-    super::bridge::cleanup(uid, p.tag)?;
+    fn out_chain(&self) -> String {
+        format!("LYR_O{:08x}", self.tag)
+    }
+    fn pre_chain(&self) -> String {
+        format!("LYR_P{:08x}", self.tag)
+    }
+    fn share_chain(&self) -> String {
+        format!("LYR_S{:08x}", self.tag)
+    }
+    fn tun_name(&self) -> String {
+        format!("lyr{:08x}", self.tag)
+    }
+    fn hooks(&self) -> Vec<String> {
+        let out = self.out_chain();
+        if self.root_tun {
+            return vec![format!("OUTPUT -j {out}")];
+        }
+        let pre = self.pre_chain();
+        let share = self.share_chain();
+        let mut hooks = vec![format!("PREROUTING -i lo -j {pre}")];
+        for dev in &self.downstream {
+            hooks.push(format!("PREROUTING -i {dev} -j {share}"));
+        }
+        hooks.push(format!("OUTPUT -j {out}"));
+        hooks
+    }
+    fn route(&self, six: bool, op: &str) -> [String; 2] {
+        let family = if six { "-6" } else { "-4" };
+        let via = if self.root_tun {
+            format!("default dev {}", self.tun_name())
+        } else {
+            "local default dev lo".to_owned()
+        };
+        [
+            format!("{family} route {op} {via} proto 242 table {}", self.table),
+            format!(
+                "{family} rule {op} priority {} fwmark {:#x}/{:#x} lookup {}",
+                self.priority, self.mark, self.mark, self.table
+            ),
+        ]
+    }
+    fn policy_present(&self, rules: &str) -> bool {
+        let priority = format!("{}:", self.priority);
+        let mark = format!("{0:#x}/{0:#x}", self.mark);
+        let table = self.table.to_string();
+        rules.lines().any(|line| {
+            line.split_ascii_whitespace().eq([
+                &*priority, "from", "all", "fwmark", &*mark, "lookup", &*table,
+            ])
+        })
+    }
+    fn route_present(&self, routes: &str) -> bool {
+        let table = self.table.to_string();
+        routes.lines().any(|line| {
+            let fields: Vec<_> = line.split_ascii_whitespace().collect();
+            if self.root_tun {
+                let dest = match fields.first() {
+                    Some(&"1" | &"unicast") => 1,
+                    _ => 0,
+                };
+                return matches!(fields.get(dest), Some(&"default" | &"0.0.0.0/0" | &"::/0"))
+                    && fields.windows(2).any(|v| v == ["dev", &*self.tun_name()])
+                    && fields.windows(2).any(|v| v == ["table", &*table])
+                    && fields.windows(2).any(|v| v == ["proto", "242"]);
+            }
+            matches!(
+                &*fields,
+                [
+                    "2" | "local",
+                    "default" | "0.0.0.0/0" | "::/0",
+                    "dev",
+                    "lo",
+                    ..
+                ]
+            ) && fields.windows(2).any(|v| v == ["table", &*table])
+                && fields.windows(2).any(|v| v == ["proto", "242"])
+        })
+    }
+    fn redirect(&self, op: &str) -> String {
+        format!(
+            "-w 2 -t nat {op} OUTPUT -p tcp -m mark --mark {:#x}/{:#x} -m comment --comment LYR_R{:08x} -j REDIRECT --to-ports {}",
+            self.mark, self.mark, self.tag, self.v4
+        )
+    }
+}
+fn xt(six: bool) -> &'static str {
+    match (cfg!(target_os = "android"), six) {
+        (true, false) => "iptables",
+        (true, true) => "ip6tables",
+        (false, false) => "iptables-legacy",
+        (false, true) => "ip6tables-legacy",
+    }
+}
+fn families(v6: Option<u16>) -> impl Iterator<Item = bool> {
+    [false, true]
+        .into_iter()
+        .filter(move |six| !*six || v6.is_some())
+}
+fn owned_chain(line: &str) -> Option<String> {
+    line.split_ascii_whitespace().find_map(|word| {
+        let rest = word.strip_prefix("LYR_")?;
+        let (kind, hex) = rest.split_at(1);
+        (matches!(kind, "O" | "P" | "S")
+            && hex.len() == 8
+            && hex.bytes().all(|c| c.is_ascii_hexdigit()))
+        .then(|| word.to_owned())
+    })
+}
+fn remove_legacy(j: &Journal) -> Result<()> {
+    let mut failed = false;
+    for six in families(j.v6) {
+        let call = |text: &str| tool(xt(six), &format!("-w 2 -t mangle {text}"));
+        for hook in j.hooks().into_iter().rev() {
+            if call(&format!("-C {hook}")).is_ok() && call(&format!("-D {hook}")).is_err() {
+                failed = true;
+            }
+        }
+        let family = if six { "-6" } else { "-4" };
+        let rules = || tool("ip", &format!("{family} -N rule show"));
+        let routes = || tool("ip", &format!("{family} -N route show table all"));
+        let [route, rule] = j.route(six, "del");
+        if rules().is_ok_and(|s| j.policy_present(&s)) {
+            let _ = tool("ip", &rule);
+        }
+        if routes().is_ok_and(|s| j.route_present(&s)) {
+            let _ = tool("ip", &route);
+        }
+        // Delete this session's chain entries in reverse order, then the
+        // chains. Never flush a table or another tool's chain.
+        for chain in [j.out_chain(), j.pre_chain(), j.share_chain()] {
+            let Ok(listing) = call(&format!("-S {chain}")) else {
+                continue;
+            };
+            for line in listing.lines().rev() {
+                if let Some(spec) = line.strip_prefix("-A ")
+                    && call(&format!("-D {spec}")).is_err()
+                {
+                    failed = true;
+                }
+            }
+            if call(&format!("-X {chain}")).is_err() {
+                failed = true;
+            }
+        }
+        let (out, pre, share) = (j.out_chain(), j.pre_chain(), j.share_chain());
+        failed |= call("-S").map_or(true, |s| {
+            s.contains(&out) || s.contains(&pre) || s.contains(&share)
+        });
+        failed |= rules().map_or(true, |s| j.policy_present(&s));
+        failed |= routes().map_or(true, |s| j.route_present(&s));
+    }
+    if j.redirect_tcp {
+        let tag = format!("LYR_R{:08x}", j.tag);
+        let inventory = || tool(xt(false), "-w 2 -t nat -S OUTPUT");
+        if inventory().is_ok_and(|s| s.contains(&tag)) {
+            let _ = tool(xt(false), &j.redirect("-D"));
+        }
+        failed |= inventory().map_or(true, |s| s.contains(&tag));
+    }
+    if j.root_tun {
+        let tun = j.tun_name();
+        if tool("ip", &format!("link show dev {tun}")).is_ok() {
+            let _ = tool("ip", &format!("link del dev {tun}"));
+        }
+    }
+    ensure!(!failed, "legacy cleanup incomplete, journal retained");
+    Ok(())
+}
+// No journal, but unmistakable leftovers of an earlier Lyris TPROXY session.
+// Only our own `LYR_[OPS]` chains and `LYR_R` nat comments are touched.
+fn sweep_orphans() -> Result<()> {
+    for six in [false, true] {
+        let call = |text: &str| tool(xt(six), &format!("-w 2 -t mangle {text}"));
+        let Ok(all) = call("-S") else {
+            continue;
+        };
+        let owned: Vec<String> = all.lines().filter_map(owned_chain).collect();
+        if owned.is_empty() {
+            continue;
+        }
+        for line in all.lines().rev() {
+            let Some(spec) = line.strip_prefix("-A ") else {
+                continue;
+            };
+            if spec.starts_with("LYR_") {
+                continue;
+            }
+            if spec
+                .split_ascii_whitespace()
+                .any(|word| owned.iter().any(|chain| chain == word))
+                && call(&format!("-D {spec}")).is_err()
+            {
+                bail!("orphan hook removal failed");
+            }
+        }
+        for chain in &owned {
+            if let Ok(listing) = call(&format!("-S {chain}")) {
+                for line in listing.lines().rev() {
+                    if let Some(spec) = line.strip_prefix("-A ") {
+                        let _ = call(&format!("-D {spec}"));
+                    }
+                }
+            }
+            let _ = call(&format!("-X {chain}"));
+        }
+        if call("-S").is_ok_and(|s| s.lines().any(|l| owned_chain(l).is_some())) {
+            bail!("orphan chain cleanup incomplete");
+        }
+    }
+    let nat = || tool(xt(false), "-w 2 -t nat -S OUTPUT");
+    if let Ok(listing) = nat() {
+        for line in listing.lines().rev() {
+            let Some(spec) = line.strip_prefix("-A ") else {
+                continue;
+            };
+            if spec
+                .split_ascii_whitespace()
+                .any(|w| w.starts_with("LYR_R"))
+            {
+                let _ = tool(xt(false), &format!("-w 2 -t nat -D {spec}"));
+            }
+        }
+        if nat().is_ok_and(|s| s.contains("LYR_R")) {
+            bail!("orphan nat cleanup incomplete");
+        }
+    }
+    Ok(())
+}
+fn remove_bpf(p: &Plan) -> Result<()> {
+    ensure!(p.valid(), "invalid bridge plan");
+    super::bridge::cleanup(p.uid, p.tag)?;
     let rules = || tool("ip", "-6 -N rule show");
     let routes = || tool("ip", "-6 -N route show table all");
     let [route, rule] = p.bpf_route("del");
@@ -452,6 +732,25 @@ fn remove(uid: u32) -> Result<()> {
     let failed = rules().map_or(true, |s| p.bpf_policy_present(&s))
         || routes().map_or(true, |s| p.bpf_route_present(&s));
     ensure!(!failed, "bpf route cleanup incomplete, journal retained");
+    Ok(())
+}
+fn remove(uid: u32) -> Result<()> {
+    if !path(uid).exists() {
+        return sweep_orphans();
+    }
+    let j: Journal = serde_json::from_reader(File::open(path(uid))?)?;
+    ensure!(j.uid == uid && j.sane(), "invalid recovery plan");
+    if j.boot != boot_id()? {
+        // iptables and policy routes are ephemeral. Never target new-boot resources.
+        fs::remove_file(path(uid))?;
+        File::open(root())?.sync_all()?;
+        return Ok(());
+    }
+    if j.bpf {
+        remove_bpf(&j.plan())?;
+    } else {
+        remove_legacy(&j)?;
+    }
     fs::remove_file(path(uid))?;
     File::open(root())?.sync_all()?;
     Ok(())
@@ -482,8 +781,8 @@ pub fn watch(uid: u32, tag: u32) -> Result<()> {
     for _ in 0..40 {
         if f.try_lock().is_ok() {
             if path(uid).exists() {
-                let plan: Plan = serde_json::from_reader(File::open(path(uid))?)?;
-                if plan.tag == tag {
+                let journal: Journal = serde_json::from_reader(File::open(path(uid))?)?;
+                if journal.tag == tag {
                     return remove(uid);
                 }
             }

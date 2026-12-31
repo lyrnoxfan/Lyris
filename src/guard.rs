@@ -46,17 +46,6 @@ struct Origin {
     udp: bool,
 }
 impl Options {
-    fn accepts(&self, uid: Option<u32>, port: u16) -> bool {
-        if uid == Some(0) && matches!(port, 53 | 853) {
-            return true;
-        }
-        match uid {
-            Some(id) => (cfg!(test) && self.uid == 0) || (id != self.uid && id != 0),
-            // bpf2socks carries the kernel UID in its flow metadata. Unknown
-            // UID can only pass global policy; UID routing is checked in core.
-            None => true,
-        }
-    }
     async fn connect(&self) -> Result<UnixStream> {
         let s = UnixStream::connect(&self.path).await?;
         ensure!(s.peer_cred()?.uid() == self.uid, "unexpected app identity");

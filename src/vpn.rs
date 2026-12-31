@@ -88,8 +88,12 @@ pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
         .enable_tcp(true)
         .enable_udp(true)
         .mtu(MTU)
-        .tcp_recv_buffer_size(4 * 1024 * 1024)
-        .tcp_send_buffer_size(4 * 1024 * 1024)
+        // Local TUN RTT is ~0, so window/RTT is never the limit here. Measured
+        // with the socketpair benchmark: 512 KiB + 256 KiB relay rings beat
+        // 4 MiB windows (4753 vs 4620 Mbps at 2 workers) at a third of the
+        // per-connection memory (1.5 MiB instead of 10 MiB).
+        .tcp_recv_buffer_size(512 * 1024)
+        .tcp_send_buffer_size(512 * 1024)
         .stack_buffer_size(2048)
         .tcp_buffer_size(1024)
         .udp_buffer_size(1024)

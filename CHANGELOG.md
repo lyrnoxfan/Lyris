@@ -1,3 +1,9 @@
+# 0.3.24
+
+- Root/bpf2socks 可靠性热修复：补回旧版 TPROXY/Root TUN journal 的精确清理路径，升级时先清理残留链、策略路由、REDIRECT 规则和旧 TUN 接口，再启动 bpf2socks；紧急恢复在没有 journal 时也会扫描并清理带有 Lyris 标记的孤儿链/规则。
+- 修复桥接 UID 策略：Root/netd 的 DNS（UID 0、53/853）不再被自环保护误丢弃；bpf2socks IPv4 token 监听回归测试固定 `0.0.0.0` 与 `127.128.0.0/9` 的匹配关系。
+- VPN/HTTPS：保留经过本机基准验证更快的 512 KiB TUN 窗口与 256 KiB relay ring；外层 H2 TCP socket 保持 4 MiB 缓冲和发送容量预留，避免高 RTT 下过大的用户态窗口反而增加内存与抖动。
+
 # 0.3.23
 
 - 修复 0.3.22 Root 完全不可用：bpf2socks 的 IPv4 监听地址恢复为 `0.0.0.0`（0.3.22 误绑 `127.0.0.1`，导致 eBPF 改写后的 `127.128.0.0/9` token 流量全部无法到达桥接进程）。新增回归测试锁定监听地址与 token 前缀匹配。

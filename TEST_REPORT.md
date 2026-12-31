@@ -1,5 +1,7 @@
 # main（0.3.21 之后，VPN 限速与 Root 数据面修复）验证记录
 
+- 0.3.24 热修复验证：`cargo clippy --all-targets -- -D warnings`、`cargo test --locked`（39 库 + 29 二进制测试，1 个专项默认忽略）、`bash scripts/verify.sh` 退出码 0；Android `:app:testDebugUnitTest :app:lintDebug` 成功。重点覆盖旧 Root journal 迁移清理、无 journal 孤儿规则扫描、UID 0 DNS 放行和 bpf2socks token 监听地址。
+
 - 对照与修改概要：
   - VPN/代理：取消 Tokio 2 worker 限制；vendor（MIT/Apache-2.0）`netstack-smoltcp 0.2.5` 修补 Nagle/延迟 ACK、内部控制环容量上限、读取缓冲按块初始化、`poll_shutdown` 提前返回以及收包/协议栈协同调度；`vpn.rs` 收发窗口设为 512 KiB；QUIC/UDP 调整数据报缓冲区、队列与发送超时；可靠流上的 UDP 改为批量写入；HTTPS H2/H3 会话增加 keepalive、失败会话剔除与 `clear` 关闭清理；服务端分离 TCP/UDP 配额并对超限流显式拒绝。
   - Root：只保留 bpf2socks。删除 TPROXY、Root TUN、自动回退、兼容模式、网络共享、旧 UI 与对应脚本/测试；`guard.rs`、`rules.rs`、`bridge.rs` 收敛为 bpf2socks 路径，Root 只安装 IPv6 token 策略路由、拉起并监督独立 `libbpf2socks.so`，数据通过 `guard.sock` 交给 Rust 核心。bpf2socks 从 flow-metadata TLV 取 UID；Root 心跳保持 6 次阈值并先有界清理再报错。升级时检测到旧 TPROXY/Root TUN 守护会话会先停止再启动 bpf2socks。
