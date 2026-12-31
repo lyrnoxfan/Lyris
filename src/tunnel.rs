@@ -215,7 +215,7 @@ async fn staggered<T, F: Future<Output = std::io::Result<T>>>(
 
 // Overlap only handshakes. The winning connection alone receives HELLO
 // and the application request. Protocol and authentication errors are fatal.
-async fn race_quic<T, F: Future<Output = Result<Option<T>>>>(
+pub(crate) async fn race_quic<T, F: Future<Output = Result<Option<T>>>>(
     addrs: Vec<SocketAddr>,
     dial: impl Fn(SocketAddr) -> F,
 ) -> Result<Option<T>> {

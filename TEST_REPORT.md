@@ -1,3 +1,10 @@
+# 0.3.14 验证记录
+
+- v0.3.13 在配置的 UDP DNS 上游静默、同端口 TCP 可用时无答案。新版通过相同测试及 TCP 事务 ID 错误后接收迟到 UDP 的测试。隔离 TUN 上 LYRIS_VPN_SILENT_DNS=1 连续三次验证配置的同一服务端收到了内容一致的 TCP 查询，应用收到正确答案。
+- LYRIS_VPN_H3_FALLBACK=1 使用本地双栈节点、静默 IPv6 套接字和已认证 IPv4 服务。旧版强制 HTTP/3 探测超时。新版三次建连 267、267、279 ms，HTTPS 自动模式 263 ms。均通过双栈 TUN 转发。未测公网 Cloudflare。
+- Linux x86_64 零附加 RTT，HTTPS 自动模式单轮 TUN TCP 回显 869.78 Mbit/s，IPv4、IPv6 UDP 回显 132.73、117.60 Mbit/s。未证明手机公网吞吐提升。
+- Rust 75 项测试、Clippy、端到端、Web、15 项加密 DNS 用例、模拟设备检查及隔离 IPv4 TPROXY 测试通过。IPv6 缺少 mangle 表，仅验证套接字、原始目标和策略路由。未在 Android 实机复现 Root 故障。
+
 # 0.3.13 验证记录
 
 - 隔离 TUN 上启用 LYRIS_VPN_HANDOFF=1 和 LYRIS_VPN_TRANSPORT=tcp，保持应用 UDP 地址和目标不变。向核心发送切网通知后，0.3.12 仍使用旧的出口会话。0.3.13 发布构建连续三次验证切网前复用、切网后首包使用新会话并收到正确回包。模拟网络变更通知，未实际切换手机无线网络。

@@ -1,4 +1,4 @@
-# 自有域名 HTTPS 入口 · Lyris 0.3.13
+# 自有域名 HTTPS 入口 · Lyris 0.3.14
 
 [English](https.en.md) · [基础协议](protocol.md) · [安装脚本](../lyris.sh)
 
@@ -47,7 +47,7 @@ bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/ly
 下载与已装版本匹配的脚本，以有 sudo 权限的账号运行。
 
 ```bash
-curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.13/lyris.sh -o lyris.sh
+curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.14/lyris.sh -o lyris.sh
 sudo bash lyris.sh registration off
 sudo bash lyris.sh registration window
 sudo bash lyris.sh node tablet

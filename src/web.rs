@@ -289,30 +289,34 @@ fn authority(addr: &str, host: &str) -> Result<String> {
     Ok(format!("{}:{}", host, wire::Target::parse(addr)?.port))
 }
 async fn h3_connect(node: &Node, settings: &lyris::fec::Settings) -> Result<Session> {
-    let addr = tunnel::resolve_endpoint(&node.addr)
-        .await?
-        .into_iter()
-        .next()
-        .context("no address")?;
-    let mut ep = tunnel::endpoint(
-        if addr.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        }
-        .parse()?,
-        None,
-    )?;
+    let addrs = tunnel::resolve_endpoint(&node.addr).await?;
     let mut qc = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(public_tls(true)?)?,
     ));
     let mut transport = quinn::TransportConfig::default();
     settings.apply(&mut transport);
     qc.transport_config(Arc::new(transport));
-    ep.set_default_client_config(qc);
-    let conn = timeout(Duration::from_secs(3), ep.connect(addr, &node.server_name)?)
-        .await
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+    let (conn, ep) = tunnel::race_quic(addrs, |addr| {
+        let config = qc.clone();
+        async move {
+            let bind = if addr.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            };
+            let Ok(ep) = tunnel::endpoint(bind.parse()?, None) else {
+                return Ok(None);
+            };
+            let pending = ep.connect_with(config, addr, &node.server_name)?;
+            match timeout(Duration::from_secs(3), pending).await {
+                Ok(Ok(conn)) => Ok(Some((conn, ep))),
+                Ok(Err(quinn::ConnectionError::TimedOut)) | Err(_) => Ok(None),
+                Ok(Err(err)) => Err(err.into()),
+            }
+        }
+    })
+    .await?
+    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
     let mut binding = [0; 32];
     conn.export_keying_material(&mut binding, EXPORT, b"")
         .map_err(|_| anyhow::anyhow!("channel binding"))?;

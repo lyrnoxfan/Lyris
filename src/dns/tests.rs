@@ -702,3 +702,65 @@ async fn node_bootstrap_retries_aaaa_after_empty_a() -> Result<()> {
     assert_eq!(ttl, 30);
     Ok(())
 }
+
+#[tokio::test]
+async fn silent_configured_udp_can_use_tcp_on_same_port() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let udp = UdpSocket::bind(addr).await?;
+    let dns = Dns::new(config(
+        json!({"timeout_ms":1200,"servers":[{"tag":"up","address":format!("udp://{addr}")}]}),
+    ))?;
+    let server = async {
+        let mut buf = [0; 512];
+        udp.recv_from(&mut buf).await?;
+        serve_frame(listener.accept().await?.0).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    let check = async {
+        let msg = ask(&dns, "local.test", RecordType::A).await;
+        assert_eq!(msg.answers.len(), 1);
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(2), async {
+        tokio::try_join!(server, check)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_udp_survives_mismatched_tcp_reply() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let udp = UdpSocket::bind(addr).await?;
+    let dns = Dns::new(config(
+        json!({"timeout_ms":1500,"servers":[{"tag":"up","address":format!("udp://{addr}")}]}),
+    ))?;
+    let server = async {
+        let mut buf = [0; 512];
+        let (size, peer) = udp.recv_from(&mut buf).await?;
+        let (mut stream, _) = listener.accept().await?;
+        let mut query = vec![0; stream.read_u16().await? as usize];
+        stream.read_exact(&mut query).await?;
+        assert_eq!(query, buf[..size]);
+        let mut wrong = response(&query).to_vec()?;
+        wrong[0] ^= 1;
+        stream.write_u16(wrong.len() as u16).await?;
+        stream.write_all(&wrong).await?;
+        stream.shutdown().await?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        udp.send_to(&response(&query).to_vec()?, peer).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let check = async {
+        let msg = ask(&dns, "local.test", RecordType::A).await;
+        assert_eq!(msg.answers.len(), 1);
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::try_join!(server, check)
+    })
+    .await??;
+    Ok(())
+}

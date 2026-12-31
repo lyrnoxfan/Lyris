@@ -632,10 +632,16 @@ impl Dns {
             outgoing.edns = edns(request);
             let wire = outgoing.to_vec()?;
             self.attempts.fetch_add(1, Ordering::Relaxed);
-            let result = timeout(
-                Duration::from_millis(self.config.timeout_ms),
-                endpoint.exchange(&outgoing, &wire, self.relay.as_deref()),
-            )
+            let budget = Duration::from_millis(self.config.timeout_ms);
+            let result = timeout(budget, async {
+                if let Endpoint::Udp(peer) = endpoint {
+                    upstream::configured_udp(*peer, &outgoing, &wire, budget).await
+                } else {
+                    endpoint
+                        .exchange(&outgoing, &wire, self.relay.as_deref())
+                        .await
+                }
+            })
             .await;
             if let Ok(Ok(bytes)) = result
                 && let Ok(response) = check_response(&outgoing, &bytes)

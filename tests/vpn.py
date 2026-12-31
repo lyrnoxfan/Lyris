@@ -2,6 +2,7 @@
 
 import array
 import fcntl
+import json
 import os
 import secrets
 import socket
@@ -180,12 +181,33 @@ def run(tmp, stack):
             server = launch(folder, "server", "server.json")
             stack.callback(stop, server)
             wait(server, int(node["addr"].split(":")[-1]))
+    if os.getenv("LYRIS_VPN_H3_FALLBACK") == "1":
+        assert node["transport"] in ("h3", "https")
+        sp = int(node["addr"].rsplit(":", 1)[1])
+        assert socket.getaddrinfo("localhost", sp, type=socket.SOCK_STREAM)[0][4][0] == "::1"
+        silent = stack.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_DGRAM))
+        silent.bind(("::1", sp))
+        silent.settimeout(1)
+        node["addr"] = f"localhost:{sp}"
+        result = json.loads(cli("probe", "-", data=json.dumps(node)))
+        assert silent.recv(2048)
+        print("H3 setup ms", result["rtt_ms"])
+        assert result["rtt_ms"] < 2500
     if delay := int(os.environ.get("LYRIS_TEST_RTT", 0)):
         assert node["transport"] == "tcp"
         front = delayed_link(stack, int(node["addr"].split(":")[-1]), delay)
         node["addr"] = f"{IP}:{front}"
     pressure = os.getenv("LYRIS_VPN_DNS_PRESSURE") == "1"
     dns_config = {"fake_ip": {}}
+    silent_dns = os.getenv("LYRIS_VPN_SILENT_DNS") == "1"
+    if silent_dns:
+        silent_udp, dns_port = bind(stack)
+        tcp_dns = stack.enter_context(socket.socket())
+        tcp_dns.bind((IP, dns_port))
+        tcp_dns.listen()
+        tcp_dns.settimeout(3)
+        silent_udp.settimeout(2)
+        dns_config = {"servers": [{"tag": "up", "address": f"udp://{IP}:{dns_port}"}]}
     pipeline = os.getenv("LYRIS_VPN_DNS_PIPELINE") == "1"
     if pipeline:
         resolver, dns_port = bind(stack)
@@ -212,6 +234,24 @@ def run(tmp, stack):
     attach(tmp, proc, fd)
     with socket.socket() as check:
         assert check.connect_ex((IP, mixed)) != 0
+    if silent_dns:
+        query = bytes.fromhex("123401000001000000000000046563686f04746573740000010001")
+        with socket.socket(type=socket.SOCK_DGRAM) as app:
+            app.settimeout(3)
+            app.sendto(query, ("10.77.0.1", 53))
+            original = silent_udp.recv(4096)
+            with tcp_dns.accept()[0] as conn:
+                conn.settimeout(2)
+                q = read(conn, int.from_bytes(read(conn, 2), "big"))
+                assert q == original
+                reply = q[:2] + bytes.fromhex("81800001000100000000") + q[12:]
+                reply += bytes.fromhex("c00c000100010000001e0004c0000201")
+                conn.sendall(len(reply).to_bytes(2, "big") + reply)
+            data, src = app.recvfrom(4096)
+            assert src == ("10.77.0.1", 53) and data[:2] == query[:2]
+            assert data[7] == 1 and data[-4:] == socket.inet_aton("192.0.2.1")
+        print("PASS same-resolver TCP recovery from silent UDP")
+        return
     if handoff:
         # Keep the application socket and target fixed. Only the exit's
         # external association should change when a TCP tunnel is reset.

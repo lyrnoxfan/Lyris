@@ -30,7 +30,7 @@ This example discloses queries for `home.arpa` and its subdomains to the local r
 | --- | --- |
 | `lyris://proxy` | Query through candidate nodes in client order. Use `lyris://node-name` to pin a node. |
 | `system` | On Linux, use up to three numeric nameservers from `/etc/resolv.conf` over UDP with TCP retry. For localhost, missing servers or Android, use getaddrinfo for A and AAAA only and synthesize TTL 0. |
-| `udp://192.0.2.1:53` | Direct UDP with TCP fallback at the same endpoint on truncation. |
+| `udp://192.0.2.1:53` | Direct UDP. Retry over TCP at the same endpoint on truncation or transport failure. After one third of the timeout (at most 500 ms), start TCP alongside a pending UDP query. Both share the original deadline. |
 | `tcp://[2001:db8::1]:53` | Direct TCP using a two-byte length prefix. |
 | `tls://resolver.example:853` | Direct DoT using TLS 1.3 with hostname verification. |
 | `https://resolver.example/dns-query` | Direct DoH POST. Redirects and environment proxies are disabled. Status, media type and size are checked. |

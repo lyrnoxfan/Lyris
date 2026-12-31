@@ -253,6 +253,43 @@ async fn framed(mut stream: impl AsyncRead + AsyncWrite + Unpin, wire: &[u8]) ->
 }
 
 async fn udp(peer: SocketAddr, wire: &[u8]) -> Result<Vec<u8>> {
+    match datagram(peer, wire).await? {
+        Some(data) => Ok(data),
+        None => framed(TcpStream::connect(peer).await?, wire).await,
+    }
+}
+
+// Keep the configured resolver and the original deadline. A filtered
+// UDP path need not stall DNS if the same server accepts TCP.
+pub(super) async fn configured_udp(
+    peer: SocketAddr,
+    request: &Message,
+    wire: &[u8],
+    budget: std::time::Duration,
+) -> Result<Vec<u8>> {
+    let udp = datagram(peer, wire);
+    tokio::pin!(udp);
+    let delay = (budget / 3).min(std::time::Duration::from_millis(500));
+    let tcp = async { framed(TcpStream::connect(peer).await?, wire).await };
+    match tokio::time::timeout(delay, &mut udp).await {
+        Ok(Ok(Some(data))) => return Ok(data),
+        Ok(_) => return tcp.await,
+        Err(_) => {}
+    }
+    tokio::pin!(tcp);
+    tokio::select! {
+        result = &mut udp => match result {
+            Ok(Some(data)) if super::check_response(request,&data).is_ok() => Ok(data),
+            _ => tcp.await,
+        },
+        result = &mut tcp => match result {
+            Ok(data) if super::check_response(request,&data).is_ok() => Ok(data),
+            _ => udp.await?.context("no complete UDP reply"),
+        }
+    }
+}
+
+async fn datagram(peer: SocketAddr, wire: &[u8]) -> Result<Option<Vec<u8>>> {
     let bind = if peer.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -268,10 +305,10 @@ async fn udp(peer: SocketAddr, wire: &[u8]) -> Result<Vec<u8>> {
             continue;
         }
         if data[2] & 0x02 != 0 || len > 4096 {
-            return framed(TcpStream::connect(peer).await?, wire).await;
+            return Ok(None);
         }
         data.truncate(len);
-        return Ok(data);
+        return Ok(Some(data));
     }
 }
 

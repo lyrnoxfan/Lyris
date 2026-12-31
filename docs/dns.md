@@ -32,7 +32,7 @@
 | --- | --- |
 | `lyris://proxy` | 沿客户端的候选节点顺序发请求。指定特定节点可改成 `lyris://节点名称`。 |
 | `system` | Linux 读取 `/etc/resolv.conf` 中最多三个数字地址，逐个用 UDP 查询，遇到 TC 重试 TCP。localhost、无有效服务器或 Android 走系统 getaddrinfo，只提供 A 和 AAAA，合成 TTL 为 0。 |
-| `udp://192.0.2.1:53` | 本机直连 UDP，截断时原地址改用 TCP。 |
+| `udp://192.0.2.1:53` | 本机直连 UDP，截断或发送失败时在原地址和端口重试 TCP。等待超时预算的三分之一（最多 500 毫秒）仍未收到应答时，并行尝试同一服务器的 TCP，保留迟到的有效 UDP 应答，总时限不变。 |
 | `tcp://[2001:db8::1]:53` | 本机直连，采用两字节长度前缀。 |
 | `tls://resolver.example:853` | 本机直连 DoT，验证 TLS 1.3 和 URL 中的主机身份。 |
 | `https://resolver.example/dns-query` | 本机直连 DoH POST，禁用重定向与系统 HTTP 代理，检查状态、媒体类型和长度。 |
