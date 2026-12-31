@@ -312,7 +312,7 @@ impl App {
     pub async fn udp(&self, t: Target, inbound: &str, uid: Option<u32>) -> Result<(Packet, Live)> {
         let (t, via, live) = self.route(t, "udp", inbound, uid)?;
         if via == "direct" {
-            return Ok((Packet::direct(self.direct(&t).await?[0]).await?, live));
+            return Ok((Packet::direct(&self.direct(&t).await?).await?, live));
         }
         if let Some(up) = self.cfg.upstreams.get(&via) {
             return Ok((inbound::upstream_udp(up, &t).await?, live));

@@ -54,6 +54,7 @@ pub(super) fn bind_loopback_pair() -> Result<(TcpListener, UdpSocket)> {
         tcp.set_nonblocking(true)?;
         let port = tcp.local_addr()?.port();
         if let Ok(udp) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+            super::sockets::tune_ingress(&socket2::SockRef::from(&udp));
             udp.set_nonblocking(true)?;
             return Ok((TcpListener::from_std(tcp)?, UdpSocket::from_std(udp)?));
         }
@@ -501,7 +502,7 @@ async fn udp_loop(
                 let Ok(permit) = crate::client::flow_slot(&limit, &super::GUARD_DNS, hdr.dst.port()) else {
                     continue;
                 };
-                let (tx, mut rx) = mpsc::channel::<Queued>(32);
+                let (tx, mut rx) = mpsc::channel::<Queued>(128);
                 Queued::offer(&tx, payload);
                 senders.insert(key, tx);
                 let (udp, opt, token) = (udp.clone(), opt.clone(), token.clone());

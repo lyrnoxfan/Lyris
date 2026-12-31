@@ -133,6 +133,8 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
         .put("quic_fallbacks", stat.quicFallbacks)
         .put("tx_bytes", stat.tx).put("rx_bytes", stat.rx).put("cpu_ms", stat.cpuMs)
         .put("root_tcp_opened", stat.rootTcpOpened).put("root_tcp_failures", stat.rootTcpFailures)
+        .put("network_resets", stat.networkResets)
+        .put("root_dns_v6", if (p.rootDomainDns) p.rootDnsV6 else null)
         .put("root_dns_sent", stat.rootDnsSent)
         .put("root_sessions", stat.rootSessions).put("root_dns_queries", stat.rootDnsQueries)
         .put("root_dns_failures", stat.rootDnsFailures)
@@ -230,6 +232,7 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
                 Hint(t("TCP 出站成功 / 失败", "TCP opens / failures") +
                     " · " + (stat.rootTcpOpened ?: dash) + " / " + (stat.rootTcpFailures ?: dash))
             }
+            stat.networkResets?.let { Hint(t("网络重置次数", "Network resets") + " · " + it) }
             Hint(t("当前预设", "Profile") + " · " + label(p.preset))
         }
         Hint(t("导出不包含目标、应用列表、节点名称或凭据。", "Exports omit destinations, apps, node names and credentials."))

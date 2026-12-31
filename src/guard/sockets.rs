@@ -43,6 +43,15 @@ pub(super) fn listen(v6: bool) -> Result<(TcpListener, UdpSocket)> {
     Err(io::Error::from(io::ErrorKind::AddrInUse).into())
 }
 
+// One shared ingress socket carries DNS and every application's UDP
+// bursts. Respect the OS cap and leave larger existing queues untouched.
+pub(super) fn tune_ingress(socket: &Socket) {
+    const SIZE: usize = 4 * 1024 * 1024;
+    if socket.recv_buffer_size().is_ok_and(|n| n < SIZE) {
+        let _ = socket.set_recv_buffer_size(SIZE);
+    }
+}
+
 fn listen_pair(v6: bool) -> io::Result<(TcpListener, UdpSocket)> {
     let tcp = socket(v6, Type::STREAM)?;
     let addr = if v6 {
@@ -72,6 +81,7 @@ fn listen_pair(v6: bool) -> io::Result<(TcpListener, UdpSocket)> {
     {
         return Err(io::Error::last_os_error());
     }
+    tune_ingress(&udp);
     udp.set_reuse_address(false)?;
     udp.bind(&tcp.local_addr()?)?;
     Ok((
@@ -575,25 +585,33 @@ pub(super) async fn udp_loop(
             else {
                 continue;
             };
-            let expected = if verify_uid {
-                current
-            } else {
-                lookup_owner(src, dest, true).await?
-            };
-            if (verify_uid && expected.is_none())
-                || !opt.accepts(expected.map(|o| o.uid), dest.port())
+            if verify_uid
+                && (current.is_none() || !opt.accepts(current.map(|o| o.uid), dest.port()))
             {
                 continue;
             }
-            let (tx, rx) = mpsc::channel::<Queued>(16);
+            // In device-wide mode /proc fallback for a new association can
+            // take seconds. Let other flows and DNS drain the shared socket
+            // while this worker verifies its first packet. UID policies still
+            // revalidate every packet and reply before dispatch.
+            let (tx, rx) = mpsc::channel::<Queued>(128);
             let opt = opt.clone();
             let worker = tasks.spawn(async move {
                 let _permit = permit;
+                let expected = if verify_uid {
+                    current
+                } else {
+                    let owner = lookup_owner(src, dest, true).await?;
+                    if !opt.accepts(owner.map(|o| o.uid), dest.port()) {
+                        return Ok(());
+                    }
+                    owner
+                };
                 udp_association(opt, src, dest, rx, expected, verify_uid).await
             });
             slot.insert(Binding {
                 tx,
-                owner: expected,
+                owner: current,
                 worker,
             });
         }

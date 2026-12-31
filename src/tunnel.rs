@@ -558,7 +558,20 @@ impl Packet {
             scratch: Vec::new(),
         }
     }
-    pub async fn direct(addr: SocketAddr) -> Result<Self> {
+    // The caller has already checked the complete answer against its
+    // destination policy. Retry local bind/route failures only, before
+    // sending anything. Never replay a datagram on a second address.
+    pub async fn direct(addrs: &[SocketAddr]) -> Result<Self> {
+        let mut last = None;
+        for &addr in addrs {
+            match Self::connect_udp(addr).await {
+                Ok(packet) => return Ok(packet),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("no UDP destination")))
+    }
+    async fn connect_udp(addr: SocketAddr) -> Result<Self> {
         let socket = UdpSocket::bind(if addr.is_ipv4() {
             "0.0.0.0:0"
         } else {

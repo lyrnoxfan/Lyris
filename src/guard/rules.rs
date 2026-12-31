@@ -1222,6 +1222,20 @@ mod tests {
                 != fs::read_link("/proc/self/ns/net")?,
             "refuse host network namespace"
         );
+        // No IPv6 default route. A dual-stack answer must still reach the
+        // second address, and send the first datagram exactly once.
+        let unreachable = "[2001:db8:ffff::1]:53".parse()?;
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        assert!(crate::tunnel::Packet::direct(&[unreachable]).await.is_err());
+        let mut packet =
+            crate::tunnel::Packet::direct(&[unreachable, listener.local_addr()?]).await?;
+        packet.send(b"once").await?;
+        let mut data = [0u8; 16];
+        let n = timeout(Duration::from_secs(1), listener.recv(&mut data)).await??;
+        assert_eq!(&data[..n], b"once");
+        drop(packet);
+        drop(listener);
+
         let nat = tool(xt(false), "-w 2 -t nat -S OUTPUT").ok();
         let snapshot = tool(xt(false), "-w 2 -t mangle -S")?;
         let opts = Options {

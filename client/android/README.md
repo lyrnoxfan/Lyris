@@ -1,6 +1,10 @@
 # Lyris Android
 
-## 0.3.20
+## 0.3.21
+
+使用 Root 全局代理、自动 DNS 且未共享网络时，「设置 → Root 接管方式 → 返回 IPv6 地址」默认开启。若网页长时间等待，停止代理后可关闭此项、保存并重启。此时自动 DNS 只返回 IPv4 合成地址。IPv6 流量仍会被接管，出口服务器独立解析域名。自定义 DNS、私人 DNS 和应用内 DoH 不受该开关控制。诊断页可查看网络重置次数。
+
+For device-wide Root proxy mode with automatic DNS and no tethering, Settings → Root driver → Return IPv6 addresses controls synthetic AAAA replies. Turning it off keeps IPv6 interception and exit-side resolution intact. The switch does not affect custom resolvers, Private DNS or in-app DoH. Diagnostics show the network reset count.
 
 旧配置保留原驱动。若节点测速正常但应用不通，停止代理，选择「设置 → Root → Root 接管方式 → Root TUN」，保存后启动。首次使用请保留恢复脚本。Root TUN 不使用 Android VPN 授权、透明套接字或 eBPF，不支持共享和按应用规则。要共享热点请改回 TPROXY。Root 权限或内核不支持时会报告失败，不会悄悄改用其他模式。
 

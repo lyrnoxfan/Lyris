@@ -306,6 +306,7 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
 }
 
 @Composable internal fun RootOptions(sheet: String, p: Profile, model: AppModel, state: EngineState, dismiss: () -> Unit) {
+    var dnsV6 by remember(p.rootDnsV6) { mutableStateOf(p.rootDnsV6) }
     var selected by remember(p.rootDriver) { mutableStateOf(p.rootDriver) }
     var sharing by remember(p.sharing) { mutableStateOf(p.sharing) }
     val driver = sheet == "driver"
@@ -313,7 +314,7 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
     Panel(if (driver) t("Root 接管方式", "Root driver") else t("网络共享", "Tethering"), dismiss,
         enabled = editable, onApply = {
             model.save(completed = dismiss) {
-                it.copy(bpf = selected == "bpf2socks", rootTun = selected == "Root TUN",
+                it.copy(bpf = selected == "bpf2socks", rootTun = selected == "Root TUN", rootDnsV6 = dnsV6,
                     sharing = if (selected == "TPROXY") sharing else emptySet())
             }
         }) {
@@ -330,6 +331,12 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                 else -> t("支持本机和共享设备。若能测出延迟但无法联网，请尝试 Root TUN。",
                     "Supports this device and tethering. If probes work but apps are offline, try Root TUN.")
             })
+            if (p.rootDomainDns) {
+                Toggle(Icons.Rounded.Lan, t("返回 IPv6 地址", "Return IPv6 addresses"),
+                    t("仅影响自动 DNS。双栈网络打开网页慢时，可关闭后重试。仍接管 IPv6 流量。",
+                        "Automatic DNS only. If pages stall on dual-stack networks, try turning this off. IPv6 traffic stays intercepted."),
+                    dnsV6) { dnsV6 = it }
+            }
         } else {
             Hint(t("请先打开系统共享，再启动代理。只接管已识别的下游接口。共享设备会使用你的节点流量。",
                 "Enable system tethering before starting. Only confirmed downstream interfaces use your data plan."))

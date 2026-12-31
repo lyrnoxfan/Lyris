@@ -327,7 +327,12 @@ struct Session {
     active: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Session {
-    async fn request(&self, path: &str, key: Option<&str>, track: bool) -> Result<Stream> {
+    async fn request(
+        &self,
+        path: &str,
+        key: Option<&str>,
+        opening: Option<&Request>,
+    ) -> Result<Stream> {
         let mut builder = http::Request::post(format!("https://{}{path}", self.origin))
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
             .header(http::header::ACCEPT, "*/*");
@@ -336,10 +341,22 @@ impl Session {
             value.set_sensitive(true);
             builder = builder.header(http::header::AUTHORIZATION, value);
         }
+        // Only an authenticated, exporter-bound session opens flows. Queue
+        // the existing length-prefixed control frame behind the POST headers
+        // without a separate RTT. No early data, application bytes or replay.
+        let initial = if let Some(req) = opening {
+            ensure!(path == "/stream" && key.is_none(), "invalid stream path");
+            let mut frame = Vec::new();
+            wire::send(&mut frame, req).await?;
+            ensure!(frame.len() <= 4100, "oversized request");
+            Some(Bytes::from(frame))
+        } else {
+            None
+        };
         match self.sender.clone() {
             Sender::H2(s) => {
                 // Count in-flight opens, including the wait for response headers.
-                let guard = if track {
+                let guard = if initial.is_some() {
                     self.active
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Some(ActiveGuard(self.active.clone()))
@@ -347,8 +364,11 @@ impl Session {
                     None
                 };
                 let mut sender = s.ready().await?;
-                let (resp, tx) =
+                let (resp, mut tx) =
                     sender.send_request(builder.version(http::Version::HTTP_2).body(())?, false)?;
+                if let Some(frame) = initial {
+                    tx.send_data(frame, false)?;
+                }
                 let resp = resp.await?;
                 ensure!(resp.status() == 200, "HTTP request refused");
                 Ok(h2_body(tx, resp.into_body(), guard))
@@ -357,6 +377,9 @@ impl Session {
                 let mut stream = sender
                     .send_request(builder.version(http::Version::HTTP_3).body(())?)
                     .await?;
+                if let Some(frame) = initial {
+                    stream.send_data(frame).await?;
+                }
                 ensure!(
                     stream.recv_response().await?.status() == 200,
                     "HTTP/3 request refused"
@@ -472,7 +495,7 @@ async fn h3_connect(node: &Node, settings: &lyris::fec::Settings) -> Result<Sess
 pub async fn registration(addr: &str, host: &str, token: &str) -> Result<Stream> {
     h2_connect(addr, host)
         .await?
-        .request("/enroll", Some(&identity::digest(token)), false)
+        .request("/enroll", Some(&identity::digest(token)), None)
         .await
 }
 
@@ -544,7 +567,7 @@ impl Pool {
             }
         };
         let key = identity::digest(identity::decode(&node.cert)?);
-        let stream = session.request("/session", Some(&key), false).await?;
+        let stream = session.request("/session", Some(&key), None).await?;
         let mut auth = tokio_rustls::TlsConnector::from(tls)
             .connect(ServerName::try_from(node.server_name.clone())?, stream)
             .await?;
@@ -641,8 +664,8 @@ impl Pool {
         let session = timeout(SETUP, self.session(node, settings, tls, true)).await??;
 
         let result = async {
-            let mut stream = session.request("/stream", None, true).await?;
-            wire::request(&mut stream, req).await?;
+            let mut stream = session.request("/stream", None, Some(&req)).await?;
+            wire::reply(&mut stream).await?;
             Ok(stream)
         }
         .await;
@@ -652,4 +675,49 @@ impl Pool {
         }
         result
     }
+}
+
+#[tokio::test]
+async fn authenticated_flow_sends_control_before_headers_and_checks_status() -> Result<()> {
+    let (client, server) = tokio::io::duplex(8192);
+    let (sender, driver) = h2::client::handshake(client).await?;
+    let session = Session {
+        sender: Sender::H2(sender),
+        origin: "vpn.test".into(),
+        binding: [0; 32],
+        task: tokio::spawn(async move {
+            let _ = driver.await;
+        }),
+        active: Arc::default(),
+    };
+    let server = tokio::spawn(async move {
+        let mut h2 = h2::server::handshake(server).await?;
+        let (req, mut respond) = h2.accept().await.context("missing POST")??;
+        assert_eq!(req.uri().path(), "/stream");
+        let mut body = req.into_body();
+        let response = async {
+            let frame = body.data().await.context("missing DATA")??;
+            let req: Request = wire::get(&mut frame.as_ref()).await?;
+            assert!(matches!(req, Request::Dns { hops: 0 }));
+            respond.send_response(http::Response::builder().status(403).body(())?, true)?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            _=h2.accept()=>bail!("connection closed early"),
+            result=response=>result?,
+        }
+        let _ = h2.accept().await;
+        Ok::<_, anyhow::Error>(())
+    });
+    let request = Request::Dns { hops: 0 };
+    let open = session.request("/stream", None, Some(&request));
+    let err = timeout(Duration::from_secs(2), open)
+        .await?
+        .err()
+        .context("accepted refusal")?;
+    assert_eq!(err.to_string(), "HTTP request refused");
+    assert_eq!(session.active.load(std::sync::atomic::Ordering::Relaxed), 0);
+    drop(session);
+    server.await??;
+    Ok(())
 }

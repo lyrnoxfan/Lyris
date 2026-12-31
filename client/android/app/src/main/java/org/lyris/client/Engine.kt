@@ -51,6 +51,7 @@ data class Reading(
     val quicFallbacks: Long? = null, val fecSent: Long? = null, val fecSkipped: Long? = null,
     val rootSessions: Long? = null, val rootDnsQueries: Long? = null, val rootDnsFailures: Long? = null,
     val rootDnsSent: Long? = null, val rootTcpOpened: Long? = null, val rootTcpFailures: Long? = null,
+    val networkResets: Long? = null,
     val quicSent: Long? = null, val quicCwnd: Long? = null, val quicMtu: Long? = null, val quicMinRtt: Long? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
@@ -87,6 +88,7 @@ data class Reading(
             j.counter("quic_fallbacks"), j.counter("fec_sent"), j.counter("fec_skipped"),
             j.counter("root_sessions"), j.counter("root_dns_queries"), j.counter("root_dns_failures"),
             j.counter("root_dns_sent"), j.counter("root_tcp_opened"), j.counter("root_tcp_failures"),
+            j.counter("network_resets"),
             j.counter("quic_sent"), j.counter("quic_cwnd"), j.counter("quic_mtu"), j.counter("quic_min_rtt"))
     }
 }

@@ -273,7 +273,7 @@ impl Service {
         if let Some(n) = &self.next {
             return n.udp(t, hops + 1).await;
         }
-        Packet::direct(self.resolve(&t).await?[0]).await
+        Packet::direct(&self.resolve(&t).await?).await
     }
     async fn process(
         &self,

@@ -147,6 +147,7 @@ impl Stats {
         "quic_mtu":self.quic_mtu.load(Relaxed),"quic_min_rtt":self.quic_min_rtt.load(Relaxed),
         "fec_sent":self.fec_sent.load(Relaxed),"fec_skipped":self.fec_skipped.load(Relaxed),
         "send_drops":self.send_drops.load(Relaxed),"queue_drops":self.queue_drops.load(Relaxed),"lost_packets":self.lost_packets.load(Relaxed),"recovered":self.recovered.load(Relaxed),"root_sessions":self.root_sessions.load(Relaxed),
+        "network_resets":self.network_epoch.load(Relaxed),
         "root_dns_sent":self.root_dns_sent.load(Relaxed),
         "root_tcp_opened":self.root_tcp_opened.load(Relaxed),
         "root_tcp_failures":self.root_tcp_failures.load(Relaxed),

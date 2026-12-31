@@ -1,3 +1,19 @@
+# 0.3.21 验证记录
+
+- 格式、Clippy、78 项常规 Rust 测试通过，另有 4 项默认跳过。单独运行 scripts/test-root-tun.sh、scripts/test-tproxy.sh（含纯 TPROXY）、tests/web.py、tests/vpn.py（域名 h2、h3、https）通过。覆盖无 IPv6 路由时的 UDP 地址回退、开流拒绝、网卡属性通知和清理。
+- Linux x86_64 同机隔离网络，0.3.20 服务端，分别运行 0.3.20 与 0.3.21 release 客户端，performance 预设，localhost 入口与测试证书。每项 3 轮，每轮 5 次取中位数，再取轮中位数。TCP 首字节包括应用连接和首次回显，下载从首字节后计时。吞吐单位 Mbps。
+- tests/vpn.py 使用 LYRIS_VPN_BENCH=1 LYRIS_VPN_BENCH_MIB=12 LYRIS_TEST_DOWNLOAD=1 LYRIS_VPN_PRESET=performance LYRIS_VPN_DOMAIN=1，指定 LYRIS_VPN_TRANSPORT、LYRIS_BIN 和 LYRIS_VPN_CLIENT_BIN，Root TUN 另设 LYRIS_TEST_PEER，延迟链路设 LYRIS_TEST_RTT=40。
+
+| 入口 | 额外 RTT (ms) | 首字节 (ms) | TCP 回显 | TCP 下载 |
+|---|---:|---:|---:|---:|
+| Root TUN h2 | 0 | 3.24 → 2.57 | 1009.24 → 1123.91 | 3282.84 → 3194.53 |
+| Root TUN h2 | 40 | 124.24 → 84.26 | 651.23 → 648.04 | 1606.14 → 1586.05 |
+| VPN h2 | 0 | 2.98 → 3.9 | 2538.38 → 2122.63 | 6096.01 → 6610.01 |
+| Root TUN h3 | 0 | 4.3 → 3.63 | 644.05 → 840.83 | 2426.36 → 2185.17 |
+| VPN h3 | 0 | 2.66 → 3.45 | 1072.22 → 1555.39 | 3531.62 → 3679.8 |
+
+模拟 40 ms 链路首字节缩短约一次往返。吞吐没有一致提升，尤其 VPN h2 回显和 Root TUN h3 下载下降。未保留实验性的本地 MSS 改写。未测 Android 真机、公网带宽、实际 eBPF 挂载或 IPv6 mangle 自动打标。
+
 # 0.3.20 验证记录
 
 - 新增 `bash scripts/test-root-tun.sh`。通过独立用户及网络命名空间内的 veth、TUN、HTTP/2、HTTP/3 和自动模式，验证普通 IPv4 应用套接字、mangle OUTPUT、独立路由表、TCP/UDP DNS、FakeIP、域名节点、出口解析及 TCP/UDP 回包。客户端和服务端只连接隔离环境，测试域名使用本地证书。测试内仅映射 UID 0，在测试命名空间临时移除两个针对该 UID 的豁免，靠回环豁免保护上游，不能验证手机多 UID 行为。

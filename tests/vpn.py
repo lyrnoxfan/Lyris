@@ -138,7 +138,7 @@ def resolve(host, tcp, mark=None):
 def root_web(tmp, stack, node, stream, packet, logs):
     """Feed the Root Unix bridge from UID 0 inside the isolated namespace."""
     save(tmp / "root.json", dict(mode="proxy", nodes=[node], transparent=True,
-         guard="guard.sock", dns={"fake_ip": {"ttl": 5}}))
+         guard="guard.sock", preset=os.getenv("LYRIS_VPN_PRESET", "auto"), dns={"fake_ip": {"ttl": 5}}))
     proc = launch(tmp, "client", "root.json")
     stack.callback(stop, proc)
     guard = tmp / "guard.sock"
@@ -177,7 +177,82 @@ def root_web(tmp, stack, node, stream, packet, logs):
     print("PASS Root bridge, local FakeIP, exit DNS, TCP and UDP", node["transport"])
 
 
-def root_tun(tmp, stack, node, stream, packet, logs):
+def benchmark(label, fake, stream, node, delay):
+    # Each sample uses the real TUN and an authenticated tunnel. Exclude
+    # DNS and connection setup from bulk throughput. Never touch host links.
+    import statistics
+
+    if os.getenv("LYRIS_VPN_OVERLAP") == "1":
+        # Time a second flow with the first flow still in use.
+        with socket.create_connection((fake, stream), timeout=15) as busy:
+            busy.sendall(b"a")
+            assert busy.recv(1) == b"a"
+            started = time.perf_counter()
+            with socket.create_connection((fake, stream), timeout=15) as second:
+                second.sendall(b"b")
+                assert second.recv(1) == b"b"
+                print("Overlap ms", round((time.perf_counter() - started) * 1000, 2), flush=True)
+            busy.sendall(b"c")
+            assert busy.recv(1) == b"c"
+    first, rates, segments = [], [], []
+    mib = int(os.getenv("LYRIS_VPN_BENCH_MIB", "2"))
+    assert 1 <= mib <= 64
+    body = secrets.token_bytes(mib * 1024 * 1024)
+    for _ in range(5):
+        started = time.perf_counter()
+        with socket.create_connection((fake, stream), timeout=15) as s:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.sendall(b"x")
+            assert s.recv(1) == b"x"
+            first.append((time.perf_counter() - started) * 1000)
+            started = time.perf_counter()
+            if mib > 2:
+                # Drain replies concurrently to avoid filling both windows.
+                import concurrent.futures
+
+                with concurrent.futures.ThreadPoolExecutor(1) as sender:
+                    sent = sender.submit(s.sendall, body)
+                    with s.makefile("rb") as reader:
+                        assert reader.read(len(body)) == body
+                    sent.result()
+            else:
+                s.sendall(body)
+                with s.makefile("rb") as reader:
+                    assert reader.read(len(body)) == body
+            rates.append(len(body) * 8 / (time.perf_counter() - started) / 1e6)
+            info = s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 24)
+            segments.append(struct.unpack_from("=I", info, 20)[0])  # tcpi_rcv_mss
+    print(label, node["transport"], "added payload RTT ms", delay, "first byte ms", round(statistics.median(first), 2),
+          "echo Mbit/s", round(statistics.median(rates), 2), "receive MSS", statistics.median(segments), flush=True)
+    if os.getenv("LYRIS_TEST_DOWNLOAD") == "1":
+        import concurrent.futures
+
+        def download(listener):
+            with listener.accept()[0] as peer:
+                assert peer.recv(1) == b"d"
+                peer.sendall(body)
+
+        rates = []
+        with socket.socket() as listener, concurrent.futures.ThreadPoolExecutor(1) as sender:
+            listener.bind((IP, 0))
+            listener.listen()
+            listener.settimeout(15)
+            for _ in range(5):
+                sent = sender.submit(download, listener)
+                with socket.create_connection((fake, listener.getsockname()[1]), timeout=15) as s:
+                    s.sendall(b"d")
+                    with s.makefile("rb") as reader:
+                        assert reader.read(1) == body[:1]
+                        started = time.perf_counter()
+                        rest = reader.read(len(body) - 1)
+                        elapsed = time.perf_counter() - started
+                        assert rest == body[1:]
+                    sent.result()
+                    rates.append(len(rest) * 8 / elapsed / 1e6)
+        print(label, node["transport"], "download Mbit/s", round(statistics.median(rates), 2), flush=True)
+
+
+def root_tun(tmp, stack, node, stream, packet, logs, delay):
     # An isolated veth provides a real initial egress route. Neither end
     # connects to a network. IPv4 exercises the full OUTPUT path without SO_MARK.
     ip("link", "add", "up0", "type", "veth", "peer", "name", "up1")
@@ -188,7 +263,7 @@ def root_tun(tmp, stack, node, stream, packet, logs):
     ip("-6", "addr", "add", "2001:db8::10/64", "dev", "up0", "nodad")
     ip("-6", "route", "add", "default", "dev", "up0")
     save(tmp / "root.json", dict(mode="proxy", nodes=[node], transparent=True,
-         guard="guard.sock", dns={"fake_ip": {"ttl": 5}}))
+         guard="guard.sock", preset=os.getenv("LYRIS_VPN_PRESET", "auto"), dns={"fake_ip": {"ttl": 5}}))
     client = launch(tmp, "client", "root.json")
     stack.callback(stop, client)
 
@@ -219,6 +294,8 @@ def root_tun(tmp, stack, node, stream, packet, logs):
         udp.settimeout(8)
         udp.sendto(b"world", (fake, packet))
         assert udp.recvfrom(64) == (b"world", (fake, packet))
+    if os.getenv("LYRIS_VPN_BENCH") == "1":
+        benchmark("Root TUN", fake, stream, node, delay)
     mark = int((tmp / "attached").read_text())
     fake6 = resolve("2001:db8::53", False, mark)
     assert fake6.startswith("2001:2:")
@@ -318,7 +395,7 @@ def run(tmp, stack):
     if os.getenv("LYRIS_VPN_DOMAIN") == "1":
         node["addr"] = "localhost:" + node["addr"].rsplit(":", 1)[1]
     if os.getenv("LYRIS_TEST_PEER"):
-        return root_tun(tmp, stack, node, stream, packet, logs)
+        return root_tun(tmp, stack, node, stream, packet, logs, delay)
     if os.getenv("LYRIS_ROOT_WEB") == "1":
         return root_web(tmp, stack, node, stream, packet, logs)
     pressure = os.getenv("LYRIS_VPN_DNS_PRESSURE") == "1"
@@ -465,51 +542,7 @@ def run(tmp, stack):
                 print("UDP echo", node["transport"], host, "Mbit/s", round(statistics.median(rates), 2))
         cli("network", "control.sock", cwd=tmp)
     if os.getenv("LYRIS_VPN_BENCH") == "1":
-        # Each sample uses the real TUN and an authenticated tunnel. Exclude
-        # DNS and connection setup from bulk throughput. Never touch host links.
-        import statistics
-
-        fake = resolve("10.77.0.1", False)
-        if os.getenv("LYRIS_VPN_OVERLAP") == "1":
-            # Time a second flow with the first flow still in use.
-            with socket.create_connection((fake, stream), timeout=15) as busy:
-                busy.sendall(b"a")
-                assert busy.recv(1) == b"a"
-                started = time.perf_counter()
-                with socket.create_connection((fake, stream), timeout=15) as second:
-                    second.sendall(b"b")
-                    assert second.recv(1) == b"b"
-                    print("Overlap ms", round((time.perf_counter() - started) * 1000, 2), flush=True)
-                busy.sendall(b"c")
-                assert busy.recv(1) == b"c"
-        first, rates = [], []
-        mib = int(os.getenv("LYRIS_VPN_BENCH_MIB", "2"))
-        assert 1 <= mib <= 64
-        body = secrets.token_bytes(mib * 1024 * 1024)
-        for _ in range(5):
-            started = time.perf_counter()
-            with socket.create_connection((fake, stream), timeout=15) as s:
-                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                s.sendall(b"x")
-                assert s.recv(1) == b"x"
-                first.append((time.perf_counter() - started) * 1000)
-                started = time.perf_counter()
-                if mib > 2:
-                    # Drain replies concurrently to avoid filling both windows.
-                    import concurrent.futures
-
-                    with concurrent.futures.ThreadPoolExecutor(1) as sender:
-                        sent = sender.submit(s.sendall, body)
-                        with s.makefile("rb") as reader:
-                            assert reader.read(len(body)) == body
-                        sent.result()
-                else:
-                    s.sendall(body)
-                    with s.makefile("rb") as reader:
-                        assert reader.read(len(body)) == body
-                rates.append(len(body) * 8 / (time.perf_counter() - started) / 1e6)
-        print("TUN", node["transport"], "added payload RTT ms", delay, "first byte ms", round(statistics.median(first), 2),
-              "echo Mbit/s", round(statistics.median(rates), 2), flush=True)
+        benchmark("VPN", resolve("10.77.0.1", False), stream, node, delay)
     assert logs
     cli("stop", "control.sock", cwd=tmp)
     assert proc.wait(7) == 0

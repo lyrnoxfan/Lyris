@@ -237,6 +237,7 @@ data class Profile(
     val activeChain: String? = null,
     val bpf: Boolean = false,
     val rootTun: Boolean = false,
+    val rootDnsV6: Boolean = true,
     val sharing: Set<String> = emptySet(),
 ) {
     init {
@@ -361,7 +362,9 @@ data class Profile(
             .put("rules", JSONArray(rules)).put("max_connections", limits)
             .put("upstreams", JSONObject(upstreams)).apply {
                 if (root) put("guard", File(dir, "guard.sock").absolutePath)
-                if (rootDomainDns) put("dns", JSONObject().put("fake_ip", JSONObject().put("ttl", 5)))
+                if (rootDomainDns) put("dns", JSONObject().put("fake_ip", JSONObject().put("ttl", 5)).apply {
+                    if (!rootDnsV6) put("strategy", "ipv4_only")
+                })
                 else if (dns.isNotBlank()) put("dns", JSONObject(dns))
                 if (preset == "custom") put("custom", JSONObject(custom))
             }.toString().also { require(it.toByteArray().size <= MAX_CONFIG) }
@@ -370,7 +373,7 @@ data class Profile(
     fun serialize(): ByteArray = JSONObject()
         .put("v", 1).put("mode", mode).put("preset", preset).put("root", root).put("vpn", vpn)
         .put("lan", lan).put("reviewRequired", reviewRequired)
-        .put("bpf", bpf).put("rootTun", rootTun).put("sharing", JSONArray(sharing.toList()))
+        .put("bpf", bpf).put("rootTun", rootTun).put("rootDnsV6", rootDnsV6).put("sharing", JSONArray(sharing.toList()))
         .put("rules", rules).put("dns", dns).put("custom", custom).put("upstreams", upstreams)
         .put("theme", theme).put("accent", accent).put("language", language)
         .put("startOnBoot", startOnBoot).put("subscription", subscription)
@@ -405,6 +408,7 @@ data class Profile(
                 lan = j.getBoolean("lan"), reviewRequired = restricted,
                 bpf = !restricted && j.optBoolean("bpf"),
                 rootTun = !restricted && j.optBoolean("rootTun"),
+                rootDnsV6 = j.optBoolean("rootDnsV6", true),
                 sharing = if (restricted || !j.has("sharing")) emptySet() else j.getJSONArray("sharing").let { a ->
                     require(a.length() <= sharingKinds.size)
                     List(a.length()) { a.getString(it) }.toSet()

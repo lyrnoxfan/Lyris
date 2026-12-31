@@ -372,15 +372,35 @@ fn route_events() -> io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> 
     }
 }
 
-fn event(fd: &std::os::fd::OwnedFd) -> io::Result<Option<bool>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NetworkEvent {
+    check_link: bool,
+    reset: bool,
+}
+
+fn classify(header: &[u8; 32], n: usize) -> NetworkEvent {
+    // Linux rtnetlink: nlmsghdr followed by ifinfomsg. A NEWLINK
+    // notification also covers metadata (e.g. wireless stats). Always
+    // recheck conflicts, but don't tear down sessions for those updates.
+    let kind = u16::from_ne_bytes([header[4], header[5]]);
+    let changed = u32::from_ne_bytes(header[28..32].try_into().unwrap());
+    const UP_OR_RUNNING: u32 = 0x1 | 0x40 | 0x10000; // UP, RUNNING, LOWER_UP
+    NetworkEvent {
+        check_link: matches!(kind, 16 | 17),
+        reset: kind != 16 || n < 32 || changed & UP_OR_RUNNING != 0,
+    }
+}
+
+fn event(fd: &std::os::fd::OwnedFd) -> io::Result<Option<NetworkEvent>> {
     use std::os::fd::AsRawFd;
-    let mut header = [0u8; 16];
+    let mut header = [0u8; 32];
+    let n;
     // SAFETY: both buffers are live and their sizes are explicitly supplied.
-    // Only inspect the kernel sender and message type. Ignore all attributes.
+    // Inspect only the sender and fixed headers. Ignore all attributes.
     unsafe {
         let mut src: libc::sockaddr_nl = std::mem::zeroed();
         let mut len = std::mem::size_of_val(&src) as libc::socklen_t;
-        let n = libc::recvfrom(
+        n = libc::recvfrom(
             fd.as_raw_fd(),
             header.as_mut_ptr().cast(),
             header.len(),
@@ -391,7 +411,10 @@ fn event(fd: &std::os::fd::OwnedFd) -> io::Result<Option<bool>> {
         if n < 0 {
             let e = io::Error::last_os_error();
             if e.raw_os_error() == Some(libc::ENOBUFS) {
-                return Ok(Some(true));
+                return Ok(Some(NetworkEvent {
+                    check_link: true,
+                    reset: true,
+                }));
             }
             return Err(e);
         }
@@ -399,11 +422,7 @@ fn event(fd: &std::os::fd::OwnedFd) -> io::Result<Option<bool>> {
             return Ok(None);
         }
     }
-    // RTM_NEWLINK or RTM_DELLINK can indicate an overlapping VPN.
-    Ok(Some(matches!(
-        u16::from_ne_bytes([header[4], header[5]]),
-        16 | 17
-    )))
+    Ok(Some(classify(&header, n as usize)))
 }
 
 pub(super) async fn network_events(
@@ -419,8 +438,8 @@ pub(super) async fn network_events(
         return std::future::pending().await;
     };
     loop {
-        let mut link = match events.async_io(Interest::READABLE, event).await {
-            Ok(Some(link)) => link,
+        let mut batch = match events.async_io(Interest::READABLE, event).await {
+            Ok(Some(event)) => event,
             Ok(None) => continue,
             Err(_) if !lease.sharing() => return std::future::pending().await,
             Err(e) => return Err(e.into()),
@@ -429,15 +448,43 @@ pub(super) async fn network_events(
         tokio::time::sleep(Duration::from_millis(450)).await;
         for _ in 0..255 {
             match event(events.get_ref()) {
-                Ok(Some(v)) => link |= v,
+                Ok(Some(v)) => {
+                    batch.check_link |= v.check_link;
+                    batch.reset |= v.reset;
+                }
                 Ok(None) => continue,
                 Err(_) => break,
             }
         }
-        if link {
+        if batch.check_link {
             super::rules::check_tunnel()?;
         }
         lease.check_sharing()?;
-        health.write_u8(4).await?;
+        if batch.reset {
+            health.write_u8(4).await?;
+        }
+    }
+}
+
+#[test]
+fn metadata_checks_conflicts_without_flushing_tunnels() {
+    let mut header = [0; 32];
+    header[4..6].copy_from_slice(&16u16.to_ne_bytes());
+    assert_eq!(
+        classify(&header, 32),
+        NetworkEvent {
+            check_link: true,
+            reset: false
+        }
+    );
+    assert!(classify(&header, 16).reset);
+    for change in [1u32, 0x40, 0x10000, u32::MAX] {
+        header[28..].copy_from_slice(&change.to_ne_bytes());
+        assert!(classify(&header, 32).reset);
+    }
+    for kind in [17u16, 20, 21, 24, 25] {
+        header[4..6].copy_from_slice(&kind.to_ne_bytes());
+        header[28..].fill(0);
+        assert!(classify(&header, 32).reset);
     }
 }
