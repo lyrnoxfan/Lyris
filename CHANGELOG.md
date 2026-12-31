@@ -1,3 +1,10 @@
+# 0.3.18
+
+- 修复 Android 14–17 Root 模式下切换至其他应用后断网：`ProxyService` 在 Root 模式下保持前台服务常驻、后台监听网络变化与套接字存活，并在进程重建后自动重连，避免 `app_uid` 在后台被系统 `BpfNetMaps`/应用冻结阻断。
+- 修复 Root TPROXY 与 bpf2socks 兼容问题：TPROXY `OUTPUT` 钩子改为 `-A OUTPUT` 追加（防止 Android/OEM `CONNMARK` 清除 fwmark），Android 启用 `NETLINK_SOCK_DIAG` 属主查询，放行 IPsec UDP `500`/`4500`，全局接管支持 `netd` Private DNS DoT `tcp:853`；修复 `bpf2socks` UDP 桥接在 1 秒空闲 DNS 通道关闭瞬间的丢包竞态。
+- 支持自定义 DNS（`udp://`、`tcp://`、`tls://`、`https://`）通过代理隧道转发（新增可选字段 `via: "proxy"`，服务端禁用）；Android DNS 设置为 DoH/DoT 新增“通过代理连接”开关且在非直连模式默认开启，解决大陆填写 Google/Cloudflare DNS 直连被阻断问题；隧道 DNS 写完后干净半关闭流避免 HTTP/2 `RST_STREAM` 竞态。
+- 优化 VPN 与 HTTPS v2 吞吐：`vpn.rs` 将 `smoltcp` runner、TUN 读写与分发拆为独立并发任务并将 TCP 收发缓冲提升至 2 MiB；HTTP/2 帧上限提升至 256 KiB、连接窗口至 32 MiB、管道缓冲至 1 MiB、接收方向批量排空多帧并引入按需 4 连接 HTTP/2 连接池（消除单 TCP 跨境瓶颈与队头阻塞）；Release 启用 `lto = "thin"`。建议客户端与服务端同步升级。
+
 # 0.3.17
 
 - HTTPS v2 客户端与服务端直接读取 HTTP/2、HTTP/3 响应体，移除接收方向的一次中转复制。HTTP/3 合并已经就绪的分片，HTTP/2 单流接收窗口调整为 16 MiB，最大帧为 64 KiB。建议两端一起升级。

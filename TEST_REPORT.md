@@ -1,4 +1,4 @@
-# 0.3.17+ 验证记录
+# 0.3.18 验证记录
 
 - 针对 Android 17（API 37）真机诊断日志（`root_dns_queries: 112`、`root_dns_failures: 110`、`transport: h2`）定位并修复三类根因：
   1. Root 模式下 `ProxyService` 保持前台服务（`Root · bpf2socks` / `Root · TPROXY`）与网络监听，防止 `app_uid` 切后台被 Android `BpfNetMaps` 阻断；TPROXY `OUTPUT` 改为 `-A OUTPUT` 追加、Android 目标启用 `NETLINK_SOCK_DIAG`、放行 IPsec UDP `500`/`4500`、放开 `netd`（`uid=0`）Private DNS DoT `tcp:853` 接管；修复 `bpf2socks` UDP 桥接在 1 秒空闲 DNS 通道关闭瞬间的丢包竞态。
