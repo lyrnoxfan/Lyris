@@ -499,7 +499,8 @@ pub(super) async fn udp_loop(
             old.worker.abort();
         }
         if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(key) {
-            let Ok(permit) = limit.clone().try_acquire_owned() else {
+            let Ok(permit) = crate::client::flow_slot(&limit, &super::GUARD_DNS, dest.port())
+            else {
                 continue;
             };
             let expected = if verify_uid {

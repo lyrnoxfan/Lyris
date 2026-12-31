@@ -29,6 +29,9 @@ use tokio::{
     time::timeout,
 };
 
+static GUARD_DNS: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(crate::client::DNS_RESERVE)));
+
 #[derive(clap::Args)]
 pub struct Options {
     pub path: PathBuf,
@@ -198,7 +201,7 @@ async fn tcp_loop(
         if dest.ip().is_loopback() {
             continue;
         }
-        let Ok(permit) = limit.clone().try_acquire_owned() else {
+        let Ok(permit) = crate::client::flow_slot(&limit, &GUARD_DNS, dest.port()) else {
             continue;
         };
         let opt = opt.clone();
@@ -246,7 +249,7 @@ pub async fn serve(path: &str, state: State) -> Result<()> {
                 if local.peer_cred()?.uid()!=0 {continue}
                 let app=state.borrow().clone();
                 // One long-lived health channel in addition to the data streams.
-                if workers.len()>app.cfg.max_connections {continue}
+                if workers.len()>app.cfg.max_connections + crate::client::DNS_RESERVE {continue}
                 workers.spawn(handle(local,app,state.clone()));
             },
             Some(result) = workers.join_next() => {
@@ -290,8 +293,8 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
         2 => {}
         _ => bail!("guard protocol"),
     }
-    let _slot = app.limit.clone().try_acquire_owned()?;
     let origin: Origin = timeout(SETUP, wire::get(&mut local)).await??;
+    let _slot = crate::client::flow_slot(&app.limit, &crate::client::CORE_DNS, origin.dest.port())?;
     let t = Target::new(origin.dest.ip().to_string(), origin.dest.port())?;
     ensure!(
         origin.uid.is_some() || !app.router.requires_uid(),

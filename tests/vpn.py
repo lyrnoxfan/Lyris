@@ -181,12 +181,14 @@ def run(tmp, stack):
         assert node["transport"] == "tcp"
         front = delayed_link(stack, int(node["addr"].split(":")[-1]), delay)
         node["addr"] = f"{IP}:{front}"
+    pressure = os.getenv("LYRIS_VPN_DNS_PRESSURE") == "1"
     mixed = port()
     save(
         tmp / "client.json",
         {
             "listen": f"{IP}:{mixed}",
             "nodes": [node],
+            **({"max_connections": 1} if pressure else {}),
             "mode": "rules",
             "dns": {"fake_ip": {}},
         },
@@ -203,6 +205,17 @@ def run(tmp, stack):
     for host in ("10.77.0.1", "fd77:1975::1"):
         fake = resolve(host, False)
         assert fake.startswith("2001:2:" if ":" in host else ("198.18.", "198.19."))
+        if pressure:
+            # Hold the only data slot while resolving over both transports.
+            with socket.create_connection((fake, stream), timeout=10) as busy:
+                busy.sendall(b"busy")
+                assert read(busy, 4) == b"busy"
+                assert resolve(host, False) == fake
+                assert resolve(host, True) == fake
+                busy.sendall(b"live")
+                assert read(busy, 4) == b"live"
+            print("PASS DNS under single-slot saturation")
+            return
         assert fake == resolve(host, True)
         # The first application flow after DNS must carry the TLS handshake.
         with trust.wrap_socket(

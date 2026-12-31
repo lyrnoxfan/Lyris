@@ -282,17 +282,18 @@ private const val CHAINS = "\u0000"
                 model.probes.update { it - names }
                 // All three workers inherit the Compose main dispatcher. Claim
                 // the next node before suspending so slow nodes never hold a batch.
+                val generation = model.probeGeneration
                 val pending = targets.iterator()
                 coroutineScope {
                     repeat(minOf(3, targets.size)) {
                         launch {
-                            while (pending.hasNext()) {
+                            while (generation == model.probeGeneration && pending.hasNext()) {
                                 ensureActive()
                                 val node = pending.next()
                                 val elapsed = runCatching { model.native.probe(node, p) }.getOrDefault(-1L)
                                 ensureActive()
                                 val current = model.config.value
-                                if (current != null && current.preset == p.preset && current.custom == p.custom &&
+                                if (generation == model.probeGeneration && current != null && current.preset == p.preset && current.custom == p.custom &&
                                     current.nodes.any { it.sameConfig(node) }) {
                                     model.probes.update { it + (node.name to elapsed) }
                                 }

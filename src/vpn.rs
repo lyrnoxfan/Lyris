@@ -167,7 +167,7 @@ pub async fn serve(state: State) -> Result<()> {
                 next=tcp.next()=>{
                     let (stream,_,dest)=next.context("VPN TCP stopped")?;
                     let app=state.borrow().clone();
-                    let Ok(slot)=app.limit.clone().try_acquire_owned() else{continue};
+                    let Ok(slot)=crate::client::flow_slot(&app.limit, &crate::client::CORE_DNS, dest.port()) else{continue};
                     tasks.spawn(async move{
                         let _slot=slot;
                         let forward=async{
@@ -185,7 +185,7 @@ pub async fn serve(state: State) -> Result<()> {
                     let app=state.borrow().clone();
                     let pair=(source,dest);
                     if dest.port()==53{
-                        let Ok(slot)=app.limit.clone().try_acquire_owned() else {continue};
+                        let Ok(slot)=crate::client::flow_slot(&app.limit, &crate::client::CORE_DNS, dest.port()) else {continue};
                         let tx=tx.clone();
                         tasks.spawn(async move{
                             let _slot=slot;

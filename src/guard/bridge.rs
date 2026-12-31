@@ -490,7 +490,7 @@ async fn udp_loop(
                     if senders.len() >= 1024 {
                         continue;
                     }
-                    let Ok(permit) = limit.clone().try_acquire_owned() else {
+                    let Ok(permit) = crate::client::flow_slot(&limit, &super::GUARD_DNS, hdr.dst.port()) else {
                         continue;
                     };
                     let (tx, mut rx) = mpsc::channel::<Queued>(32);

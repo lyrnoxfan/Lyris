@@ -25,6 +25,39 @@ use tokio::{
     time::timeout,
 };
 
+// A saturated data plane must still resolve names. Use the normal pool
+// first, and bound additional DNS work independently at both ends of the guard.
+pub const DNS_RESERVE: usize = 8;
+pub static CORE_DNS: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(DNS_RESERVE)));
+
+pub fn flow_slot(
+    limit: &Arc<Semaphore>,
+    reserve: &Arc<Semaphore>,
+    port: u16,
+) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
+    match limit.clone().try_acquire_owned() {
+        Err(tokio::sync::TryAcquireError::NoPermits) if port == 53 => {
+            reserve.clone().try_acquire_owned()
+        }
+        result => result,
+    }
+}
+
+#[test]
+fn dns_survives_connection_pressure_with_a_hard_bound() {
+    let limit = Arc::new(Semaphore::new(1));
+    let reserve = Arc::new(Semaphore::new(1));
+    let busy = flow_slot(&limit, &reserve, 443).unwrap();
+    assert!(flow_slot(&limit, &reserve, 80).is_err());
+    let dns = flow_slot(&limit, &reserve, 53).unwrap();
+    assert!(flow_slot(&limit, &reserve, 53).is_err());
+    drop(dns);
+    assert!(flow_slot(&limit, &reserve, 53).is_ok());
+    drop(busy);
+    assert!(flow_slot(&limit, &reserve, 443).is_ok());
+}
+
 struct Pool {
     nodes: Vec<Arc<Peer>>,
     chain: Option<crate::tunnel::Chain>,

@@ -1,3 +1,8 @@
+# 0.3.10
+
+- Root 与 VPN 在普通连接满载时仍可处理 DNS。核心和 TPROXY 接管层各有 8 个 DNS 备用名额，bpf2socks 的 UDP 入口也使用此机制。非 DNS 流量仍遵守原有连接上限。
+- Android 默认网络变化时清除旧的 Cloudflare 测速结果，忽略切网前尚未完成的测量，停止旧批次继续领取节点。
+
 # 0.3.9
 
 - Root 与 VPN 的节点域名引导解析支持 AAAA。IPv4 解析器返回空地址时补查 IPv6，250 毫秒仍无结果时并发尝试 Cloudflare IPv6 解析器，减少依赖系统 DNS 的情况。

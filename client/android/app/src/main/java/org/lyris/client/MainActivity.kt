@@ -3,6 +3,8 @@ package org.lyris.client
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
@@ -83,7 +85,35 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     val native = Native(app)
     val probes = MutableStateFlow<Map<String, Long>>(emptyMap())
 
+    private val connectivity = app.getSystemService(ConnectivityManager::class.java)
+    private var probeNetwork = connectivity?.activeNetwork
+    var probeGeneration = 0L
+        private set
+
+    private val probeCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = switchNetwork(network)
+        override fun onLost(network: Network) {
+            if (probeNetwork == network) switchNetwork(null)
+        }
+    }
+
+    private fun switchNetwork(network: Network?) {
+        if (network == probeNetwork) return
+        probeNetwork = network
+        probeGeneration++
+        probes.value = emptyMap()
+    }
+
+    override fun onCleared() {
+        runCatching { connectivity?.unregisterNetworkCallback(probeCallback) }
+        super.onCleared()
+    }
+
     init {
+        // Serialize invalidation with the Compose probe workers.
+        runCatching {
+            connectivity?.registerDefaultNetworkCallback(probeCallback, android.os.Handler(app.mainLooper))
+        }
         viewModelScope.launch {
             runCatching { withContext(Dispatchers.IO) { Vault.load(ctx) } }
                 .onSuccess { config.value = it }
