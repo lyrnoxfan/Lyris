@@ -59,7 +59,11 @@ struct Origin {
 }
 impl Options {
     fn accepts(&self, uid: Option<u32>, port: u16) -> bool {
-        if uid == Some(0) && port == 53 && self.include.is_empty() && self.exclude.is_empty() {
+        if uid == Some(0)
+            && matches!(port, 53 | 853)
+            && self.include.is_empty()
+            && self.exclude.is_empty()
+        {
             return true;
         }
         match uid {
@@ -236,7 +240,7 @@ async fn forward_tcp(
         },
     )
     .await?;
-    io::copy_bidirectional_with_sizes(&mut sock, &mut local, 32768, 32768).await?;
+    io::copy_bidirectional_with_sizes(&mut sock, &mut local, 131072, 131072).await?;
     Ok(())
 }
 pub async fn serve(path: &str, state: State) -> Result<()> {

@@ -621,20 +621,6 @@ impl Plan {
             format!("-N {pre}"),
             format!("-A {out} -o lo -j RETURN"),
         ];
-        // Android netd can send DNS as root. Only global capture may
-        // intercept these shared queries. Keep other root traffic exempt.
-        if self.capture_root_dns && self.include.is_empty() && self.exclude.is_empty() {
-            for proto in ["tcp", "udp"] {
-                rules.push(format!(
-                    "-A {out} -m owner --uid-owner 0 -p {proto} ! --dport 53 -j RETURN"
-                ));
-            }
-        } else {
-            rules.push(format!("-A {out} -m owner --uid-owner 0 -j RETURN"));
-        }
-        for uid in [self.uid].into_iter().chain(self.exclude.iter().copied()) {
-            rules.push(format!("-A {out} -m owner --uid-owner {uid} -j RETURN"));
-        }
         let skip: &[&str] = if six {
             &["::/128", "::1/128", "fe80::/10", "ff00::/8"]
         } else {
@@ -649,6 +635,29 @@ impl Plan {
         for cidr in skip {
             rules.push(format!("-A {out} -d {cidr} -j RETURN"));
         }
+        // Exempt IPsec IKE / NAT-T used by carrier VoWiFi and system tunnels.
+        for port in [500u16, 4500u16] {
+            rules.push(format!("-A {out} -p udp --dport {port} -j RETURN"));
+        }
+        for uid in [self.uid].into_iter().chain(self.exclude.iter().copied()) {
+            rules.push(format!("-A {out} -m owner --uid-owner {uid} -j RETURN"));
+        }
+        // Android netd can send DNS (53) and Private DNS DoT (853) as root.
+        // Only global capture may intercept these shared queries. Keep all
+        // other root traffic exempt.
+        if self.capture_root_dns && self.include.is_empty() && self.exclude.is_empty() {
+            let set = format!("-j MARK --set-xmark {m:#x}/{m:#x}");
+            rules.push(format!(
+                "-A {out} -m owner --uid-owner 0 -p udp --dport 53 {set}"
+            ));
+            rules.push(format!(
+                "-A {out} -m owner --uid-owner 0 -p tcp --dport 53 {set}"
+            ));
+            rules.push(format!(
+                "-A {out} -m owner --uid-owner 0 -p tcp --dport 853 {set}"
+            ));
+        }
+        rules.push(format!("-A {out} -m owner --uid-owner 0 -j RETURN"));
         let mut destinations = vec![];
         if self.lan {
             let lan: &[&str] = if six {
@@ -746,10 +755,18 @@ pub(super) fn apply(l: &Lease) -> Result<()> {
         );
         super::daemon::stage(b'A')?;
     }
+    // Insert PREROUTING at head so redirected loopback traffic enters TPROXY
+    // immediately, but append OUTPUT at tail so Android/OEM CONNMARK or QoS
+    // rules in mangle OUTPUT cannot overwrite Lyris's fwmark bit afterward.
     for hook in hooks {
         let (chain, action) = hook.split_once(' ').context("hook")?;
+        let attach = if chain == "OUTPUT" {
+            format!("-w 2 -t mangle -A {chain} {action}")
+        } else {
+            format!("-w 2 -t mangle -I {chain} 1 {action}")
+        };
         for six in families(p.v6) {
-            tool(xt(six), &format!("-w 2 -t mangle -I {chain} 1 {action}"))?;
+            tool(xt(six), &attach)?;
         }
     }
     Ok(())
@@ -1251,10 +1268,12 @@ mod tests {
             );
             global.capture_root_dns = true;
             let all = global.entries(v6, 5011).join("\n");
-            assert!(!all.contains("--uid-owner 0 -j RETURN"));
-            for proto in ["tcp", "udp"] {
-                assert!(all.contains(&format!("--uid-owner 0 -p {proto} ! --dport 53 -j RETURN")));
-            }
+            assert!(all.contains("--uid-owner 0 -p udp --dport 53 -j MARK"));
+            assert!(all.contains("--uid-owner 0 -p tcp --dport 53 -j MARK"));
+            assert!(all.contains("--uid-owner 0 -p tcp --dport 853 -j MARK"));
+            assert!(all.contains("--uid-owner 0 -j RETURN"));
+            assert!(all.contains("-p udp --dport 500 -j RETURN"));
+            assert!(all.contains("-p udp --dport 4500 -j RETURN"));
             assert_eq!(rules.matches("-j TPROXY").count(), 2);
             assert!(!rules.contains(" -F "));
             assert_eq!(

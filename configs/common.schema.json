@@ -182,6 +182,12 @@
             },
             {"type": "null"}
           ]
+        },
+        "via": {
+          "anyOf": [
+            {"type": "string", "pattern": "^(?!(?:direct|block)$)[^/?#@\\s]{1,128}$"},
+            {"type": "null"}
+          ]
         }
       },
       "allOf": [
@@ -200,6 +206,10 @@
             "then": {"required": ["bootstrap"], "properties": {"bootstrap": {"$ref": "#/$defs/ip"}}}
           },
           "else": {"properties": {"bootstrap": {"type": "null"}, "ca_pem": {"type": "null"}}}
+        },
+        {
+          "if": {"required": ["address"], "properties": {"address": {"anyOf": [{"const": "system"}, {"pattern": "^lyris://"}]}}},
+          "then": {"properties": {"via": {"type": "null"}}}
         }
       ]
     },
@@ -231,7 +241,7 @@
         {
           "properties": {
             "fake_ip": {"type": "null"},
-            "servers": {"items": {"properties": {"address": {"not": {"pattern": "^lyris://"}}}}}
+            "servers": {"items": {"properties": {"address": {"not": {"pattern": "^lyris://"}}, "via": {"type": "null"}}}}
           }
         }
       ]

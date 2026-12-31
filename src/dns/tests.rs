@@ -764,3 +764,118 @@ async fn late_udp_survives_mismatched_tcp_reply() -> Result<()> {
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn via_proxy_tunnels_udp_and_doh() -> Result<()> {
+    for bad in [
+        json!({"servers":[{"tag":"x","address":"system","via":"proxy"}]}),
+        json!({"servers":[{"tag":"x","address":"lyris://proxy","via":"proxy"}]}),
+        json!({"servers":[{"tag":"x","address":"udp://8.8.8.8","via":"direct"}]}),
+    ] {
+        assert!(Dns::new(config(bad)).is_err());
+    }
+    struct TcpRelay(SocketAddr);
+    #[async_trait::async_trait]
+    impl DnsRelay for TcpRelay {
+        async fn exchange(&self, _via: &str, _wire: &[u8]) -> Result<Vec<u8>> {
+            bail!("unexpected direct relay")
+        }
+        async fn dial_tcp(&self, via: &str, peer: SocketAddr) -> Result<BoxDnsStream> {
+            assert_eq!(via, "proxy");
+            assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+            Ok(Box::new(tokio::net::TcpStream::connect(self.0).await?))
+        }
+    }
+    // 1. UDP server configured with via="proxy" tunnels over TCP through the relay.
+    let tcp_dns = TcpListener::bind("127.0.0.1:0").await?;
+    let tcp_addr = tcp_dns.local_addr()?;
+    let dns = Dns::new(config(json!({
+        "servers":[{"tag":"g","address":"udp://8.8.8.8:53","via":"proxy"}]
+    })))?
+    .with_relay(Arc::new(TcpRelay(tcp_addr)));
+    let server = async {
+        let (stream, _) = tcp_dns.accept().await?;
+        serve_frame(stream).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    let check = async {
+        let msg = ask(&dns, "proxied.test", RecordType::A).await;
+        assert_eq!(msg.answers.len(), 1);
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(2), async {
+        tokio::try_join!(server, check)
+    })
+    .await??;
+
+    // 2. DoH server configured with via="proxy" runs TLS 1.3 + HTTP/1.1 POST over relay.dial_tcp.
+    let cert = rcgen::generate_simple_self_signed(vec!["dns.google".to_owned()])?;
+    let pem = cert.cert.pem();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(crate::crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key)?;
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+    let doh_srv = TcpListener::bind("127.0.0.1:0").await?;
+    let doh_addr = doh_srv.local_addr()?;
+    let doh_dns = Dns::new(config(json!({
+        "servers":[{
+            "tag":"g",
+            "address":"https://dns.google/dns-query",
+            "bootstrap":"8.8.8.8",
+            "ca_pem": pem,
+            "via":"proxy"
+        }]
+    })))?
+    .with_relay(Arc::new(TcpRelay(doh_addr)));
+    let doh_server = async {
+        let (sock, _) = doh_srv.accept().await?;
+        let mut tls = acceptor.accept(sock).await?;
+        let mut req = Vec::new();
+        let mut b = [0u8; 256];
+        let hdr_end = loop {
+            let n = tls.read(&mut b).await?;
+            req.extend_from_slice(&b[..n]);
+            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let hdrs = std::str::from_utf8(&req[..hdr_end])?;
+        assert!(hdrs.starts_with("POST /dns-query HTTP/1.1\r\n"));
+        let len: usize = hdrs
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())?
+            })
+            .unwrap();
+        let mut body = req[hdr_end..].to_vec();
+        while body.len() < len {
+            let n = tls.read(&mut b).await?;
+            body.extend_from_slice(&b[..n]);
+        }
+        let ans = response(&body[..len]).to_vec()?;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            ans.len()
+        );
+        tls.write_all(resp.as_bytes()).await?;
+        tls.write_all(&ans).await?;
+        tls.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let doh_check = async {
+        let msg = ask(&doh_dns, "doh.test", RecordType::A).await;
+        assert_eq!(msg.answers.len(), 1);
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::try_join!(doh_server, doh_check)
+    })
+    .await??;
+    Ok(())
+}

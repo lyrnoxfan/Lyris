@@ -73,7 +73,7 @@ async fn pump(
 ) -> Result<()> {
     use std::pin::Pin;
     use std::task::Poll;
-    let mut buf = vec![0; 65536];
+    let mut buf = vec![0; 131072];
     let mut dirty = false;
     loop {
         let n = if dirty {
@@ -215,7 +215,7 @@ impl Service {
                     .dns
                     .servers
                     .iter()
-                    .all(|up| !up.address.starts_with("lyris://")),
+                    .all(|up| !up.address.starts_with("lyris://") && up.via.is_none()),
             "server requires real resolution"
         );
         let dns = Dns::new(cfg.dns.clone())?;
@@ -319,7 +319,9 @@ impl Service {
                     }
                 })
                 .await??;
-                wire::write(&mut s, &response).await
+                wire::write(&mut s, &response).await?;
+                let _ = s.shutdown().await;
+                Ok(())
             }
             Request::Udp { target, hops, id } if hops < 8 => {
                 let Ok(mut upstream) = timeout(SETUP, self.udp(target, hops)).await? else {

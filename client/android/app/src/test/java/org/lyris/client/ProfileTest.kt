@@ -285,6 +285,10 @@ class ProfileTest {
         assertEquals("system", endpoint("dns_system").getString("address"))
         assertEquals("tls://dns.example", endpoint("dot", "dns.example", "192.0.2.3").getString("address"))
         assertEquals("192.0.2.3", endpoint("doh", "https://dns.example/query", "192.0.2.3").getString("bootstrap"))
+        assertFalse(endpoint("doh", "https://dns.example/query", "192.0.2.3").has("via"))
+        val proxied = JSONObject(dnsForm("doh", "https://dns.google/dns-query", "8.8.8.8", "auto", false, "{}", viaProxy = true))
+            .getJSONArray("servers").getJSONObject(0)
+        assertEquals("proxy", proxied.getString("via"))
         assertTrue(runCatching { endpoint("doh", "http://dns.example/query") }.isFailure)
         assertTrue(runCatching { endpoint("dot", "dns.example") }.isFailure)
         val advanced = JSONObject(dnsForm("custom", "", "", "auto", true,

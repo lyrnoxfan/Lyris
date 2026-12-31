@@ -448,7 +448,7 @@ async fn tcp_session(mut tcp: TcpStream, opt: Arc<Options>, token: Arc<[u8; 32]>
     tcp.set_nodelay(true)?;
     let hdr = timeout(SETUP, read_tcp_header(&mut tcp, &token[..])).await??;
     let mut remote = timeout(SETUP, channel(&opt, hdr.dst, false)).await??;
-    tokio::io::copy_bidirectional_with_sizes(&mut tcp, &mut remote, 32768, 32768).await?;
+    tokio::io::copy_bidirectional_with_sizes(&mut tcp, &mut remote, 131072, 131072).await?;
     Ok(())
 }
 
@@ -480,52 +480,59 @@ async fn udp_loop(
                 let Ok((hdr, hdr_len)) = decode_flow_header(&buf[..n], true, &token[..]) else {
                     continue;
                 };
-                let payload = &buf[hdr_len..n];
+                let payload = bytes::Bytes::copy_from_slice(&buf[hdr_len..n]);
                 let key = (from, hdr.src, hdr.dst);
-                // A previous DNS worker may have expired before join_next wins.
-                if senders.get(&key).is_some_and(mpsc::Sender::is_closed) {
-                    senders.remove(&key);
-                }
-                if !senders.contains_key(&key) {
-                    if senders.len() >= 1024 {
+                // If an existing worker is still open, deliver directly. If its
+                // channel just closed (for example a 1s-idle DNS worker), drop it
+                // and immediately spawn a fresh worker so the packet is never lost.
+                if let Some(tx) = senders.get(&key) {
+                    if !tx.is_closed() && Queued::offer(tx, payload.clone()) {
                         continue;
                     }
-                    let Ok(permit) = crate::client::flow_slot(&limit, &super::GUARD_DNS, hdr.dst.port()) else {
+                    if tx.is_closed() {
+                        senders.remove(&key);
+                    } else {
                         continue;
-                    };
-                    let (tx, mut rx) = mpsc::channel::<Queued>(32);
-                    senders.insert(key, tx);
-                    let (udp, opt, token) = (udp.clone(), opt.clone(), token.clone());
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let run = async {
-                            let mut upstream = Packet::framed(Box::new(channel(&opt, hdr.dst, true).await?));
-                            let mut reply_buf = vec![0u8; FLOW_META_MAX_HEADER + 65535];
-                            let prefix_len = encode_udp_reply_header(
-                                &mut reply_buf,
-                                hdr.dst,
-                                hdr.src,
-                                &token[..],
-                            )?;
-                            loop {
-                                tokio::select! {
-                                    Some(bytes) = rx.recv() => upstream.send(&bytes).await?,
-                                    n = upstream.recv(&mut reply_buf[prefix_len..]) => {
-                                        let n = n?;
-                                        udp.send_to(&reply_buf[..prefix_len + n], from).await?;
-                                    }
-                                    _ = tokio::time::sleep(IDLE) => break,
-                                }
-                            }
-                            Ok::<_, anyhow::Error>(())
-                        };
-                        if let Err(err) = run.await {
-                            tracing::debug!(%err, "bridge UDP flow closed");
-                        }
-                        key
-                    });
+                    }
                 }
-                Queued::offer(&senders[&key], bytes::Bytes::copy_from_slice(payload));
+                if senders.len() >= 1024 {
+                    continue;
+                }
+                let Ok(permit) = crate::client::flow_slot(&limit, &super::GUARD_DNS, hdr.dst.port()) else {
+                    continue;
+                };
+                let (tx, mut rx) = mpsc::channel::<Queued>(32);
+                Queued::offer(&tx, payload);
+                senders.insert(key, tx);
+                let (udp, opt, token) = (udp.clone(), opt.clone(), token.clone());
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let run = async {
+                        let mut upstream = Packet::framed(Box::new(channel(&opt, hdr.dst, true).await?));
+                        let mut reply_buf = vec![0u8; FLOW_META_MAX_HEADER + 65535];
+                        let prefix_len = encode_udp_reply_header(
+                            &mut reply_buf,
+                            hdr.dst,
+                            hdr.src,
+                            &token[..],
+                        )?;
+                        loop {
+                            tokio::select! {
+                                Some(bytes) = rx.recv() => upstream.send(&bytes).await?,
+                                n = upstream.recv(&mut reply_buf[prefix_len..]) => {
+                                    let n = n?;
+                                    udp.send_to(&reply_buf[..prefix_len + n], from).await?;
+                                }
+                                _ = tokio::time::sleep(IDLE) => break,
+                            }
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    };
+                    if let Err(err) = run.await {
+                        tracing::debug!(%err, "bridge UDP flow closed");
+                    }
+                    key
+                });
             }
         }
     }

@@ -87,6 +87,20 @@ impl DnsRelay for Pool {
         }
         bail!("no DNS route")
     }
+    async fn dial_tcp(&self, via: &str, peer: SocketAddr) -> Result<lyris::dns::BoxDnsStream> {
+        let target = Target::new(peer.ip().to_string(), peer.port())?;
+        if via == "proxy"
+            && let Some(chain) = &self.chain
+        {
+            return Ok(Box::new(timeout(SETUP, chain.tcp(target)).await??));
+        }
+        for n in self.candidates(via) {
+            if let Ok(Ok(stream)) = timeout(SETUP, n.tcp(target.clone(), 0)).await {
+                return Ok(Box::new(stream));
+            }
+        }
+        bail!("no DNS route")
+    }
 }
 // A connected UDP socket or stream tunnel cannot migrate to a new
 // interface. Reopen lazily, keeping the application socket and first packet.
@@ -188,7 +202,11 @@ impl App {
             }
         }
         for upstream in &dns_cfg.servers {
-            if let Some(via) = upstream.address.strip_prefix("lyris://") {
+            if let Some(via) = upstream
+                .address
+                .strip_prefix("lyris://")
+                .or(upstream.via.as_deref())
+            {
                 ensure!(
                     (via == "proxy" && !cfg.nodes.is_empty())
                         || cfg.nodes.iter().any(|n| n.name == via),

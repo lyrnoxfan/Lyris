@@ -1,3 +1,11 @@
+# 0.3.17+ 验证记录
+
+- 针对 Android 17（API 37）真机诊断日志（`root_dns_queries: 112`、`root_dns_failures: 110`、`transport: h2`）定位并修复三类根因：
+  1. Root 模式下 `ProxyService` 保持前台服务（`Root · bpf2socks` / `Root · TPROXY`）与网络监听，防止 `app_uid` 切后台被 Android `BpfNetMaps` 阻断；TPROXY `OUTPUT` 改为 `-A OUTPUT` 追加、Android 目标启用 `NETLINK_SOCK_DIAG`、放行 IPsec UDP `500`/`4500`、放开 `netd`（`uid=0`）Private DNS DoT `tcp:853` 接管；修复 `bpf2socks` UDP 桥接在 1 秒空闲 DNS 通道关闭瞬间的丢包竞态。
+  2. 为 `DnsServer` 新增可选 `via` 字段（支持 `udp://`、`tcp://`、`tls://`、`https://` 经代理隧道转发，服务端禁用 `via`），并在 Android DNS 配置面板对 DoH/DoT 提供“通过代理连接”开关（非直连模式默认开启），同时在 `Peer::dns` 与服务端 `Request::Dns` 写完后干净半关闭流避免 HTTP/2 `RST_STREAM` 竞态。新增 Rust 单元测试 `via_proxy_tunnels_udp_and_doh` 覆盖 TCP 隧道 UDP 与 TLS 1.3 DoH，新增 Android 单元测试验证 `dnsForm(..., viaProxy = true)`。
+  3. VPN 路径将 `smoltcp` runner、TUN 读、TUN 写（快路径直写）、UDP 写与流分发拆分为独立并发任务并增大 TCP 收发缓冲至 2 MiB；HTTP/2 帧上限提升至 256 KiB、连接窗口至 32 MiB、单次读批量消费多帧并按需扩展最多 4 条独立已认证 HTTP/2 连接池（消除单 TCP 跨境 BDP 与队头阻塞），`Cargo.toml` 启用 `lto = "thin"`。
+- 验证结果：`cargo fmt && bash scripts/verify.sh`（全部 Rust 单元测试 + 全部 Python 端到端与 Web/加密 DNS/Schema 测试）、独立命名空间真实 TUN 测试 `python3 tests/vpn.py`（默认、`LYRIS_VPN_TRANSPORT=h2`、`LYRIS_VPN_TRANSPORT=h3`）、以及 Android `./gradlew :app:testDebugUnitTest --rerun-tasks` 全部通过。当前环境内核缺少 `iptable_mangle` 模块，未运行 `scripts/test-tproxy.sh`，真机 Android 17 Root 连通性与公网吞吐仍待实机复测。
+
 # 0.3.17 验证记录
 
 0.3.15 和 0.3.16 的 Android 构建失败，未发布。0.3.17 更新路由页面测试，以下性能数据使用相同网络核心。

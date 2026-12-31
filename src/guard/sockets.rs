@@ -223,7 +223,7 @@ fn scan(
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn diag_query(
     family: u8,
     proto: u8,
@@ -332,7 +332,7 @@ fn diag_query(
     Some(Owner { uid, inode })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn diag_owner(src: SocketAddr, dest: SocketAddr, udp: bool) -> Option<Owner> {
     let proto = if udp {
         libc::IPPROTO_UDP as u8
@@ -380,7 +380,7 @@ pub(super) async fn lookup_owner(
 }
 
 pub(super) fn owner(src: SocketAddr, dest: SocketAddr, udp: bool) -> Option<Owner> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(found) = diag_owner(src, dest, udp) {
         return Some(found);
     }

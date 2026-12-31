@@ -913,8 +913,10 @@ impl Peer {
         }
     }
     pub async fn dns(&self, data: &[u8], hops: u8) -> Result<Vec<u8>> {
+        use tokio::io::AsyncWriteExt;
         let (mut s, _) = self.open(Some(Request::Dns { hops })).await?;
         wire::write(&mut s, data).await?;
+        let _ = s.shutdown().await;
         wire::read(&mut s, 65535).await
     }
 }

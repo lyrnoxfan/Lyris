@@ -37,7 +37,7 @@
 | `tls://resolver.example:853` | 本机直连 DoT，验证 TLS 1.3 和 URL 中的主机身份。 |
 | `https://resolver.example/dns-query` | 本机直连 DoH POST，禁用重定向与系统 HTTP 代理，检查状态、媒体类型和长度。 |
 
-表中的文档地址和域名要替换成实际授权的解析器。明文 DNS 使用数字地址。DoT、DoH 若用域名，必须同时在同一对象中设置数字 `bootstrap`，例如 `{"tag":"office","address":"tls://resolver.example","bootstrap":"192.0.2.1"}`。TLS 默认使用 WebPKI 根库。可用 `ca_pem` 替换为单个私有根的 PEM 文本，仍验证主机名。希望让出口使用 DoH 时，在出口配置 HTTPS 解析器并让客户端选 `lyris://proxy`。
+表中的文档地址和域名要替换成实际授权的解析器。明文 DNS 使用数字地址。DoT、DoH 若用域名，必须同时在同一对象中设置数字 `bootstrap`，例如 `{"tag":"office","address":"tls://resolver.example","bootstrap":"192.0.2.1"}`。TLS 默认使用 WebPKI 根库。可用 `ca_pem` 替换为单个私有根的 PEM 文本，仍验证主机名。在客户端还可设置可选的 `via`（如 `"via":"proxy"` 或节点名）将 `udp://`、`tcp://`、`tls://` 或 `https://` 查询经代理隧道转发（`udp://` 经隧道时自动改用 RFC 1035 TCP 帧，服务端配置不允许设置 `via`）。希望让出口使用 DoH 时，也可以在出口配置 HTTPS 解析器并让客户端选 `lyris://proxy`。
 
 按书写顺序匹配第一个域名后缀，忽略 ASCII 大小写和末尾根点，以标签边界匹配。国际化域名用 ASCII A-label。规则省略 `servers` 时继承默认组，省略 `default` 时仅使用第一台服务器。组内最多八台，超时、证书拒绝、SERVFAIL、问题或事务 ID 不符时按顺序切换。有效 NXDOMAIN 与空成功响应结束查询。所有候选失败返回 SERVFAIL。跨信任域的备用服务器会看到对应查询。
 

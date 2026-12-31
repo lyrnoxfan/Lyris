@@ -364,8 +364,8 @@ pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
             .max_concurrent_streams(128)
             .max_header_list_size(16384)
             .initial_window_size(16 << 20)
-            .max_frame_size(65536)
-            .initial_connection_window_size(24 << 20)
+            .max_frame_size(256 * 1024)
+            .initial_connection_window_size(32 << 20)
             .handshake(io),
     )
     .await??;

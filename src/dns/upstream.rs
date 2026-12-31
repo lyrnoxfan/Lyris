@@ -30,12 +30,19 @@ use tokio_rustls::TlsConnector;
 pub enum Endpoint {
     System,
     Relay(String),
-    Udp(SocketAddr),
-    Tcp(SocketAddr),
+    Udp {
+        peer: SocketAddr,
+        via: Option<String>,
+    },
+    Tcp {
+        peer: SocketAddr,
+        via: Option<String>,
+    },
     Tls {
         peer: SocketAddr,
         name: ServerName<'static>,
         config: Arc<ClientConfig>,
+        via: Option<String>,
     },
     Https(Box<Http>),
 }
@@ -45,6 +52,18 @@ pub struct Http {
     peer: SocketAddr,
     config: ClientConfig,
     client: Mutex<Option<Client>>,
+    via: Option<String>,
+}
+
+fn validate_via(via: &str) -> Result<()> {
+    ensure!(
+        !via.is_empty()
+            && via.len() <= 128
+            && !via.contains(['/', '?', '#', '@'])
+            && !matches!(via, "direct" | "block"),
+        "invalid DNS relay name"
+    );
+    Ok(())
 }
 
 fn tls_config(pem: Option<&str>) -> Result<ClientConfig> {
@@ -67,6 +86,10 @@ fn tls_config(pem: Option<&str>) -> Result<ClientConfig> {
 impl Endpoint {
     pub fn new(server: &DnsServer) -> Result<Self> {
         let addr = server.address.as_str();
+        let via = server.via.as_deref();
+        if let Some(via) = via {
+            validate_via(via)?;
+        }
         if !addr.starts_with("tls://") && !addr.starts_with("https://") {
             ensure!(
                 server.bootstrap.is_none() && server.ca_pem.is_none(),
@@ -74,17 +97,13 @@ impl Endpoint {
             );
         }
         if addr == "system" {
+            ensure!(via.is_none(), "system DNS cannot use via");
             return Ok(Self::System);
         }
-        if let Some(via) = addr.strip_prefix("lyris://") {
-            ensure!(
-                !via.is_empty()
-                    && via.len() <= 128
-                    && !via.contains(['/', '?', '#', '@'])
-                    && !matches!(via, "direct" | "block"),
-                "invalid DNS relay name"
-            );
-            return Ok(Self::Relay(via.to_owned()));
+        if let Some(relay_via) = addr.strip_prefix("lyris://") {
+            ensure!(via.is_none(), "lyris:// DNS cannot combine with via");
+            validate_via(relay_via)?;
+            return Ok(Self::Relay(relay_via.to_owned()));
         }
         let url = Url::parse(addr)?;
         ensure!(
@@ -119,19 +138,22 @@ impl Endpoint {
             "invalid resolver peer"
         );
         let peer = SocketAddr::new(ip, port);
+        let via = via.map(str::to_owned);
         match url.scheme() {
-            "udp" => Ok(Self::Udp(peer)),
-            "tcp" => Ok(Self::Tcp(peer)),
+            "udp" => Ok(Self::Udp { peer, via }),
+            "tcp" => Ok(Self::Tcp { peer, via }),
             "tls" => Ok(Self::Tls {
                 peer,
                 name: ServerName::try_from(host.to_owned())?,
                 config: Arc::new(tls_config(server.ca_pem.as_deref())?),
+                via,
             }),
             "https" => Ok(Self::Https(Box::new(Http {
                 url,
                 peer,
                 config: tls_config(server.ca_pem.as_deref())?,
                 client: Mutex::new(None),
+                via,
             }))),
             _ => bail!("unknown DNS transport"),
         }
@@ -151,8 +173,13 @@ impl Endpoint {
         let conflict = match self {
             Self::System => system_peers().iter().any(same),
             Self::Relay(_) => false,
-            Self::Udp(peer) | Self::Tcp(peer) | Self::Tls { peer, .. } => same(peer),
-            Self::Https(http) => same(&http.peer),
+            Self::Udp { peer, via: None }
+            | Self::Tcp { peer, via: None }
+            | Self::Tls {
+                peer, via: None, ..
+            } => same(peer),
+            Self::Https(http) if http.via.is_none() => same(&http.peer),
+            _ => false,
         };
         ensure!(!conflict, "DNS server points at its listener");
         Ok(())
@@ -172,16 +199,47 @@ impl Endpoint {
                     .exchange(via, wire)
                     .await
             }
-            Self::Udp(peer) => udp(*peer, wire).await,
-            Self::Tcp(peer) => framed(TcpStream::connect(peer).await?, wire).await,
-            Self::Tls { peer, name, config } => {
-                let stream = TcpStream::connect(peer).await?;
-                let tls = TlsConnector::from(config.clone())
-                    .connect(name.clone(), stream)
-                    .await?;
-                framed(tls, wire).await
+            Self::Udp { peer, via: None } => udp(*peer, wire).await,
+            Self::Udp {
+                peer,
+                via: Some(via),
             }
-            Self::Https(http) => http.exchange(wire).await,
+            | Self::Tcp {
+                peer,
+                via: Some(via),
+            } => {
+                let stream = relay
+                    .context("missing DNS relay")?
+                    .dial_tcp(via, *peer)
+                    .await?;
+                framed(stream, wire).await
+            }
+            Self::Tcp { peer, via: None } => framed(TcpStream::connect(peer).await?, wire).await,
+            Self::Tls {
+                peer,
+                name,
+                config,
+                via,
+            } => match via.as_deref() {
+                Some(via) => {
+                    let stream = relay
+                        .context("missing DNS relay")?
+                        .dial_tcp(via, *peer)
+                        .await?;
+                    let tls = TlsConnector::from(config.clone())
+                        .connect(name.clone(), stream)
+                        .await?;
+                    framed(tls, wire).await
+                }
+                None => {
+                    let stream = TcpStream::connect(peer).await?;
+                    let tls = TlsConnector::from(config.clone())
+                        .connect(name.clone(), stream)
+                        .await?;
+                    framed(tls, wire).await
+                }
+            },
+            Self::Https(http) => http.exchange(wire, relay).await,
         }
     }
 }
@@ -205,7 +263,12 @@ impl Http {
         Ok(client)
     }
 
-    async fn exchange(&self, wire: &[u8]) -> Result<Vec<u8>> {
+    async fn exchange(&self, wire: &[u8], relay: Option<&dyn DnsRelay>) -> Result<Vec<u8>> {
+        if let Some(via) = self.via.as_deref() {
+            return self
+                .exchange_via(wire, via, relay.context("missing DNS relay")?)
+                .await;
+        }
         const DNS: &str = "application/dns-message";
         let mut response = self
             .client()?
@@ -237,6 +300,117 @@ impl Http {
             ensure!(body.len() + chunk.len() <= 65535, "DNS HTTP body too long");
             body.extend_from_slice(&chunk);
         }
+        Ok(body)
+    }
+
+    async fn exchange_via(&self, wire: &[u8], via: &str, relay: &dyn DnsRelay) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        const DNS: &str = "application/dns-message";
+        let host = self
+            .url
+            .host_str()
+            .context("missing DNS host")?
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let mut config = self.config.clone();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let stream = relay.dial_tcp(via, self.peer).await?;
+        let mut tls = TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from(host.to_owned())?, stream)
+            .await?;
+        let authority = match self.url.port() {
+            Some(port) => format!("{}:{port}", self.url.host_str().unwrap_or(host)),
+            None => self.url.host_str().unwrap_or(host).to_owned(),
+        };
+        let target = match self.url.query() {
+            Some(q) => format!("{}?{q}", self.url.path()),
+            None => self.url.path().to_owned(),
+        };
+        let request = format!(
+            "POST {target} HTTP/1.1\r\nHost: {authority}\r\nAccept: {DNS}\r\nContent-Type: {DNS}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            wire.len()
+        );
+        tls.write_all(request.as_bytes()).await?;
+        tls.write_all(wire).await?;
+        tls.flush().await?;
+
+        let mut reader = BufReader::new(tls);
+        let mut status = String::new();
+        ensure!(
+            (&mut reader).take(4096).read_line(&mut status).await? > 0,
+            "empty DNS HTTP response"
+        );
+        ensure!(
+            status.starts_with("HTTP/1.1 200 ") || status.starts_with("HTTP/1.0 200 "),
+            "DNS HTTP status"
+        );
+        let mut content_type = String::new();
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        let mut header_bytes = status.len();
+        loop {
+            let mut line = String::new();
+            let n = (&mut reader).take(4096).read_line(&mut line).await?;
+            ensure!(n > 0, "truncated DNS HTTP headers");
+            header_bytes += n;
+            ensure!(header_bytes <= 16384, "DNS HTTP headers too long");
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-type") {
+                    content_type = value.to_owned();
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    content_length = Some(value.parse()?);
+                } else if name.eq_ignore_ascii_case("transfer-encoding")
+                    && value
+                        .split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    chunked = true;
+                }
+            }
+        }
+        ensure!(
+            content_type
+                .split(';')
+                .next()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(DNS)),
+            "DNS HTTP MIME type"
+        );
+        if chunked {
+            let mut body = Vec::new();
+            loop {
+                let mut size_line = String::new();
+                ensure!(
+                    (&mut reader).take(128).read_line(&mut size_line).await? > 0,
+                    "truncated DNS HTTP chunk"
+                );
+                let size_str = size_line.split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_str, 16)?;
+                if size == 0 {
+                    break;
+                }
+                ensure!(body.len() + size <= 65535, "DNS HTTP body too long");
+                let start = body.len();
+                body.resize(start + size, 0);
+                reader.read_exact(&mut body[start..]).await?;
+                let mut crlf = [0u8; 2];
+                reader.read_exact(&mut crlf).await?;
+                ensure!(&crlf == b"\r\n", "malformed DNS HTTP chunk");
+            }
+            return Ok(body);
+        }
+        if let Some(len) = content_length {
+            ensure!(len <= 65535, "DNS HTTP body too long");
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).await?;
+            return Ok(body);
+        }
+        let mut body = Vec::new();
+        let n = (&mut reader).take(65536).read_to_end(&mut body).await?;
+        ensure!(n <= 65535, "DNS HTTP body too long");
         Ok(body)
     }
 }

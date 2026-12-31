@@ -122,8 +122,12 @@ internal object DetachedRoot {
     suspend fun observe(ctx: Context, mode: Sampling, power: Boolean) = withContext(Dispatchers.IO) {
         if (!Engine.state.value.detached) {
             discover(ctx)
-            return@withContext
         }
+        if (!Engine.state.value.detached) return@withContext
+        if (Engine.rootServiceActive) return@withContext
+        // Daemon survived a process restart without a live Foreground Service;
+        // re-attach ProxyService so Android 14-17 keeps our app UID network-exempt.
+        Engine.action(ctx, "start")
         val native = Native(ctx)
         val reader = StatusReader(native::control)
         val networks = SessionNetworks(ctx.getSystemService(ConnectivityManager::class.java), this, true,

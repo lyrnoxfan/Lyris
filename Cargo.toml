@@ -44,5 +44,6 @@ tracing-subscriber = {version="0.3",features=["env-filter"]}
 webpki-roots = "1"
 [profile.release]
 strip = true
+lto = "thin"
 [profile.dev]
 debug = 0

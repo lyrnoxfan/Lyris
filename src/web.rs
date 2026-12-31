@@ -31,10 +31,18 @@ use std::{
 };
 type Receive =
     Box<dyn FnMut(&mut Cx<'_>, &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> + Send>;
+struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 struct Body {
     io: tokio::io::DuplexStream,
     read: Receive,
     _cancel: tokio::sync::oneshot::Sender<()>,
+    _active: Option<ActiveGuard>,
 }
 
 impl tokio::io::AsyncRead for Body {
@@ -84,13 +92,13 @@ async fn drain(
 }
 
 // Read directly into the allocation passed to H2/H3. Keep tiny writes
-// separate so a queued control frame cannot pin an entire 64 KiB slab.
+// separate so a queued control frame cannot pin an entire 128 KiB slab.
 async fn next_chunk(
     r: &mut (impl tokio::io::AsyncRead + Unpin),
     buf: &mut BytesMut,
 ) -> Result<Bytes> {
     if buf.capacity() < 8192 {
-        *buf = BytesMut::with_capacity(65536);
+        *buf = BytesMut::with_capacity(131072);
     }
     let n = r.read_buf(buf).await?;
     if n < 1024 {
@@ -113,24 +121,67 @@ async fn chunks_preserve_short_and_bulk_writes() -> Result<()> {
     Ok(())
 }
 
-// Grant credit only for bytes actually consumed by the application.
-pub fn h2_pipe(mut tx: h2::SendStream<Bytes>, mut rx: h2::RecvStream) -> Stream {
-    let (mut r, app) = tokio::io::duplex(256 * 1024);
+fn h2_body(
+    mut tx: h2::SendStream<Bytes>,
+    mut rx: h2::RecvStream,
+    active: Option<ActiveGuard>,
+) -> Stream {
+    let (mut r, app) = tokio::io::duplex(1024 * 1024);
     let (drop_tx, cancel) = tokio::sync::oneshot::channel();
     let mut pending = Bytes::new();
+    let mut eof = false;
+    let mut deferred = None;
     let read: Receive = Box::new(move |cx, buf| {
-        while pending.is_empty() {
-            match std::task::ready!(rx.poll_data(cx)) {
-                Some(Ok(data)) => pending = data,
+        if let Some(err) = deferred.take() {
+            return Poll::Ready(Err(err));
+        }
+        if eof {
+            return Poll::Ready(Ok(()));
+        }
+        let start = buf.filled().len();
+        let mut consumed = consume(&mut pending, buf);
+        // Drain immediately queued HTTP/2 DATA frames into a single read and
+        // batch the flow-control credit release once per application read.
+        for _ in 0..64 {
+            if buf.remaining() == 0 {
+                break;
+            }
+            let result = match rx.poll_data(cx) {
+                Poll::Pending if consumed > 0 => break,
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(result) => result,
+            };
+            match result {
+                Some(Ok(data)) => {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    pending = data;
+                    consumed += consume(&mut pending, buf);
+                }
+                Some(Err(e)) if consumed > 0 => {
+                    deferred = Some(io::Error::other(e));
+                    break;
+                }
                 Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
-                None => return Poll::Ready(Ok(())),
+                None => {
+                    eof = true;
+                    break;
+                }
             }
         }
-        let n = consume(&mut pending, buf);
-        rx.flow_control()
-            .release_capacity(n)
-            .map_err(io::Error::other)?;
-        Poll::Ready(Ok(()))
+        if consumed > 0 {
+            rx.flow_control()
+                .release_capacity(consumed)
+                .map_err(io::Error::other)?;
+            return Poll::Ready(Ok(()));
+        }
+        if eof || buf.filled().len() > start {
+            Poll::Ready(Ok(()))
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
     });
     tokio::spawn(async move {
         let output = async {
@@ -159,7 +210,13 @@ pub fn h2_pipe(mut tx: h2::SendStream<Bytes>, mut rx: h2::RecvStream) -> Stream 
         io: app,
         read,
         _cancel: drop_tx,
+        _active: active,
     })
+}
+
+// Grant credit only for bytes actually consumed by the application.
+pub fn h2_pipe(tx: h2::SendStream<Bytes>, rx: h2::RecvStream) -> Stream {
+    h2_body(tx, rx, None)
 }
 
 // h3 has separate request-stream types on the two sides.
@@ -169,7 +226,7 @@ macro_rules! pipe {
             stream: h3::$side::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
         ) -> Stream {
             let (mut tx, mut rx) = stream.split();
-            let (mut r, app) = tokio::io::duplex(256 * 1024);
+            let (mut r, app) = tokio::io::duplex(1024 * 1024);
             let (drop_tx, cancel) = tokio::sync::oneshot::channel();
             let mut pending = Bytes::new();
             let mut eof = false;
@@ -249,6 +306,7 @@ macro_rules! pipe {
                 io: app,
                 read,
                 _cancel: drop_tx,
+                _active: None,
             })
         }
     };
@@ -266,9 +324,10 @@ struct Session {
     sender: Sender,
     binding: [u8; 32],
     task: tokio::task::JoinHandle<()>,
+    active: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Session {
-    async fn request(&self, path: &str, key: Option<&str>) -> Result<Stream> {
+    async fn request(&self, path: &str, key: Option<&str>, track: bool) -> Result<Stream> {
         let mut builder = http::Request::post(format!("https://{}{path}", self.origin))
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
             .header(http::header::ACCEPT, "*/*");
@@ -284,7 +343,14 @@ impl Session {
                     sender.send_request(builder.version(http::Version::HTTP_2).body(())?, false)?;
                 let resp = resp.await?;
                 ensure!(resp.status() == 200, "HTTP request refused");
-                Ok(h2_pipe(tx, resp.into_body()))
+                let guard = if track {
+                    self.active
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Some(ActiveGuard(self.active.clone()))
+                } else {
+                    None
+                };
+                Ok(h2_body(tx, resp.into_body(), guard))
             }
             Sender::H3(mut sender) => {
                 let mut stream = sender
@@ -334,8 +400,8 @@ async fn h2_connect(addr: &str, host: &str) -> Result<Session> {
         .export_keying_material([0; 32], EXPORT, Some(&[]))?;
     let (sender, driver) = h2::client::Builder::new()
         .initial_window_size(16 << 20)
-        .max_frame_size(65536)
-        .initial_connection_window_size(24 << 20)
+        .max_frame_size(256 * 1024)
+        .initial_connection_window_size(32 << 20)
         .max_header_list_size(16384)
         .handshake(tls)
         .await?;
@@ -347,6 +413,7 @@ async fn h2_connect(addr: &str, host: &str) -> Result<Session> {
         origin: authority(addr, host)?,
         binding,
         task,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     })
 }
 fn authority(addr: &str, host: &str) -> Result<String> {
@@ -398,20 +465,30 @@ async fn h3_connect(node: &Node, settings: &lyris::fec::Settings) -> Result<Sess
         sender: Sender::H3(sender),
         binding,
         task,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     })
 }
 pub async fn registration(addr: &str, host: &str, token: &str) -> Result<Stream> {
     h2_connect(addr, host)
         .await?
-        .request("/enroll", Some(&identity::digest(token)))
+        .request("/enroll", Some(&identity::digest(token)), false)
         .await
 }
+
+// Spread concurrent HTTP/2 flows across up to four independent TCP connections
+// on demand so one lossy TCP stream cannot cap multi-stream throughput.
+const H2_POOL_MAX: usize = 4;
+
 #[derive(Default)]
-pub struct Pool(Mutex<PoolState>);
+pub struct Pool {
+    state: Mutex<PoolState>,
+    pending_h2: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 #[derive(Default)]
 struct PoolState {
-    session: Option<Arc<Session>>,
+    sessions: Vec<Arc<Session>>,
+    next: usize,
     retry_h3: Option<tokio::time::Instant>,
 }
 impl PoolState {
@@ -427,7 +504,7 @@ impl PoolState {
 async fn cooldown_only_affects_auto_transport_until_network_change() {
     let pool = Pool::default();
     {
-        let mut state = pool.0.lock().await;
+        let mut state = pool.state.lock().await;
         state.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
         assert!(state.use_h2("https"));
         assert!(!state.use_h2("h3"));
@@ -436,23 +513,20 @@ async fn cooldown_only_affects_auto_transport_until_network_change() {
         state.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
     }
     pool.clear().await;
-    assert!(!pool.0.lock().await.use_h2("https"));
+    assert!(!pool.state.lock().await.use_h2("https"));
 }
 impl Pool {
     pub async fn clear(&self) {
-        *self.0.lock().await = PoolState::default();
+        *self.state.lock().await = PoolState::default();
     }
-    async fn session(
-        &self,
+    async fn establish(
         node: &Node,
         settings: &lyris::fec::Settings,
         tls: Arc<rustls::ClientConfig>,
-    ) -> Result<Arc<Session>> {
-        let mut cache = self.0.lock().await;
-        if let Some(s) = cache.session.as_ref().filter(|s| !s.task.is_finished()) {
-            return Ok(s.clone());
-        }
-        let session = if cache.use_h2(&node.transport) {
+        use_h2: bool,
+    ) -> Result<(Arc<Session>, bool)> {
+        let mut fell_back = false;
+        let session = if use_h2 {
             h2_connect(&node.addr, &node.server_name).await?
         } else {
             match h3_connect(node, settings).await {
@@ -462,14 +536,14 @@ impl Pool {
                         && e.downcast_ref::<std::io::Error>()
                             .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
                 {
-                    cache.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+                    fell_back = true;
                     h2_connect(&node.addr, &node.server_name).await?
                 }
                 Err(e) => return Err(e),
             }
         };
         let key = identity::digest(identity::decode(&node.cert)?);
-        let stream = session.request("/session", Some(&key)).await?;
+        let stream = session.request("/session", Some(&key), false).await?;
         let mut auth = tokio_rustls::TlsConnector::from(tls)
             .connect(ServerName::try_from(node.server_name.clone())?, stream)
             .await?;
@@ -482,9 +556,64 @@ impl Pool {
             bail!("device denied")
         }
         auth.shutdown().await?;
-        let s = Arc::new(session);
-        cache.session = Some(s.clone());
-        Ok(s)
+        Ok((Arc::new(session), fell_back))
+    }
+    fn pick(cache: &mut PoolState) -> Arc<Session> {
+        let len = cache.sessions.len();
+        let start = cache.next % len;
+        cache.next = cache.next.wrapping_add(1);
+        let best = (0..len)
+            .map(|offset| (start + offset) % len)
+            .min_by_key(|&i| {
+                cache.sessions[i]
+                    .active
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0);
+        cache.sessions[best].clone()
+    }
+    async fn session(
+        &self,
+        node: &Node,
+        settings: &lyris::fec::Settings,
+        tls: Arc<rustls::ClientConfig>,
+        scale: bool,
+    ) -> Result<Arc<Session>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut cache = self.state.lock().await;
+        cache.sessions.retain(|s| !s.task.is_finished());
+        let want_h2 = cache.use_h2(&node.transport);
+        let pending = self.pending_h2.load(Relaxed);
+        let should_dial_h2 = want_h2
+            && (cache.sessions.is_empty()
+                || (scale
+                    && cache.sessions.len() + pending < H2_POOL_MAX
+                    && cache.sessions.iter().all(|s| s.active.load(Relaxed) > 0)));
+        if !cache.sessions.is_empty() && !should_dial_h2 {
+            return Ok(Self::pick(&mut cache));
+        }
+        if !want_h2 {
+            // Keep single-connection H3/auto handshake serialized under the lock.
+            let (session, fell_back) = Self::establish(node, settings, tls, false).await?;
+            if fell_back {
+                cache.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+            }
+            cache.sessions.push(session.clone());
+            return Ok(session);
+        }
+        if cache.sessions.len() + pending >= H2_POOL_MAX && !cache.sessions.is_empty() {
+            return Ok(Self::pick(&mut cache));
+        }
+        self.pending_h2.fetch_add(1, Relaxed);
+        let _pending_guard = ActiveGuard(self.pending_h2.clone());
+        drop(cache);
+        let (session, _) = Self::establish(node, settings, tls, true).await?;
+        let mut cache = self.state.lock().await;
+        cache.sessions.retain(|s| !s.task.is_finished());
+        if cache.sessions.len() < H2_POOL_MAX {
+            cache.sessions.push(session.clone());
+        }
+        Ok(session)
     }
     pub async fn probe(
         &self,
@@ -492,7 +621,7 @@ impl Pool {
         settings: &lyris::fec::Settings,
         tls: Arc<rustls::ClientConfig>,
     ) -> Result<()> {
-        timeout(SETUP, self.session(node, settings, tls)).await??;
+        timeout(SETUP, self.session(node, settings, tls, false)).await??;
         Ok(())
     }
     pub async fn open(
@@ -502,23 +631,17 @@ impl Pool {
         tls: Arc<rustls::ClientConfig>,
         req: Request,
     ) -> Result<Stream> {
-        let session = timeout(SETUP, self.session(node, settings, tls)).await??;
+        let session = timeout(SETUP, self.session(node, settings, tls, true)).await??;
 
         let result = async {
-            let mut stream = session.request("/stream", None).await?;
+            let mut stream = session.request("/stream", None, true).await?;
             wire::request(&mut stream, req).await?;
             Ok(stream)
         }
         .await;
         if result.is_err() && session.task.is_finished() {
-            let mut cache = self.0.lock().await;
-            if cache
-                .session
-                .as_ref()
-                .is_some_and(|s| Arc::ptr_eq(s, &session))
-            {
-                cache.session = None;
-            }
+            let mut cache = self.state.lock().await;
+            cache.sessions.retain(|s| !Arc::ptr_eq(s, &session));
         }
         result
     }

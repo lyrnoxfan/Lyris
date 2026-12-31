@@ -30,9 +30,16 @@ use tokio::{
 };
 use upstream::Endpoint;
 
+pub trait DnsStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> DnsStream for T {}
+pub type BoxDnsStream = Box<dyn DnsStream>;
+
 #[async_trait::async_trait]
 pub trait DnsRelay: Send + Sync {
     async fn exchange(&self, via: &str, wire: &[u8]) -> Result<Vec<u8>>;
+    async fn dial_tcp(&self, _via: &str, _peer: SocketAddr) -> Result<BoxDnsStream> {
+        bail!("proxied DNS transport unavailable")
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -65,6 +72,8 @@ pub struct DnsServer {
     pub address: String,
     pub bootstrap: Option<IpAddr>,
     pub ca_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -119,6 +128,7 @@ impl DnsConfig {
                 address: "lyris://proxy".into(),
                 bootstrap: None,
                 ca_pem: None,
+                via: None,
             }],
             ..Self::default()
         }
@@ -287,9 +297,20 @@ async fn bootstrap_query(
             Ok::<_, anyhow::Error>(response)
         }
     };
-    let response = match timeout(Duration::from_millis(500), exchange(Endpoint::Udp(peer))).await {
+    let response = match timeout(
+        Duration::from_millis(500),
+        exchange(Endpoint::Udp { peer, via: None }),
+    )
+    .await
+    {
         Ok(Ok(response)) => response,
-        _ => timeout(Duration::from_millis(700), exchange(Endpoint::Tcp(peer))).await??,
+        _ => {
+            timeout(
+                Duration::from_millis(700),
+                exchange(Endpoint::Tcp { peer, via: None }),
+            )
+            .await??
+        }
     };
     let mut current = name;
     let mut ttl = 300;
@@ -333,6 +354,7 @@ impl Dns {
                 address: "system".into(),
                 bootstrap: None,
                 ca_pem: None,
+                via: None,
             });
         }
         let mut servers = HashMap::new();
@@ -634,7 +656,7 @@ impl Dns {
             self.attempts.fetch_add(1, Ordering::Relaxed);
             let budget = Duration::from_millis(self.config.timeout_ms);
             let result = timeout(budget, async {
-                if let Endpoint::Udp(peer) = endpoint {
+                if let Endpoint::Udp { peer, via: None } = endpoint {
                     upstream::configured_udp(*peer, &outgoing, &wire, budget).await
                 } else {
                     endpoint

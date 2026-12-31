@@ -355,14 +355,15 @@ internal fun Profile.saveRule(kind: String, value: String, target: String, index
 }
 
 internal fun dnsForm(
-    resolver: String, address: String, bootstrap: String, strategy: String, fake: Boolean, advanced: String,
+    resolver: String, host: String, bootstrap: String, strategy: String, fake: Boolean, advanced: String,
+    viaProxy: Boolean = false,
 ): String {
     val config = if (resolver == "custom") JSONObject(boundedJson(advanced)) else {
         val endpoint = when (resolver) {
             "dns_system" -> "system"
             "dns_proxy" -> "lyris://proxy"
-            "doh" -> address.trim().also { require(it.startsWith("https://")) }
-            "dot" -> address.trim().let { if ("://" in it) it else "tls://$it" }
+            "doh" -> host.trim().also { require(it.startsWith("https://")) }
+            "dot" -> host.trim().let { if ("://" in it) it else "tls://$it" }
                 .also { require(it.startsWith("tls://")) }
             else -> error("Unsupported resolver")
         }
@@ -372,6 +373,7 @@ internal fun dnsForm(
             require(!url.host.isNullOrBlank() && url.userInfo == null && url.fragment == null)
             require(bootstrap.isNotBlank() || url.host.matches(Regex("[0-9.]+")) || ':' in url.host)
             if (bootstrap.isNotBlank()) server.put("bootstrap", bootstrap.trim())
+            if (viaProxy) server.put("via", "proxy")
         }
         JSONObject().put("servers", JSONArray().put(server))
     }
@@ -389,7 +391,7 @@ internal fun dnsForm(
     val address = first?.optString("address").orEmpty()
     val simple = first?.optString("tag") == "default" && initial.getJSONArray("servers").length() == 1 &&
         initial.keys().asSequence().all { it == "strategy" || it == "servers" || it == "fake_ip" } &&
-        first.keys().asSequence().all { it == "tag" || it == "address" || it == "bootstrap" } &&
+        first.keys().asSequence().all { it == "tag" || it == "address" || it == "bootstrap" || it == "via" } &&
         (initial.optJSONObject("fake_ip")?.length() ?: 0) == 0
     var resolver by remember {
         mutableStateOf(when {
@@ -404,12 +406,18 @@ internal fun dnsForm(
     }
     var host by remember { mutableStateOf(if (resolver == "doh" || resolver == "dot") address else "") }
     var bootstrap by remember { mutableStateOf(first?.optString("bootstrap").orEmpty()) }
+    var viaProxy by remember {
+        mutableStateOf(
+            if (resolver == "doh" || resolver == "dot") first?.optString("via") == "proxy"
+            else p.mode != "direct" && p.nodes.isNotEmpty()
+        )
+    }
     var mode by remember { mutableStateOf(initial.optString("strategy", "auto")) }
     var fake by remember { mutableStateOf(initial.optJSONObject("fake_ip") != null) }
     var edit by remember { mutableStateOf(JSONObject(initial.toString()).apply { remove("strategy") }.toString(2)) }
-    val prepared = remember(resolver, host, bootstrap, mode, fake, edit) {
+    val prepared = remember(resolver, host, bootstrap, mode, fake, edit, viaProxy) {
         if (resolver == "dns_auto") ""
-        else runCatching { dnsForm(resolver, host, bootstrap, mode, fake, edit) }.getOrNull()
+        else runCatching { dnsForm(resolver, host, bootstrap, mode, fake, edit, viaProxy && p.nodes.isNotEmpty()) }.getOrNull()
     }
     Panel(t("DNS 配置", "DNS settings"), dismiss, onApply = {
         model.save(completed = dismiss) { it.copy(dns = requireNotNull(prepared)) }
@@ -423,6 +431,7 @@ internal fun dnsForm(
                 if (next != "custom") {
                     host = ""
                     bootstrap = ""
+                    viaProxy = p.mode != "direct" && p.nodes.isNotEmpty()
                 }
                 resolver = next
             }
@@ -438,15 +447,30 @@ internal fun dnsForm(
             "doh", "dot" -> {
                 OutlinedTextField(host, { host = it.trim() }, Modifier.fillMaxWidth(), singleLine = true,
                     label = { Text(if (resolver == "doh") "HTTPS URL" else t("TLS 主机", "TLS host")) },
-                    placeholder = { Text(if (resolver == "doh") "https://resolver.example/dns-query" else "resolver.example") })
+                    placeholder = { Text(if (resolver == "doh") "https://dns.google/dns-query" else "dns.google") })
                 OutlinedTextField(bootstrap, { bootstrap = it.trim() }, Modifier.fillMaxWidth(), singleLine = true,
-                    label = { Text(t("引导 IP", "Bootstrap IP")) })
-                Hint(t("直连加密解析器。域名地址必须填写引导 IP。", "Connects directly with TLS. A resolver hostname requires a bootstrap IP."))
+                    label = { Text(t("引导 IP", "Bootstrap IP")) },
+                    placeholder = { Text("8.8.8.8") })
+                if (p.nodes.isNotEmpty()) {
+                    Toggle(
+                        Icons.Rounded.Public,
+                        t("通过代理连接", "Connect via proxy"),
+                        t("经代理隧道访问海外 DNS（如 Google / Cloudflare DNS）。",
+                            "Tunnel DNS queries through the proxy node (recommended for Google / Cloudflare DNS)."),
+                        viaProxy,
+                    ) { viaProxy = it }
+                }
+                Hint(if (viaProxy && p.nodes.isNotEmpty()) {
+                    t("经当前代理隧道加密连接。域名地址必须填写引导 IP（或直接填 IP）。",
+                        "Encrypted over the active proxy tunnel. A hostname requires a bootstrap IP (or use an IP directly).")
+                } else {
+                    t("直连加密解析器。域名地址必须填写引导 IP。", "Connects directly with TLS. A resolver hostname requires a bootstrap IP.")
+                })
             }
             else -> {
                 JsonField(edit, { edit = it }, t("解析器与规则", "Resolvers and rules"))
-                Hint(t("可设置 system、lyris://proxy、udp://、tcp://、tls:// 和 https://。",
-                    "Supports system, lyris://proxy, udp://, tcp://, tls:// and https://."))
+                Hint(t("可设置 system、lyris://proxy、udp://、tcp://、tls:// 和 https://（支持 via:\"proxy\" 走代理）。",
+                    "Supports system, lyris://proxy, udp://, tcp://, tls:// and https:// (add via:\"proxy\" to tunnel)."))
             }
         }
         if (!simple && resolver != "custom") {

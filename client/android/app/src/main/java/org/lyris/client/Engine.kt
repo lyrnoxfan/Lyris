@@ -101,6 +101,7 @@ object Engine {
     val events = MutableStateFlow(emptyList<Event>())
     val resumed = Channel<Unit>(Channel.CONFLATED)
     internal val sampling = ScreenDemand { resumed.trySend(Unit) }
+    @Volatile internal var rootServiceActive = false
 
     internal fun observe(token: Any, demand: Sampling) {
         sampling.update(token, demand)
@@ -378,7 +379,71 @@ class ProxyService : VpnService() {
                 problem = "guard"
                 val first = DetachedRoot.start(this, profile)
                 publish(Phase.RUNNING, first = first, detached = true)
-                stopSelfResult(sessionRequest)
+                // Keep the Foreground Service alive while Root mode is active.
+                // Because `lyris client` runs as our app UID, stopping the FGS
+                // lets Android 14-17 BpfNetMaps / App Freezer block our sockets
+                // as soon as the user switches to a browser or another app.
+                val rootNative = Native(this)
+                val rootStatus = StatusReader(rootNative::control)
+                val networks = SessionNetworks(cm, scope, true,
+                    reset = { check(rootNative.control("network").optBoolean("ok")) },
+                    alert = { Engine.resumed.trySend(Unit) })
+                monitor = networks
+                val removed = CompletableDeferred<Unit>()
+                val watcher = object : android.os.FileObserver(
+                    rootNative.control.parentFile!!,
+                    android.os.FileObserver.DELETE or android.os.FileObserver.MOVED_FROM,
+                ) {
+                    override fun onEvent(event: Int, path: String?) {
+                        if (path == rootNative.control.name) {
+                            removed.complete(Unit)
+                            Engine.resumed.trySend(Unit)
+                        }
+                    }
+                }
+                try {
+                    Engine.rootServiceActive = true
+                    networks.register()
+                    watcher.startWatching()
+                    getSystemService(NotificationManager::class.java)
+                        .notify(70, notification("Root · ${profile.rootDriver}"))
+                    var miss = 0
+                    problem = "recover"
+                    while (currentCoroutineContext().isActive && Engine.state.value.detached) {
+                        val interval = Engine.sampling.current.delayMs(profile.preset == "power")
+                        if (interval == null) Engine.resumed.receive()
+                        else withTimeoutOrNull(interval) { Engine.resumed.receive() }
+                        if (networks.conflict) {
+                            problem = "vpn"
+                            DetachedRoot.stop(this)
+                            error("VPN conflict")
+                        }
+                        if (removed.isCompleted || !rootNative.control.exists()) {
+                            recoveryRequired = true
+                            error("root control vanished")
+                        }
+                        val mode = Engine.sampling.current
+                        if (mode == Sampling.PAUSED) continue
+                        val stats = rootStatus.reading(Engine.state.value.stats, mode)
+                            ?.takeIf { it.transparent }
+                        if (stats == null) {
+                            if (++miss >= 3) {
+                                recoveryRequired = true
+                                error("root heartbeat lost")
+                            }
+                        } else {
+                            miss = 0
+                            if (Engine.sampling.current == mode) {
+                                Engine.state.update {
+                                    if (it.running && it.detached) it.copy(stats = stats) else it
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    Engine.rootServiceActive = false
+                    watcher.stopWatching()
+                }
                 return
             }
             if (profile.vpn) {
@@ -466,7 +531,8 @@ class ProxyService : VpnService() {
             withContext(NonCancellable) {
                 monitor?.close()
                 watchers.forEach { it.cancel() }
-                val clean = runCatching { cleanup(native, core) }.getOrDefault(false)
+                val clean = if (native == null && core == null) true
+                    else runCatching { cleanup(native, core) }.getOrDefault(false)
                 runCatching { tunnel?.close() }
                 vpnActive = false
                 if (core?.isAlive != true) runCatching { files?.removeAfterExit() }

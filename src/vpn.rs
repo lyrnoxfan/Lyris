@@ -70,7 +70,7 @@ pub async fn serve(state: State) -> Result<()> {
         let flags = rustix::fs::fcntl_getfl(&tun)?;
         ensure!(flags.contains(rustix::fs::OFlags::NONBLOCK), "blocking TUN");
         // SAFETY: the received OwnedFd stays exclusively owned, open and unchanged until AsyncFd drops.
-        Ok::<_, anyhow::Error>((s, unsafe { AsyncFd::register(tun) }?))
+        Ok::<_, anyhow::Error>((s, Arc::new(unsafe { AsyncFd::register(tun) }?)))
     })
     .await??;
     drop(listener);
@@ -78,29 +78,35 @@ pub async fn serve(state: State) -> Result<()> {
         .enable_tcp(true)
         .enable_udp(true)
         .mtu(MTU)
-        .tcp_recv_buffer_size(512 * 1024)
-        .tcp_send_buffer_size(512 * 1024)
-        .stack_buffer_size(1024)
-        .tcp_buffer_size(512)
-        .udp_buffer_size(256)
+        .tcp_recv_buffer_size(2 * 1024 * 1024)
+        .tcp_send_buffer_size(2 * 1024 * 1024)
+        .stack_buffer_size(2048)
+        .tcp_buffer_size(1024)
+        .udp_buffer_size(512)
         .build()?;
-    // Poll smoltcp independently of TUN I/O so both workers can make
-    // progress during bulk transfers. Dropping JoinSet cancels the stack.
-    let mut runners = JoinSet::new();
-    runners.spawn(runner.context("TCP runner")?);
     let (mut stack_in, mut stack_out) = stack.split();
     let mut tcp = tcp.context("missing TCP stack")?;
     let (mut udp_in, mut udp_out) = udp.context("missing UDP stack")?.split();
-    let (tx, mut rx) = mpsc::channel::<UdpMsg>(256);
+    let (tx, mut rx) = mpsc::channel::<UdpMsg>(512);
     socket.write_u8(1).await?;
     drop(socket);
-    let input = async {
+
+    // Run smoltcp, TUN reader, TUN writer, UDP writer, and flow dispatch in
+    // parallel tasks so bulk upload/download packets never serialize each other.
+    let mut workers: JoinSet<Result<()>> = JoinSet::new();
+    let runner = runner.context("TCP runner")?;
+    workers.spawn(async move {
+        runner.await.context("VPN stack")?;
+        bail!("VPN stack stopped")
+    });
+    let fd_in = fd.clone();
+    workers.spawn(async move {
         let mut buf = vec![0u8; MTU + 1];
         loop {
-            let mut guard = fd.readable().await?;
+            let mut guard = fd_in.readable().await?;
             let mut fed = 0usize;
             // Bound work even for a burst of discarded packets.
-            for _ in 0..32 {
+            for _ in 0..64 {
                 match guard.try_io(|s| rustix::io::read(s, &mut buf[..]).map_err(Into::into)) {
                     Ok(Ok(0)) => bail!("TUN closed"),
                     Ok(Ok(n)) => {
@@ -117,24 +123,35 @@ pub async fn serve(state: State) -> Result<()> {
                 stack_in.flush().await?;
             }
         }
-    };
-    let output = async {
+    });
+    let fd_out = fd.clone();
+    workers.spawn(async move {
         while let Some(packet) = stack_out.next().await {
             let mut packet = packet?;
-            let mut ready = fd.writable().await?;
-            // Reuse readiness for packets already queued. A write is one
-            // whole IP packet. Retry the same packet after EAGAIN.
-            for index in 0..32 {
+            for index in 0..64 {
                 loop {
-                    match ready.try_io(|s| rustix::io::write(s, &packet).map_err(Into::into)) {
+                    match rustix::io::write(fd_out.get_ref(), &packet) {
                         Ok(n) => {
-                            ensure!(n? == packet.len(), "short TUN write");
+                            ensure!(n == packet.len(), "short TUN write");
                             break;
                         }
-                        Err(_) => ready = fd.writable().await?,
+                        Err(rustix::io::Errno::AGAIN) => {
+                            let mut ready = fd_out.writable().await?;
+                            match ready
+                                .try_io(|s| rustix::io::write(s, &packet).map_err(Into::into))
+                            {
+                                Ok(Ok(n)) => {
+                                    ensure!(n == packet.len(), "short TUN write");
+                                    break;
+                                }
+                                Ok(Err(e)) => return Err(e.into()),
+                                Err(_would_block) => continue,
+                            }
+                        }
+                        Err(e) => return Err(io::Error::from(e).into()),
                     }
                 }
-                if index == 31 {
+                if index == 63 {
                     break;
                 }
                 use futures::FutureExt;
@@ -145,14 +162,14 @@ pub async fn serve(state: State) -> Result<()> {
             }
         }
         bail!("TUN output stopped")
-    };
-    let outgoing = async {
+    });
+    workers.spawn(async move {
         while let Some(msg) = rx.recv().await {
             udp_out.send(msg).await?;
         }
         bail!("VPN UDP writer closed")
-    };
-    let dispatch = async {
+    });
+    workers.spawn(async move {
         let mut tasks = JoinSet::new();
         let mut sessions = HashMap::<Pair, mpsc::Sender<Queued>>::new();
         loop {
@@ -220,11 +237,8 @@ pub async fn serve(state: State) -> Result<()> {
                 }
             }
         }
-    };
-    tokio::select! {
-        r=runners.join_next()=>r.context("missing VPN runner")??.context("VPN stack"),
-        r=input=>r, r=output=>r, r=outgoing=>r, r=dispatch=>r,
-    }
+    });
+    workers.join_next().await.context("missing VPN worker")??
 }
 
 // Reject truncated headers, fragmentation and unsupported extensions before
