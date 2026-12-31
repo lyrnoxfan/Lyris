@@ -11,19 +11,8 @@ internal class RootStartFailure(val code: String) : Exception()
 
 internal fun rootFailure(stage: String): String = when (stage) {
     "guard_lock", "guard_core", "guard_socket", "guard_policy", "guard_rules",
-    "guard_mangle4",
-    "guard_mangle6",
-    "guard_ip_rule",
-    "guard_table",
-    "guard_mark",
-    "guard_conflict",
-    "guard_tunnel",
-    "guard_journal",
-    "guard_share",
-    "guard_tun", "guard_bpf",
-    "guard_bridge",
-    "guard_link",
-    "guard_check", "recover" -> stage
+    "guard_ip_rule", "guard_table", "guard_mark", "guard_tunnel", "guard_journal",
+    "guard_bpf", "guard_bridge", "guard_link", "guard_check", "recover" -> stage
     else -> "guard"
 }
 
@@ -47,18 +36,22 @@ internal object DetachedRoot {
         val native = Native(ctx)
         val reader = StatusReader(native::control)
         if (native.control.exists()) {
-            sample(reader, Sampling.SUMMARY)?.let { return@withLock it }
+            sample(reader, Sampling.SUMMARY)?.let { existing ->
+                if (existing.rootDriver == "bpf2socks") return@withLock existing
+                // Never reuse a pre-upgrade TPROXY/Root TUN daemon. Stop it
+                // through its own control socket before starting bpf2socks.
+                if (!clearFailedSockets(native)) throw RecoveryNeeded()
+            }
         }
-        // The launcher now acknowledges verified policy installation. Never
-        // hold an uncancellable 45-second lease while su is prompting.
+        // The launcher acknowledges verified bpf2socks setup. Never hold an
+        // uncancellable 45-second lease while su is prompting.
         var submitted = false
         var ready = false
         try {
             try {
                 native.daemon(profile)
-            } catch (e: RootStartFailure) {
-                if (!shouldFallbackToRootTun(profile, e.code) || native.control.exists() || native.guard.exists()) throw e
-                native.daemon(profile.copy(rootTun = true, sharing = emptySet()))
+            } catch (e: CancellationException) {
+                throw e
             }
             submitted = true
             val result = withTimeoutOrNull(2_000L) {
@@ -74,13 +67,22 @@ internal object DetachedRoot {
             ready = true
             result
         } finally {
-            if (!ready && (submitted || !currentCoroutineContext().isActive)) {
+            if (!ready && (submitted || native.control.exists() || native.guard.exists())) {
                 withContext(NonCancellable) {
-                    if (native.control.exists() && !stopNative(native) &&
-                        (native.control.exists() || native.guard.exists())) throw RecoveryNeeded()
+                    // Best-effort cleanup must not replace the original start error.
+                    clearFailedSockets(native)
                 }
             }
         }
+    }
+
+    private suspend fun clearFailedSockets(native: Native): Boolean = withContext(NonCancellable) {
+        if (!native.control.exists() && !native.guard.exists()) return@withContext true
+        withTimeoutOrNull(3_000L) {
+            if (native.control.exists()) stopNative(native)
+            while (native.control.exists() || native.guard.exists()) delay(50)
+        }
+        !native.control.exists() && !native.guard.exists()
     }
 
     private suspend fun stopNative(native: Native): Boolean {
@@ -118,6 +120,10 @@ internal object DetachedRoot {
         if (before.busy || before.problem == "recover" || (before.running && !before.detached)) return@withContext
         if (!native.control.exists() && !before.detached) return@withContext
         val stats = sample(StatusReader(native::control), Sampling.SUMMARY)
+        if (stats?.transparent == true && stats.rootDriver != "bpf2socks") {
+            stopNative(native)
+            return@withContext
+        }
         val next = rootDiscovery(before, stats)
         if (next != before) Engine.state.compareAndSet(before, next)
     }
@@ -138,12 +144,6 @@ internal object DetachedRoot {
 
 internal fun needsRootAttach(state: EngineState, monitoring: Boolean) =
     state.detached && state.running && state.stats.transparent && !monitoring
-
-
-internal fun shouldFallbackToRootTun(profile: Profile, code: String): Boolean =
-    profile.root && !profile.bpf && !profile.rootTun && profile.sharing.isEmpty() && code in setOf(
-        "guard_socket", "guard_mangle4", "guard_mangle6", "guard_mark", "guard_rules", "guard_conflict",
-    )
 
 internal fun rootDiscovery(before: EngineState, reading: Reading?): EngineState = when {
     before.busy || before.problem == "recover" || before.running && !before.detached -> before

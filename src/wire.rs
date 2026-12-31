@@ -117,24 +117,6 @@ pub async fn write(w: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()>
     w.flush().await?;
     Ok(())
 }
-// Keep MTU-sized UDP frames in one write without inflating every future
-// that sends a control frame. Reuse per-association scratch on the hot path.
-pub async fn write_packet(
-    w: &mut (impl AsyncWrite + Unpin),
-    data: &[u8],
-    scratch: &mut Vec<u8>,
-) -> Result<()> {
-    if data.len() > 1500 {
-        return write(w, data).await;
-    }
-    scratch.clear();
-    scratch.reserve(4 + data.len());
-    scratch.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    scratch.extend_from_slice(data);
-    w.write_all(scratch).await?;
-    w.flush().await?;
-    Ok(())
-}
 pub async fn send(w: &mut (impl AsyncWrite + Unpin), body: &impl Serialize) -> Result<()> {
     write(w, &serde_json::to_vec(body)?).await
 }
@@ -160,9 +142,8 @@ mod tests {
     #[tokio::test]
     async fn framed_datagrams_preserve_boundaries() -> Result<()> {
         let mut buf = Vec::new();
-        let mut scratch = Vec::new();
         for len in [0, 512, 513, 1452, 1500, 1501, 65507] {
-            write_packet(&mut buf, &vec![42; len], &mut scratch).await?;
+            write(&mut buf, &vec![42; len]).await?;
         }
         let mut frames = buf.as_slice();
         for len in [0, 512, 513, 1452, 1500, 1501, 65507] {

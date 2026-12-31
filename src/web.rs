@@ -38,11 +38,29 @@ impl Drop for ActiveGuard {
     }
 }
 
+// Shared by active streams and the pool. Removing a session from the pool must
+// not cut streams already in flight, but once the last stream finishes (or a
+// failed flow drops the last reference) the driver and transport must close
+// immediately instead of sending keepalives forever as an orphan.
+struct SessionKeepalive {
+    task: tokio::task::JoinHandle<()>,
+    conn: Option<quinn::Connection>,
+}
+impl Drop for SessionKeepalive {
+    fn drop(&mut self) {
+        self.task.abort();
+        if let Some(conn) = &self.conn {
+            conn.close(0u32.into(), b"session closed");
+        }
+    }
+}
+
 struct Body {
     io: tokio::io::DuplexStream,
     read: Receive,
     _cancel: tokio::sync::oneshot::Sender<()>,
     _active: Option<ActiveGuard>,
+    _keepalive: Option<Arc<SessionKeepalive>>,
 }
 
 impl tokio::io::AsyncRead for Body {
@@ -129,6 +147,7 @@ struct H2Body {
     closed: bool,
     deferred: Option<io::Error>,
     _active: Option<ActiveGuard>,
+    _keepalive: Option<Arc<SessionKeepalive>>,
 }
 
 impl tokio::io::AsyncRead for H2Body {
@@ -207,8 +226,8 @@ impl tokio::io::AsyncWrite for H2Body {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         }
         let want = buf.len().min(256 * 1024);
-        if self.tx.capacity() < want {
-            self.tx.reserve_capacity(want);
+        if self.tx.capacity() == 0 {
+            self.tx.reserve_capacity(256 * 1024);
         }
         let cap = if self.tx.capacity() > 0 {
             self.tx.capacity()
@@ -216,7 +235,7 @@ impl tokio::io::AsyncWrite for H2Body {
             match std::task::ready!(self.tx.poll_capacity(cx)) {
                 Some(Ok(n)) if n > 0 => n,
                 Some(Ok(_)) => {
-                    self.tx.reserve_capacity(want);
+                    self.tx.reserve_capacity(256 * 1024);
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
@@ -245,6 +264,15 @@ impl tokio::io::AsyncWrite for H2Body {
 }
 
 fn h2_body(tx: h2::SendStream<Bytes>, rx: h2::RecvStream, active: Option<ActiveGuard>) -> Stream {
+    h2_body_with(tx, rx, active, None)
+}
+
+fn h2_body_with(
+    tx: h2::SendStream<Bytes>,
+    rx: h2::RecvStream,
+    active: Option<ActiveGuard>,
+    keepalive: Option<Arc<SessionKeepalive>>,
+) -> Stream {
     Box::new(H2Body {
         tx,
         rx,
@@ -253,6 +281,7 @@ fn h2_body(tx: h2::SendStream<Bytes>, rx: h2::RecvStream, active: Option<ActiveG
         closed: false,
         deferred: None,
         _active: active,
+        _keepalive: keepalive,
     })
 }
 
@@ -267,6 +296,7 @@ macro_rules! pipe {
         fn $func(
             stream: h3::$side::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
             active: Option<ActiveGuard>,
+            keepalive: Option<Arc<SessionKeepalive>>,
         ) -> Stream {
             let (mut tx, mut rx) = stream.split();
             let (mut r, app) = tokio::io::duplex(1024 * 1024);
@@ -350,6 +380,7 @@ macro_rules! pipe {
                 read,
                 _cancel: drop_tx,
                 _active: active,
+                _keepalive: keepalive,
             })
         }
     };
@@ -358,7 +389,7 @@ pipe!(h3_client_body, client);
 pipe!(h3_server_body, server);
 
 pub fn h3_server(stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>) -> Stream {
-    h3_server_body(stream, None)
+    h3_server_body(stream, None, None)
 }
 
 #[derive(Clone)]
@@ -370,10 +401,25 @@ struct Session {
     origin: String,
     sender: Sender,
     binding: [u8; 32],
-    task: tokio::task::JoinHandle<()>,
+    keepalive: Arc<SessionKeepalive>,
     active: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Session {
+    fn new(
+        sender: Sender,
+        origin: String,
+        binding: [u8; 32],
+        task: tokio::task::JoinHandle<()>,
+        conn: Option<quinn::Connection>,
+    ) -> Self {
+        Self {
+            origin,
+            sender,
+            binding,
+            keepalive: Arc::new(SessionKeepalive { task, conn }),
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
     async fn request(
         &self,
         path: &str,
@@ -417,7 +463,12 @@ impl Session {
                 }
                 let resp = resp.await?;
                 ensure!(resp.status() == 200, "HTTP request refused");
-                Ok(h2_body(tx, resp.into_body(), guard))
+                Ok(h2_body_with(
+                    tx,
+                    resp.into_body(),
+                    guard,
+                    Some(self.keepalive.clone()),
+                ))
             }
             Sender::H3(mut sender) => {
                 let mut stream = sender
@@ -430,7 +481,7 @@ impl Session {
                     stream.recv_response().await?.status() == 200,
                     "HTTP/3 request refused"
                 );
-                Ok(h3_client_body(stream, guard))
+                Ok(h3_client_body(stream, guard, Some(self.keepalive.clone())))
             }
         }
     }
@@ -479,13 +530,13 @@ async fn h2_connect(addr: &str, host: &str) -> Result<Session> {
     let task = tokio::spawn(async move {
         let _ = driver.await;
     });
-    Ok(Session {
-        sender: Sender::H2(sender),
-        origin: authority(addr, host)?,
+    Ok(Session::new(
+        Sender::H2(sender),
+        authority(addr, host)?,
         binding,
         task,
-        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-    })
+        None,
+    ))
 }
 fn authority(addr: &str, host: &str) -> Result<String> {
     ensure!(
@@ -526,18 +577,19 @@ async fn h3_connect(node: &Node, settings: &lyris::fec::Settings) -> Result<Sess
     let mut binding = [0; 32];
     conn.export_keying_material(&mut binding, EXPORT, b"")
         .map_err(|_| anyhow::anyhow!("channel binding"))?;
+    let close_conn = conn.clone();
     let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(conn)).await?;
     let task = tokio::spawn(async move {
         let _ep = ep;
         let _ = futures::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
-    Ok(Session {
-        origin: authority(&node.addr, &node.server_name)?,
-        sender: Sender::H3(sender),
+    Ok(Session::new(
+        Sender::H3(sender),
+        authority(&node.addr, &node.server_name)?,
         binding,
         task,
-        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-    })
+        Some(close_conn),
+    ))
 }
 pub async fn registration(addr: &str, host: &str, token: &str) -> Result<Stream> {
     h2_connect(addr, host)
@@ -692,7 +744,7 @@ impl Pool {
                 cache.sessions.push(session);
             }
         }
-        cache.sessions.retain(|s| !s.task.is_finished());
+        cache.sessions.retain(|s| !s.keepalive.task.is_finished());
         let want_h2 = cache.use_h2(&node.transport);
         if cache.sessions.is_empty() {
             cache.expanding = tokio::task::JoinSet::new();
@@ -744,13 +796,19 @@ impl Pool {
     ) -> Result<Stream> {
         let session = timeout(SETUP, self.session(node, settings, tls, true)).await??;
 
-        let result = async {
+        let result = match timeout(SETUP, async {
             let mut stream = session.request("/stream", None, Some(&req)).await?;
             wire::reply(&mut stream).await?;
-            Ok(stream)
-        }
-        .await;
-        if result.is_err() && session.task.is_finished() {
+            Ok::<Stream, anyhow::Error>(stream)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!("HTTPS flow setup timed out")),
+        };
+        if result.is_err() {
+            // Stop routing new flows onto a session whose handshake or reply
+            // stalled. Active streams hold their own SessionKeepalive refs.
             let mut cache = self.state.lock().await;
             cache.sessions.retain(|s| !Arc::ptr_eq(s, &session));
         }
@@ -763,15 +821,15 @@ async fn authenticated_flow_sends_control_before_headers_and_checks_status() -> 
     use anyhow::Context;
     let (client, server) = tokio::io::duplex(8192);
     let (sender, driver) = h2::client::handshake(client).await?;
-    let session = Session {
-        sender: Sender::H2(sender),
-        origin: "vpn.test".into(),
-        binding: [0; 32],
-        task: tokio::spawn(async move {
+    let session = Session::new(
+        Sender::H2(sender),
+        "vpn.test".into(),
+        [0; 32],
+        tokio::spawn(async move {
             let _ = driver.await;
         }),
-        active: Arc::default(),
-    };
+        None,
+    );
     let server = tokio::spawn(async move {
         let mut h2 = h2::server::handshake(server).await?;
         let (req, mut respond) = h2.accept().await.context("missing POST")??;

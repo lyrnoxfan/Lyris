@@ -60,6 +60,16 @@ fn dns_survives_connection_pressure_with_a_hard_bound() {
     assert!(flow_slot(&limit, &reserve, 443).is_ok());
 }
 
+#[test]
+fn network_reset_bursts_are_coalesced() -> anyhow::Result<()> {
+    let app = App::new(serde_json::from_str(r#"{"mode":"direct"}"#)?, Stats::new())?;
+    app.invalidate_network();
+    app.invalidate_network();
+    app.invalidate_network();
+    assert_eq!(app.stats.network_epoch.load(Relaxed), 1);
+    Ok(())
+}
+
 struct Pool {
     nodes: Vec<Arc<Peer>>,
     chain: Option<crate::tunnel::Chain>,
@@ -158,6 +168,8 @@ pub struct App {
     pool: Arc<Pool>,
     pub stats: Arc<Stats>,
     pub limit: Arc<Semaphore>,
+    network_reset_at: std::sync::Mutex<Option<std::time::Instant>>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 impl App {
     pub fn new(cfg: Client, stats: Arc<Stats>) -> Result<Arc<Self>> {
@@ -226,16 +238,32 @@ impl App {
             pool,
             stats,
             limit,
+            network_reset_at: std::sync::Mutex::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }))
     }
     pub fn invalidate_network(&self) {
+        // Kotlin ConnectivityManager and the Root rtnetlink watcher both
+        // observe a handoff. Coalesce bursts so one event cannot cancel DNS
+        // several times or rebuild every peer concurrently.
+        {
+            let mut last = self.network_reset_at.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
         self.dns.network_changed();
         crate::tunnel::clear_endpoint_cache();
         self.stats.network_epoch.fetch_add(1, Relaxed);
     }
 
     pub async fn refresh_peers(&self) {
-        // An unreachable peer must not postpone probes of all healthy paths.
+        // Single-flight: overlapping Android/netlink notifications share one
+        // rebind pass instead of racing QUIC HELLO checks and pool clears.
+        let Ok(_guard) = self.refresh_lock.try_lock() else {
+            return;
+        };
         futures::future::join_all(self.pool.nodes.iter().map(|p| p.changed())).await;
     }
     fn route(

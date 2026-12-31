@@ -99,16 +99,10 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                     }
                 }
                 Hint(when {
-                    p.root -> t("Root 透明代理，自动选择最佳接管方式，退出应用后独立运行", "Root transparent proxy with automatic driver selection, stays active after closing the app")
+                    p.root -> t("Root · bpf2socks，退出应用后独立运行", "Root · bpf2socks stays active after closing the app")
                     p.vpn -> t("启动时请求 VPN 权限，关闭其他 VPN 后使用", "Requests VPN permission on start. Disconnect other VPNs first.")
                     else -> t("本地代理不会修改系统网络", "Local mode leaves system networking unchanged")
                 })
-            }
-            if (p.root && !p.bpf && !p.rootTun) {
-                InsetDivider(start = 15.dp)
-                Option(Icons.Rounded.Lan, t("网络共享", "Tethering"),
-                    if (p.sharing.isEmpty()) t("关闭", "Off") else t("已选 ${p.sharing.size} 项", "${p.sharing.size} selected"),
-                    inCard = true) { show("sharing") }
             }
             InsetDivider(start = 15.dp)
             Option(Ink.speed, t("性能预设", "Performance profile"), label(p.preset), inCard = true) { show("preset") }
@@ -296,60 +290,6 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                 JsonField(text, { text = it }, "JSON")
                 if (!valid) Hint(t("请输入有效的规则 JSON 数组，且每项须含非空 outbound。",
                     "Enter a valid JSON array where every rule has a non-empty outbound."), true)
-            }
-        }
-    }
-}
-
-@Composable internal fun RootOptions(sheet: String, p: Profile, model: AppModel, state: EngineState, dismiss: () -> Unit) {
-    var dnsV6 by remember(p.rootDnsV6) { mutableStateOf(p.rootDnsV6) }
-    var selected by remember(p.rootDriver) { mutableStateOf(p.rootDriver) }
-    var sharing by remember(p.sharing) { mutableStateOf(p.sharing) }
-    val driver = sheet == "driver"
-    val editable = p.root && !state.running && !state.busy
-    Panel(if (driver) t("Root 兼容模式", "Root compatibility") else t("网络共享", "Tethering"), dismiss,
-        enabled = editable, onApply = {
-            model.save(completed = dismiss) {
-                it.copy(bpf = selected == "bpf2socks", rootTun = selected == "Root TUN", rootDnsV6 = dnsV6,
-                    sharing = if (selected == "TPROXY") sharing else emptySet())
-            }
-        }) {
-        if (!editable) Hint(t("请先停止代理再更改接管设置。", "Stop the proxy before changing interception."), true)
-        if (driver) {
-            Choices(listOf("TPROXY", "Root TUN", "bpf2socks"), selected, caption = {
-                when (it) {
-                    "Root TUN" -> t("兼容虚拟网卡", "Compatibility TUN")
-                    "bpf2socks" -> t("eBPF 桥接", "eBPF bridge")
-                    else -> t("自动（推荐）", "Auto (Recommended)")
-                }
-            }) {
-                selected = it
-            }
-            Hint(when (selected) {
-                "Root TUN" -> t("强制由 Root 创建虚拟网卡接管本机 TCP、UDP 和 DNS，无需 VPN 授权。会关闭网络共享，不支持按应用分流。",
-                    "Forces a Root virtual interface for device TCP, UDP and DNS without VPN consent. Disables tethering and per-app rules.")
-                "bpf2socks" -> t("实验性。需要系统允许 eBPF 和 cgroup 挂载。会关闭网络共享，检测失败时不自动回退。",
-                    "Experimental. Requires eBPF and cgroups. Disables tethering and does not auto-fallback.")
-                else -> t("优先使用内核透明代理（支持网络共享与按应用分流），环境不兼容时自动回退至虚拟网卡。",
-                    "Uses kernel transparent proxy (tethering and per-app rules), automatically falling back to Root TUN if incompatible.")
-            })
-            if (p.rootDomainDns) {
-                Toggle(Icons.Rounded.Lan, t("返回 IPv6 地址", "Return IPv6 addresses"),
-                    t("仅影响自动 DNS。双栈网络打开网页慢时，可关闭后重试。仍接管 IPv6 流量。",
-                        "Automatic DNS only. If pages stall on dual-stack networks, try turning this off. IPv6 traffic stays intercepted."),
-                    dnsV6) { dnsV6 = it }
-            }
-        } else {
-            Hint(t("请先打开系统共享，再启动代理。只接管已识别的下游接口。共享设备会使用你的节点流量。",
-                "Enable system tethering before starting. Only confirmed downstream interfaces use your data plan."))
-            val names = listOf(t("Wi-Fi 热点", "Wi-Fi hotspot"), t("USB 网络共享", "USB tethering"),
-                t("蓝牙网络共享", "Bluetooth tethering"), t("以太网共享", "Ethernet tethering"))
-            val patterns = listOf("wlan+ · ap+ · softap+", "rndis+ · usb+ · ncm+", "bnep+ · bt-pan+", "eth+")
-            val icons = listOf(Icons.Rounded.Wifi, Icons.Rounded.Usb, Icons.Rounded.Bluetooth, Icons.Rounded.Lan)
-            sharingKinds.forEachIndexed { index, kind ->
-                Toggle(icons[index], names[index], patterns[index], kind in sharing) {
-                    sharing = if (it) sharing + kind else sharing - kind
-                }
             }
         }
     }

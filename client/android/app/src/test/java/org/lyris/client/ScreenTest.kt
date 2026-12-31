@@ -141,19 +141,20 @@ class ScreenTest {
         tab("设置")
         ui.onNodeWithText("性能预设").assertExists()
         capture("settings-zh-black")
-        ui.runOnIdle {
-            ViewModelProvider(ui.activity)[AppModel::class.java].config.value = Profile(root = true, language = "zh")
-        }
+        val rootProfile = Profile(nodes = fixture().nodes, root = true, language = "zh")
+        val model = ViewModelProvider(ui.activity)[AppModel::class.java]
+        fun setConfig(value: Profile) = ui.runOnIdle { model.config.value = value }
+
+        setConfig(rootProfile)
         ui.onNodeWithText("Root 接管方式").assertDoesNotExist()
-        ui.onNodeWithText("网络共享").performClick()
-        for (name in listOf("Wi-Fi 热点", "USB 网络共享", "蓝牙网络共享", "以太网共享")) {
-            ui.onNodeWithText(name).performScrollTo().performClick()
-        }
-        ui.onNodeWithText("取消").performClick()
+        ui.onNodeWithText("兼容模式").assertDoesNotExist()
+        ui.onNodeWithText("网络共享").assertDoesNotExist()
+        ui.onNodeWithText("Root · bpf2socks，退出应用后独立运行").assertExists()
+
+        setConfig(rootProfile)
         ui.onNodeWithText("紧急恢复").performScrollTo().performClick()
-        ui.onNodeWithText("底层接管与 IPv6 DNS 选项").performClick()
-        ui.onNodeWithText("兼容虚拟网卡").performClick()
-        ui.onNodeWithText("eBPF 桥接").performClick()
+        ui.onNodeWithText("底层接管与 IPv6 DNS 选项").assertDoesNotExist()
+        ui.onNodeWithText("恢复").assertIsEnabled()
         ui.onNodeWithText("取消").performClick()
         capture("settings-root")
         tab("节点")

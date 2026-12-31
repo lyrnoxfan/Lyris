@@ -1,3 +1,11 @@
+# main（0.3.21 之后）
+
+- VPN/代理吞吐：移除客户端与服务端 Tokio 固定 2 worker 的限制；本地 vendor `netstack-smoltcp` 关闭 Nagle/延迟 ACK、限制内部控制环大小、按 64 KiB 初始化读取缓冲、缩短半关闭等待并避免收包任务饿死；QUIC/UDP 扩大发送与队列预算，解除 `Mux::send` 跨 `await` 持锁，批量合并可靠流上的 UDP 帧，补全出口/直连 UDP 缓冲，修正非 BBR 预设的下行流窗口减半；H2/H3 会话增加建立超时、失败连接剔除与关闭清理，保留活跃流引用，避免切网孤儿连接。
+- 服务端资源隔离：TCP 与 UDP 使用独立账号配额，避免空闲 UDP 关联占满 TCP 名额；连接或 HTTP 流超限时显式拒绝，不再静默丢流不响应；H2/H3 最大流数跟随 `max_connections`。
+- Root：只保留 `bpf2socks` 接管，删除 TPROXY、Root TUN、自动回退、兼容模式、网络共享与对应 UI/测试脚本。Root 守护只检查隧道冲突、分配标记/路由表、安装 IPv6 token 策略路由，并启动/监督独立 bpf2socks 子进程；应用数据面只经 `guard.sock` 进入 Rust 核心。bpf2socks 从 flow-metadata TLV 读取内核 UID，网络事件只比较默认出口变化，核心侧合并重置并串行化 peer 刷新；心跳 6 次阈值并先有界清理再报错。升级检测到旧版 TPROXY/Root TUN 守护会话时先停止，再启动 bpf2socks。
+- Android：移除 Root 接管方式、网络共享与 IPv6 DNS 的额外面板；Root 固定显示并运行 `Root · bpf2socks`。停止代理后直接从连接模式选择 Root 启动。
+- 验证：Rust fmt/clippy/全部单元测试与 `scripts/verify.sh` 通过；Android 34 项单元测试、Debug/Release 构建、Lint 与 `verify-apk.sh` 通过；本机本地 64 MiB TUN socketpair 基准中 2 worker 下载由 HEAD 约 2730 Mbps 提升到约 4753 Mbps（仅作本机指示，真机公网千兆与 KernelSU 仍待实测）。
+
 # 0.3.21
 
 - HTTPS v2 在已认证的 HTTP/2 和 HTTP/3 会话上随请求头发送开流控制帧，少等一次往返。仍校验 HTTP 状态与隧道应答，兼容 0.3.20 服务端。

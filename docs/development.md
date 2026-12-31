@@ -44,7 +44,7 @@ Local packages use opt-level 1 with the locked release profile. Linux linking us
 ## 独立验证 / Separate checks
 
 - `scripts/test-containers.sh target/release/lyris` checks the local debian:12-slim, debian:13-slim and ubuntu:22.04 images without network access. Pull trusted images separately. 脚本要求三种镜像已存在，运行时使用只读文件系统和临时配置，未映射端口。
-- `scripts/test-tproxy.sh` 需要允许用户及网络命名空间，具备 iproute2、iptables-legacy、TPROXY 和策略路由。它创建回环隔离网络，拒绝直接在宿主命名空间运行。Never remove the namespace boundary to work around a missing kernel feature.
+- Root 模式只保留 bpf2socks；旧 TPROXY/Root TUN 专项脚本与测试已删除。需要内核 cgroup/BPF 的完整验证只能在真实 Android 设备或独立测试环境中执行。Never remove a namespace boundary to work around a missing kernel feature.
 - `benchmarks/run.sh` runs the separate erasure experiment and QUIC datagram suite. `LYRIS_BIN=target/release/lyris python3 benchmarks/fullchain.py --out target/fullchain` measures full TCP paths. Output directories for the full benchmark must be new. 计时结果取决于负载和 CPU，不可跨机器直接比较。
 - `tests/e2e.py` 真实启动多进程。临时密钥只在测试目录内，禁止持久化或公开。The TLS interoperability client in `tests/interop.py` uses Python's standard library and OpenSSL without sharing Rust framing code.
 - `tests/encrypted_dns.py` starts local TLS resolvers. `tests/lifecycle.py` exercises protected socket handling without Root. `tests/config_schema.py` compares schemas and real CLI behavior. 模糊测试使用固定种子，每次生成畸形输入。未运行覆盖率引导的长期模糊测试。
@@ -73,7 +73,6 @@ Cargo 依赖清单和许可文本收集工具不覆盖 Android 依赖。公开�
 
 ### 恢复与资源测试 / Recovery and resources
 
-`LYRIS_BIN=target/release/lyris python3 tests/recovery.py` exercises EOF-based cleanup, replay of emergency recovery, unrelated rule retention and a stale boot identifier. It uses the trusted local Debian/Ubuntu binaries and an ephemeral chroot in a private user and network namespace. Never run its internal worker directly. 该脚本使用预先写入的归属计划验证恢复命令，配合实际安装规则的命名空间测试。它不模拟 Android 杀后台的全部机制。
 
 `LYRIS_ROUNDS=64 LYRIS_BIN=target/release/lyris python3 tests/churn.py` creates 4096 short-lived operations and checks byte counters and file descriptors after each group. `python3 tests/migration.py` uses an isolated loopback UDP forwarder and changes both endpoint ports while a stream is live. 可用 LYRIS_BIN 指定对应内核。连接轮换与短时路径测试不能替代跨日稳定性测试。
 
@@ -97,4 +96,3 @@ LYRIS_SECONDS=90 python3 tests/constrained.py
 
 - `python3 tests/client_chain.py` 在回环上启动四个独立签发的服务端，核对重排、出口解析与错误认证。Four independently issued servers exercise client-managed chains and fail-closed authentication.
 - `python3 tests/vpn.py` 需要 Linux 用户命名空间、iproute2、/dev/net/tun 与 OpenSSL。脚本验证新命名空间后才配置测试网卡，检查 SCM_RIGHTS、双栈 DNS、首次 TLS、TCP 和 UDP。No system VPN grant is exercised.
-- `python3 tests/daemon.py` uses an isolated local container for the supervisor and cleanup checks. See [daemon](daemon.en.md) for prerequisites. 这些测试不代表 Android 真机验证。

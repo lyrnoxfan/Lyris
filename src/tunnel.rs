@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
     sync::{Mutex, mpsc},
     time::timeout,
@@ -125,7 +125,7 @@ async fn handoff_detaches_pending_dns() {
 }
 
 /// Resolves a proxy node address without deadlocking on Android netd when
-/// transparent DNS interception (bpf2socks / TPROXY) is active.
+/// transparent DNS interception (bpf2socks) is active.
 pub(crate) async fn resolve_endpoint(addr: &str) -> Result<Vec<SocketAddr>> {
     if let Ok(sa) = addr.parse::<SocketAddr>() {
         return Ok(vec![sa]);
@@ -141,7 +141,7 @@ pub(crate) async fn resolve_endpoint(addr: &str) -> Result<Vec<SocketAddr>> {
     if !is_local {
         let lookup = async {
             // Run direct bootstrap queries from our own process (bypassed by bpf2socks
-            // self_bypass_gid, TPROXY uid-owner, and VPN disallowed-application).
+            // self_bypass_gid and VPN disallowed-application).
             let resolvers: [SocketAddr; 4] = [
                 "223.5.5.5:53".parse().expect("static IP"),
                 "119.29.29.29:53".parse().expect("static IP"),
@@ -180,10 +180,13 @@ pub(crate) async fn resolve_endpoint(addr: &str) -> Result<Vec<SocketAddr>> {
 // Race only TCP handshakes, never authentication or application bytes.
 // The caller has already applied address policy and owns the overall timeout.
 pub(crate) async fn connect_tcp(addrs: &[SocketAddr]) -> Result<TcpStream> {
-    if let [only] = addrs {
-        return Ok(TcpStream::connect(*only).await?);
-    }
-    staggered(addrs, TcpStream::connect).await
+    let stream = if let [only] = addrs {
+        TcpStream::connect(*only).await?
+    } else {
+        staggered(addrs, TcpStream::connect).await?
+    };
+    tune_tcp_stream(&stream)?;
+    Ok(stream)
 }
 
 async fn staggered<T, F: Future<Output = std::io::Result<T>>>(
@@ -311,7 +314,7 @@ pub fn check_protocol(c: &Connection) -> Result<()> {
 
 // Cap the aggregate payload retained in UDP queues, including simultaneous
 // associations. Datagrams don't wait for permits. TCP-framed input backpressures.
-static QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16 * 1024 * 1024);
+static QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32 * 1024 * 1024);
 pub struct Queued {
     bytes: Bytes,
     _permit: tokio::sync::SemaphorePermit<'static>,
@@ -323,16 +326,57 @@ impl std::ops::Deref for Queued {
     }
 }
 impl Queued {
-    pub fn offer(tx: &mpsc::Sender<Self>, bytes: Bytes) -> bool {
-        let Ok(permit) = QUEUE.try_acquire_many(bytes.len().max(64) as u32) else {
-            return false;
-        };
-        tx.try_send(Self {
+    pub fn packet(bytes: Bytes) -> Option<Self> {
+        let permit = QUEUE.try_acquire_many(bytes.len().max(64) as u32).ok()?;
+        Some(Self {
             bytes,
             _permit: permit,
         })
-        .is_ok()
     }
+    pub fn offer(tx: &mpsc::Sender<Self>, bytes: Bytes) -> bool {
+        let Some(item) = Self::packet(bytes) else {
+            return false;
+        };
+        tx.try_send(item).is_ok()
+    }
+}
+pub(crate) fn tune_udp_socket(socket: &UdpSocket) {
+    let fd = socket2::SockRef::from(socket);
+    const GOAL: usize = 4 * 1024 * 1024;
+    if fd.recv_buffer_size().is_ok_and(|n| n < GOAL) {
+        let _ = fd.set_recv_buffer_size(GOAL);
+    }
+    if fd.send_buffer_size().is_ok_and(|n| n < GOAL) {
+        let _ = fd.set_send_buffer_size(GOAL);
+    }
+}
+
+pub(crate) fn tune_tcp_stream(stream: &TcpStream) -> std::io::Result<()> {
+    stream.set_nodelay(true)?;
+    let sock = socket2::SockRef::from(stream);
+    sock.set_keepalive(true)?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let keepalive = keepalive.with_retries(3);
+    sock.set_tcp_keepalive(&keepalive)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let ms: libc::c_int = 30_000;
+        // SAFETY: setsockopt copies one live integer from this stack frame.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&ms as *const libc::c_int).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    Ok(())
 }
 struct DatagramWriter {
     encoder: Encoder,
@@ -441,7 +485,7 @@ impl Mux {
         Ok(packet)
     }
     pub fn associate(self: &Arc<Self>, id: u64, stream: Stream) -> Result<Packet> {
-        let (tx, rx) = mpsc::channel(32);
+        let (tx, rx) = mpsc::channel(128);
         {
             let mut map = self.channels.lock().unwrap();
             ensure!(
@@ -458,9 +502,10 @@ impl Mux {
         }))
     }
     async fn send(&self, id: u64, data: &[u8]) -> Result<()> {
-        // Serialize writers so queue checks remain valid until enqueue. One
-        // deadline bounds lock contention and all fragments of this message.
-        let send = async {
+        // Encode and reserve FEC budget under a short lock, then release it
+        // before waiting on QUIC capacity so one flow cannot block every UDP
+        // association sharing this connection.
+        let encoded = {
             let mut tx = self.tx.lock().await;
             let DatagramWriter {
                 encoder,
@@ -470,27 +515,42 @@ impl Mux {
             buf.extend(id.to_be_bytes());
             buf.extend(data);
             let packets = encoder.encode_for(&self.conn, buf)?;
-            if packets.is_empty() {
-                self.stats.send_drops.fetch_add(1, Relaxed);
-            }
+            let mut approved = Vec::with_capacity(packets.len());
             for packet in packets {
                 if packet[0] == 2 {
                     if !encoder.admit_repair(&self.conn, packet.len()) {
                         self.stats.fec_skipped.fetch_add(1, Relaxed);
                         continue;
                     }
-                    self.conn.send_datagram(packet)?;
                     self.stats.fec_sent.fetch_add(1, Relaxed);
-                } else {
-                    self.conn.send_datagram_wait(packet).await?;
                 }
+                approved.push(packet);
             }
-            Ok::<_, anyhow::Error>(())
+            approved
         };
-        match timeout(Duration::from_millis(100), send).await {
-            Ok(result) => result?,
-            Err(_) => {
-                self.stats.send_drops.fetch_add(1, Relaxed);
+        if encoded.is_empty() {
+            self.stats.send_drops.fetch_add(1, Relaxed);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let total = encoded.len();
+        for (index, packet) in encoded.into_iter().enumerate() {
+            if packet[0] == 2 {
+                if self.conn.send_datagram(packet).is_err() {
+                    self.stats.send_drops.fetch_add(1, Relaxed);
+                }
+            } else {
+                match tokio::time::timeout_at(deadline, self.conn.send_datagram_wait(packet)).await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => {
+                        // One 100 ms budget bounds lock-free congestion waits
+                        // for the complete message, not per fragment.
+                        let remaining = total.saturating_sub(index) as u64;
+                        self.stats.send_drops.fetch_add(remaining, Relaxed);
+                        break;
+                    }
+                }
             }
         }
         Ok(())
@@ -511,10 +571,10 @@ pub enum Packet {
     Quic(Association),
     Direct(UdpSocket),
     Framed {
-        out: tokio::io::WriteHalf<Stream>,
-        scratch: Vec<u8>,
+        tx_out: mpsc::Sender<Bytes>,
         rx: mpsc::Receiver<Queued>,
         reader: tokio::task::JoinHandle<()>,
+        writer: tokio::task::JoinHandle<()>,
     },
     Socks {
         socket: UdpSocket,
@@ -525,15 +585,17 @@ pub enum Packet {
 }
 impl Drop for Packet {
     fn drop(&mut self) {
-        if let Self::Framed { reader, .. } = self {
-            reader.abort()
+        if let Self::Framed { reader, writer, .. } = self {
+            reader.abort();
+            writer.abort();
         }
     }
 }
 impl Packet {
     pub fn framed(s: Stream) -> Self {
-        let (mut r, out) = tokio::io::split(s);
-        let (tx, rx) = mpsc::channel(16);
+        let (mut r, mut out) = tokio::io::split(s);
+        let (tx, rx) = mpsc::channel(128);
+        let (tx_out, mut out_rx) = mpsc::channel::<Bytes>(128);
         let reader = tokio::spawn(async move {
             while let Ok(data) = wire::read(&mut r, 65507).await {
                 let Ok(permit) = QUEUE.acquire_many(data.len().max(64) as u32).await else {
@@ -551,11 +613,58 @@ impl Packet {
                 }
             }
         });
+        // Coalesce immediately queued datagrams into one stream write and TLS
+        // flush. The first packet never waits for a timer, while bursts stop
+        // producing one TLS record / TCP segment per datagram.
+        let writer = tokio::spawn(async move {
+            let mut pending: Option<Bytes> = None;
+            let mut scratch = Vec::with_capacity(131072);
+            'writer: loop {
+                let first = match pending.take() {
+                    Some(data) => data,
+                    None => match out_rx.recv().await {
+                        Some(data) => data,
+                        None => break,
+                    },
+                };
+                scratch.clear();
+                scratch.extend_from_slice(&(first.len() as u32).to_be_bytes());
+                scratch.extend_from_slice(&first);
+                let mut size = 4 + first.len();
+                let mut channel_closed = false;
+                while size < 131072 {
+                    match out_rx.try_recv() {
+                        Ok(next) => {
+                            if size + 4 + next.len() > 131072 {
+                                pending = Some(next);
+                                break;
+                            }
+                            size += 4 + next.len();
+                            scratch.extend_from_slice(&(next.len() as u32).to_be_bytes());
+                            scratch.extend_from_slice(&next);
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            channel_closed = true;
+                            break;
+                        }
+                    }
+                }
+                if out.write_all(&scratch).await.is_err() || out.flush().await.is_err() {
+                    break;
+                }
+                if channel_closed {
+                    break 'writer;
+                }
+            }
+            let _ = out.flush().await;
+            let _ = out.shutdown().await;
+        });
         Self::Framed {
-            out,
+            tx_out,
             rx,
             reader,
-            scratch: Vec::new(),
+            writer,
         }
     }
     // The caller has already checked the complete answer against its
@@ -579,6 +688,7 @@ impl Packet {
         })
         .await?;
         socket.connect(addr).await?;
+        tune_udp_socket(&socket);
         Ok(Self::Direct(socket))
     }
     pub async fn send(&mut self, b: &[u8]) -> Result<()> {
@@ -588,7 +698,10 @@ impl Packet {
                 s.send(b).await?;
             }
             Self::Quic(a) => a.mux.send(a.id, b).await?,
-            Self::Framed { out, scratch, .. } => wire::write_packet(out, b, scratch).await?,
+            Self::Framed { tx_out, .. } => tx_out
+                .send(Bytes::copy_from_slice(b))
+                .await
+                .map_err(|_| anyhow::anyhow!("association closed"))?,
             Self::Socks {
                 socket,
                 prefix,
@@ -1257,4 +1370,92 @@ pub async fn enroll(uri: &str) -> Result<Node> {
         n.transport = "h2".into();
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod framed_batch_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite};
+
+    struct CountingWriter {
+        inner: tokio::io::DuplexStream,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+        max_write: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl AsyncRead for CountingWriter {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.writes.fetch_add(1, Relaxed);
+            self.max_write.fetch_max(buf.len(), Relaxed);
+            let this = self.get_mut();
+            Pin::new(&mut this.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.flushes.fetch_add(1, Relaxed);
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn framed_burst_coalesces_writes_without_losing_boundaries() -> Result<()> {
+        let (mut peer_r, peer_w) = tokio::io::duplex(4096);
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_write = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer_stream = CountingWriter {
+            inner: peer_w,
+            writes: writes.clone(),
+            flushes: flushes.clone(),
+            max_write: max_write.clone(),
+        };
+        let mut packet = Packet::framed(Box::new(writer_stream));
+        let collected = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let out = collected.clone();
+        let reader_task = tokio::spawn(async move {
+            for _ in 0..64 {
+                let item = wire::read(&mut peer_r, 65507).await.unwrap();
+                out.lock().unwrap().push(item);
+            }
+        });
+        let expected: Vec<Vec<u8>> = (0..64u8).map(|i| vec![i; 1200]).collect();
+        for data in &expected {
+            packet.send(data).await?;
+        }
+        // Yield once so the writer sees the whole queued burst.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        timeout(Duration::from_secs(5), reader_task).await??;
+        assert_eq!(*collected.lock().unwrap(), expected);
+        let w = writes.load(Relaxed);
+        let f = flushes.load(Relaxed);
+        let max_buf = max_write.load(Relaxed);
+        println!("64 framed UDP datagrams: {w} pipe writes (max {max_buf}B buffer), {f} flushes");
+        assert!(
+            max_buf >= 32 * 1024 && f < 8,
+            "expected coalesced batches, got {w} pipe writes / {f} flushes"
+        );
+        Ok(())
+    }
 }

@@ -54,7 +54,14 @@ pub(super) fn bind_loopback_pair() -> Result<(TcpListener, UdpSocket)> {
         tcp.set_nonblocking(true)?;
         let port = tcp.local_addr()?.port();
         if let Ok(udp) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
-            super::sockets::tune_ingress(&socket2::SockRef::from(&udp));
+            let sock = socket2::SockRef::from(&udp);
+            const SIZE: usize = 8 * 1024 * 1024;
+            if sock.recv_buffer_size().is_ok_and(|n| n < SIZE) {
+                let _ = sock.set_recv_buffer_size(SIZE);
+            }
+            if sock.send_buffer_size().is_ok_and(|n| n < SIZE) {
+                let _ = sock.set_send_buffer_size(SIZE);
+            }
             udp.set_nonblocking(true)?;
             return Ok((TcpListener::from_std(tcp)?, UdpSocket::from_std(udp)?));
         }
@@ -67,6 +74,7 @@ struct FlowHeader {
     src: SocketAddr,
     dst: SocketAddr,
     udp: bool,
+    uid: Option<u32>,
 }
 
 fn decode_flow_header(
@@ -124,11 +132,13 @@ fn decode_flow_header(
     };
     let sport = u16::from_be_bytes([data[sp_off], data[sp_off + 1]]);
     let dport = u16::from_be_bytes([data[sp_off + 2], data[sp_off + 3]]);
+    let uid = u32::from_be_bytes(data[tlv + 36..tlv + 40].try_into()?);
     Ok((
         FlowHeader {
             src: SocketAddr::new(src_ip, sport),
             dst: SocketAddr::new(dst_ip, dport),
             udp,
+            uid: (uid != u32::MAX).then_some(uid),
         },
         total,
     ))
@@ -303,7 +313,7 @@ fn config(
         "socksHost": "127.0.0.1",
         "socksPort": port,
         "flowMetadataToken": token,
-        "bridgeListenAddress": "0.0.0.0",
+        "bridgeListenAddress": "127.0.0.1",
         "bridgePort": bridge,
         "tokenIpv4Prefix": "127.128.0.0/9",
         "tokenIpv6Prefix": "fd7a:7374:6572:6973::/64",
@@ -402,7 +412,12 @@ pub(super) async fn start(
     Ok(child)
 }
 
-async fn channel(opt: &Options, dest: SocketAddr, udp: bool) -> Result<tokio::net::UnixStream> {
+async fn channel(
+    opt: &Options,
+    dest: SocketAddr,
+    udp: bool,
+    uid: Option<u32>,
+) -> Result<tokio::net::UnixStream> {
     let dest = SocketAddr::new(dest.ip().to_canonical(), dest.port());
     ensure!(
         dest.port() != 0
@@ -413,15 +428,7 @@ async fn channel(opt: &Options, dest: SocketAddr, udp: bool) -> Result<tokio::ne
     );
     let mut s = opt.connect().await?;
     s.write_u8(2).await?;
-    wire::send(
-        &mut s,
-        &Origin {
-            dest,
-            uid: None,
-            udp,
-        },
-    )
-    .await?;
+    wire::send(&mut s, &Origin { dest, uid, udp }).await?;
     Ok(s)
 }
 
@@ -446,9 +453,12 @@ async fn tcp_session(mut tcp: TcpStream, opt: Arc<Options>, token: Arc<[u8; 32]>
         tcp.peer_addr()?.ip().is_loopback(),
         "non-loopback bridge TCP"
     );
-    tcp.set_nodelay(true)?;
+    crate::tunnel::tune_tcp_stream(&tcp)?;
     let hdr = timeout(SETUP, read_tcp_header(&mut tcp, &token[..])).await??;
-    let mut remote = timeout(SETUP, channel(&opt, hdr.dst, false)).await??;
+    if hdr.uid.is_some() && !opt.accepts(hdr.uid, hdr.dst.port()) {
+        bail!("bridge UID policy rejected flow");
+    }
+    let mut remote = timeout(SETUP, channel(&opt, hdr.dst, false, hdr.uid)).await??;
     tokio::io::copy_bidirectional_with_sizes(&mut tcp, &mut remote, 131072, 131072).await?;
     Ok(())
 }
@@ -509,7 +519,10 @@ async fn udp_loop(
                 tasks.spawn(async move {
                     let _permit = permit;
                     let run = async {
-                        let mut upstream = Packet::framed(Box::new(channel(&opt, hdr.dst, true).await?));
+                        if hdr.uid.is_some() && !opt.accepts(hdr.uid, hdr.dst.port()) {
+                            anyhow::bail!("bridge UID policy rejected flow");
+                        }
+                        let mut upstream = Packet::framed(Box::new(channel(&opt, hdr.dst, true, hdr.uid).await?));
                         let mut reply_buf = vec![0u8; FLOW_META_MAX_HEADER + 65535];
                         let prefix_len = encode_udp_reply_header(
                             &mut reply_buf,
@@ -517,14 +530,18 @@ async fn udp_loop(
                             hdr.src,
                             &token[..],
                         )?;
+                        let mut last_active = tokio::time::Instant::now();
+                        let mut sweep = tokio::time::interval(Duration::from_secs(10));
+                        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
                             tokio::select! {
-                                Some(bytes) = rx.recv() => upstream.send(&bytes).await?,
+                                Some(bytes) = rx.recv() => { last_active = tokio::time::Instant::now(); upstream.send(&bytes).await?; },
                                 n = upstream.recv(&mut reply_buf[prefix_len..]) => {
                                     let n = n?;
                                     udp.send_to(&reply_buf[..prefix_len + n], from).await?;
+                                    last_active = tokio::time::Instant::now();
                                 }
-                                _ = tokio::time::sleep(IDLE) => break,
+                                _ = sweep.tick() => if last_active.elapsed() >= IDLE { break },
                             }
                         }
                         Ok::<_, anyhow::Error>(())
@@ -616,13 +633,7 @@ mod tests {
         let opt = Arc::new(Options {
             path: sock_path.clone(),
             uid,
-            include: vec![],
-            exclude: vec![],
             lan: true,
-            share: vec![],
-            bpf2socks: true,
-            root_tun: false,
-            ipv4_only: false,
         });
 
         let (tcp_listener, udp_listener) = bind_loopback_pair()?;

@@ -437,7 +437,7 @@ internal fun dnsForm(
             }
         }
         when (resolver) {
-            "dns_auto" -> if (p.root && p.mode == "proxy" && p.sharing.isEmpty()) {
+            "dns_auto" -> if (p.root && p.mode == "proxy") {
                 Hint(t("Root 全局代理使用临时地址（FakeIP），连接时由节点解析域名。选择“代理”可改用真实地址。",
                     "Root proxy mode uses temporary addresses (FakeIP). The exit resolves names on connection. Choose Proxy for real addresses."))
             } else Hint(t("全局直连使用系统 DNS，其余模式通过代理解析。",

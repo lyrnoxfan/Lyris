@@ -53,6 +53,7 @@ data class Reading(
     val rootDnsSent: Long? = null, val rootTcpOpened: Long? = null, val rootTcpFailures: Long? = null,
     val networkResets: Long? = null,
     val quicSent: Long? = null, val quicCwnd: Long? = null, val quicMtu: Long? = null, val quicMinRtt: Long? = null,
+    val rootDriver: String? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
         val sent = j.getLong("tx")
@@ -89,7 +90,8 @@ data class Reading(
             j.counter("root_sessions"), j.counter("root_dns_queries"), j.counter("root_dns_failures"),
             j.counter("root_dns_sent"), j.counter("root_tcp_opened"), j.counter("root_tcp_failures"),
             j.counter("network_resets"),
-            j.counter("quic_sent"), j.counter("quic_cwnd"), j.counter("quic_mtu"), j.counter("quic_min_rtt"))
+            j.counter("quic_sent"), j.counter("quic_cwnd"), j.counter("quic_mtu"), j.counter("quic_min_rtt"),
+            j.valueOrNull("root_driver"))
     }
 }
 
@@ -272,6 +274,12 @@ class Native(private val ctx: Context, private val dir: File = ctx.noBackupFiles
 }
 
 class ProxyService : VpnService() {
+    companion object {
+        // At the 1 s / 2 s summary sampling intervals, six misses tolerate
+        // roughly 6-12 s of transient CPU overload before intervening.
+        internal const val ROOT_HEARTBEAT_MAX_MISS = 6
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cm by lazy { getSystemService(ConnectivityManager::class.java) }
     private val lock = Mutex()
@@ -402,14 +410,12 @@ class ProxyService : VpnService() {
                     reset = { check(rootNative.control("network").optBoolean("ok")) },
                     alert = { Engine.resumed.trySend(Unit) })
                 monitor = networks
-                val removed = CompletableDeferred<Unit>()
                 val watcher = object : android.os.FileObserver(
                     rootNative.control.parentFile!!,
                     android.os.FileObserver.DELETE or android.os.FileObserver.MOVED_FROM,
                 ) {
                     override fun onEvent(event: Int, path: String?) {
                         if (path == rootNative.control.name) {
-                            removed.complete(Unit)
                             Engine.resumed.trySend(Unit)
                         }
                     }
@@ -421,7 +427,7 @@ class ProxyService : VpnService() {
                     getSystemService(NotificationManager::class.java)
                         .notify(70, notification(profile.rootLabel))
                     var miss = 0
-                    problem = "recover"
+                    problem = "exit"
                     while (currentCoroutineContext().isActive && Engine.state.value.detached) {
                         val interval = Engine.sampling.current.delayMs(profile.preset == "power")
                         if (interval == null) Engine.resumed.receive()
@@ -431,7 +437,12 @@ class ProxyService : VpnService() {
                             DetachedRoot.stop(this)
                             error("VPN conflict")
                         }
-                        if (removed.isCompleted || !rootNative.control.exists()) {
+                        if (!rootNative.control.exists()) {
+                            if (cleanupLostRoot(rootNative)) {
+                                problem = "exit"
+                                error("root control lost; daemon cleaned")
+                            }
+                            problem = "recover"
                             recoveryRequired = true
                             error("root control vanished")
                         }
@@ -440,7 +451,12 @@ class ProxyService : VpnService() {
                         val stats = rootStatus.reading(Engine.state.value.stats, mode)
                             ?.takeIf { it.transparent }
                         if (stats == null) {
-                            if (++miss >= 3) {
+                            if (++miss >= ROOT_HEARTBEAT_MAX_MISS) {
+                                if (cleanupLostRoot(rootNative)) {
+                                    problem = "exit"
+                                    error("root heartbeat lost; daemon cleaned")
+                                }
+                                problem = "recover"
                                 recoveryRequired = true
                                 error("root heartbeat lost")
                             }
@@ -563,6 +579,11 @@ class ProxyService : VpnService() {
         throw e
     } catch (_: Exception) {
         null
+    }
+
+    private suspend fun cleanupLostRoot(native: Native): Boolean = withContext(NonCancellable) {
+        val stopped = runCatching { DetachedRoot.stop(this@ProxyService) }.getOrDefault(false)
+        stopped && !native.control.exists() && !native.guard.exists()
     }
 
     private suspend fun cleanup(

@@ -47,6 +47,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 pub(super) fn configs(
     web: &config::Web,
     settings: &Settings,
+    max_connections: usize,
 ) -> Result<(quinn::ServerConfig, Tls, Tls)> {
     ensure!(
         matches!(
@@ -85,7 +86,7 @@ pub(super) fn configs(
     ));
     let mut t = quinn::TransportConfig::default();
     settings.apply(&mut t);
-    t.max_concurrent_bidi_streams(256u32.into());
+    t.max_concurrent_bidi_streams((max_connections.clamp(1, 65536) as u32).into());
     qc.transport_config(Arc::new(t));
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let tls = Arc::new(tls);
@@ -168,7 +169,10 @@ impl Session {
             "/session" if self.account.get().is_none() && svc.accounts.contains_key(id) => {
                 Action::Auth(id.into())
             }
-            "/stream" if let Some(id) = self.account.get() => Action::Flow(id.clone()),
+            "/stream" => match self.account.get() {
+                Some(id) => Action::Flow(id.clone()),
+                None => missing(),
+            },
             "/enroll"
                 if svc.cfg.registration != config::Registration::Off
                     && svc
@@ -277,7 +281,8 @@ fn http1_host_matches(raw_headers: &[u8], domain: &str) -> bool {
 }
 
 pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
-    sock.set_nodelay(true)?;
+    let max_tasks = state.borrow().cfg.max_connections.clamp(1, 65536) as u32;
+    crate::tunnel::tune_tcp_stream(&sock)?;
     let mut io = timeout(SETUP, tokio_rustls::TlsAcceptor::from(tls).accept(sock)).await??;
     if io.get_ref().1.alpn_protocol() != Some(b"h2") {
         // Small static HTTP/1.1 site. No proxy operations on this path.
@@ -361,7 +366,7 @@ pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
     let mut h2 = timeout(
         SETUP,
         h2::server::Builder::new()
-            .max_concurrent_streams(256)
+            .max_concurrent_streams(max_tasks)
             .max_header_list_size(16384)
             .initial_window_size(16 << 20)
             .max_frame_size(256 * 1024)
@@ -376,7 +381,12 @@ pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
             Some(_)=tasks.join_next()=>{},
             incoming=h2.accept()=>{
                 let Some((req,mut respond))=incoming.transpose()? else{break};
-                if tasks.len()>=128{continue}
+                if tasks.len()>=max_tasks as usize{
+                    if let Ok(resp)=http::Response::builder().status(http::StatusCode::SERVICE_UNAVAILABLE).body(()){
+                        let _=respond.send_response(resp,true);
+                    }
+                    continue
+                }
                 let s=session.clone();
                 tasks.spawn(async move{
                     let action=s.route(&req);
@@ -419,7 +429,6 @@ pub(super) async fn quic(inc: quinn::Incoming, state: State) -> Result<()> {
             Some(_)=tasks.join_next()=>{},
             incoming=conn.accept()=>{
                 let Some(resolver)=incoming? else{break};
-                if tasks.len()>=128{continue}
                 let s=session.clone();
                 tasks.spawn(async move{
                     let(req,mut stream)=timeout(SETUP,resolver.resolve_request()).await??;

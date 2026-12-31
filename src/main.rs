@@ -141,7 +141,9 @@ pub async fn shutdown() {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
     tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
 }
-#[tokio::main(worker_threads = 2)]
+// Bulk TLS/QUIC crypto, TUN packet I/O and per-flow pumping must not share a
+// two-thread executor. Use the runtime's CPU-affinity-aware default pool.
+#[tokio::main]
 async fn main() -> Result<()> {
     lyris::crypto_provider()
         .as_ref()

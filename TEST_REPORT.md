@@ -1,3 +1,15 @@
+# main（0.3.21 之后，VPN 限速与 Root 数据面修复）验证记录
+
+- 对照与修改概要：
+  - VPN/代理：取消 Tokio 2 worker 限制；vendor（MIT/Apache-2.0）`netstack-smoltcp 0.2.5` 修补 Nagle/延迟 ACK、内部控制环容量上限、读取缓冲按块初始化、`poll_shutdown` 提前返回以及收包/协议栈协同调度；`vpn.rs` 收发窗口设为 512 KiB；QUIC/UDP 调整数据报缓冲区、队列与发送超时；可靠流上的 UDP 改为批量写入；HTTPS H2/H3 会话增加 keepalive、失败会话剔除与 `clear` 关闭清理；服务端分离 TCP/UDP 配额并对超限流显式拒绝。
+  - Root：只保留 bpf2socks。删除 TPROXY、Root TUN、自动回退、兼容模式、网络共享、旧 UI 与对应脚本/测试；`guard.rs`、`rules.rs`、`bridge.rs` 收敛为 bpf2socks 路径，Root 只安装 IPv6 token 策略路由、拉起并监督独立 `libbpf2socks.so`，数据通过 `guard.sock` 交给 Rust 核心。bpf2socks 从 flow-metadata TLV 取 UID；Root 心跳保持 6 次阈值并先有界清理再报错。升级时检测到旧 TPROXY/Root TUN 守护会话会先停止再启动 bpf2socks。
+- 本机可运行验证：
+  - `cargo fmt --all -- --check`、`cargo clippy --all-targets --locked -- -D warnings` 通过；`cargo test --locked` 通过（39 个库测试 + 27 个二进制测试，其余专项/基准测试默认忽略）。
+  - `bash scripts/verify.sh` 退出码 0，覆盖 e2e、web、client_chain、device_check、lifecycle、migration、churn、encrypted_dns、config_schema 与安装包测试（本机额外使用临时解压的 `curl` 与 Python 测试依赖）。
+  - Android：`:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` 成功，34 项单元测试通过；使用调试密钥签名的 Release 测试包与 Debug 包均通过 `client/android/scripts/verify-apk.sh`（AArch64 ELF、16 KiB 页对齐、非 WX LOAD、内嵌 liblyris.so/libbpf2socks.so 与当前构建逐字节一致）。
+- 基准（本机 aarch64 proot，仅作为 CPU/用户态协议栈指示）：`vpn::tun_throughput_bench::socketpair_tun_download_speed --release --ignored --nocapture`，64 MiB 本地下载，HEAD 固定 2 worker 约 2730.5 Mbps，修复后 2 worker 约 4752.8 Mbps，8 worker 约 4913.7 Mbps。
+- 限制：当前 proot 环境禁止 `unshare`/`/dev/net/tun`，未运行 `tests/vpn.py`；旧 TPROXY/Root TUN 专项脚本已删除。没有 ADB 真机。Android 真机的 KernelSU/SELinux、Wi-Fi↔蜂窝切换、后台冻结和公网千兆 VPN TCP/UDP 仍须真机复测；测试 APK 使用调试签名，与正式版/CI 签名不兼容，安装前应备份配置。
+
 # main（0.3.21 之后）验证记录
 
 - 针对实机 HTTPS V2（HTTP/2 100–200 Mbps、HTTP/3 ~300 Mbps）速率瓶颈与 Android Root 三驱动设置繁杂问题完成优化：

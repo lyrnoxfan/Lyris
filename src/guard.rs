@@ -1,16 +1,15 @@
-//! Root owns only marked loopback interception, sockets and the reversible rule set.
+//! Root owns only the bpf2socks bridge, policy routes and recovery.
 //! Routing, credentials, TLS and parsing of remote data stay in the unprivileged app.
 mod bridge;
 mod daemon;
 mod rules;
-mod sockets;
 use crate::{
     client::{Local, State},
     server,
     tunnel::{IDLE, Packet, SETUP},
     wire::{self, Target},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 pub use daemon::{daemon, validate_daemon_client};
 pub use rules::{recover, watch};
 use serde::{Deserialize, Serialize};
@@ -23,8 +22,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{self, AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UnixStream},
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
     sync::Semaphore,
     time::timeout,
 };
@@ -36,23 +35,9 @@ static GUARD_DNS: std::sync::LazyLock<Arc<Semaphore>> =
 pub struct Options {
     pub path: PathBuf,
     pub uid: u32,
-    #[arg(long, value_delimiter = ',', conflicts_with = "exclude")]
-    pub include: Vec<u32>,
-    #[arg(long, value_delimiter = ',')]
-    pub exclude: Vec<u32>,
+    /// Let LAN and private destinations bypass the bridge.
     #[arg(long)]
     pub lan: bool,
-    /// Only explicitly selected Android tethered downstreams. Never an uplink wildcard.
-    #[arg(long, value_delimiter=',',value_parser=["wifi","usb","bluetooth","ethernet"], conflicts_with_all=["include","exclude","bpf2socks"])]
-    pub share: Vec<String>,
-    #[arg(long, conflicts_with_all=["include","exclude","ipv4_only"])]
-    pub bpf2socks: bool,
-    /// Root-owned TUN, no VpnService or transparent sockets.
-    #[arg(long, conflicts_with_all=["include","exclude","share","bpf2socks"])]
-    pub root_tun: bool,
-    /// Explicitly for isolated IPv4-only test networks.
-    #[arg(long)]
-    pub ipv4_only: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Origin {
@@ -62,20 +47,14 @@ struct Origin {
 }
 impl Options {
     fn accepts(&self, uid: Option<u32>, port: u16) -> bool {
-        if uid == Some(0)
-            && matches!(port, 53 | 853)
-            && self.include.is_empty()
-            && self.exclude.is_empty()
-        {
+        if uid == Some(0) && matches!(port, 53 | 853) {
             return true;
         }
         match uid {
-            Some(id) => {
-                ((cfg!(test) && self.uid == 0) || (id != self.uid && id != 0))
-                    && !self.exclude.contains(&id)
-                    && (self.include.is_empty() || self.include.contains(&id))
-            }
-            None => self.include.is_empty() && self.exclude.is_empty(),
+            Some(id) => (cfg!(test) && self.uid == 0) || (id != self.uid && id != 0),
+            // bpf2socks carries the kernel UID in its flow metadata. Unknown
+            // UID can only pass global policy; UID routing is checked in core.
+            None => true,
         }
     }
     async fn connect(&self) -> Result<UnixStream> {
@@ -92,54 +71,20 @@ pub async fn run(opt: Options) -> Result<()> {
             && std::fs::symlink_metadata(&opt.path)?.uid() == opt.uid,
         "invalid app socket"
     );
-    ensure!(
-        !cfg!(target_os = "android") || !opt.ipv4_only,
-        "dual stack required"
-    );
     let session = opt.connect().await?;
     run_connected(opt, session).await
 }
 async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     let opt = Arc::new(opt);
-    session.write_u8(if opt.root_tun { 5 } else { 1 }).await?;
+    session.write_u8(1).await?;
     let response = timeout(SETUP, session.read_u8()).await??;
     ensure!((1..=2).contains(&response), "guard handshake failed");
-    let verify_uid = response == 2 || !opt.include.is_empty() || !opt.exclude.is_empty();
     daemon::stage(b'S')?;
-    let (four, bpf_token) = if opt.root_tun {
-        ensure!(
-            !verify_uid && opt.share.is_empty() && !opt.bpf2socks,
-            "Root TUN requires device-wide capture"
-        );
-        (None, None)
-    } else if opt.bpf2socks {
-        ensure!(!verify_uid, "BPF driver has no user routing metadata");
-        (
-            Some(bridge::bind_loopback_pair()?),
-            Some(bridge::generate_token()),
-        )
-    } else {
-        (Some(sockets::listen(false)?), None)
-    };
-    let port4 = four
-        .as_ref()
-        .map(|(t, _)| t.local_addr().map(|a| a.port()))
-        .transpose()?
-        .unwrap_or(0);
-    let six = if opt.ipv4_only || opt.bpf2socks || opt.root_tun {
-        None
-    } else {
-        Some(sockets::listen(true)?)
-    };
-    let port6 = if opt.root_tun && !opt.ipv4_only {
-        Some(0)
-    } else {
-        six.as_ref()
-            .map(|(t, _)| t.local_addr().map(|a| a.port()))
-            .transpose()?
-    };
+    let token = bridge::generate_token();
+    let (tcp4, udp) = bridge::bind_loopback_pair()?;
+    let port4 = tcp4.local_addr()?.port();
     daemon::stage(b'P')?;
-    let lock = rules::prepare(&opt, port4, port6)?;
+    let lock = rules::prepare(&opt, port4)?;
     let mut watchdog = Command::new(std::env::current_exe()?)
         .args(["watch", &opt.uid.to_string(), &lock.tag().to_string()])
         .stdin(Stdio::piped())
@@ -147,45 +92,14 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
         .spawn()?;
     let result = async {
         daemon::stage(b'A')?;
-        if opt.root_tun {
-            daemon::stage(b'U')?;
-            timeout(SETUP, lock.attach_tun(&mut session)).await??;
-            daemon::stage(b'A')?;
-        }
-        let helper = if opt.bpf2socks {
-            let token = bpf_token.as_deref().context("missing bridge token")?;
-            rules::apply_bpf(&lock)?;
-            Some(bridge::start(&opt, lock.tag(), port4, token).await?)
-        } else {
-            rules::apply(&lock)?;
-            None
-        };
+        rules::apply_bpf(&lock)?;
+        let child = bridge::start(&opt, lock.tag(), port4, &token).await?;
         session.write_u8(3).await?;
         daemon::stage(b'R')?;
         let (mut health, network) = session.into_split();
-        let limit = Arc::new(Semaphore::new(256));
-        let v4 = async {
-            let Some((tcp4, udp)) = four else {
-                return std::future::pending::<Result<()>>().await;
-            };
-            if let Some(child) = helper {
-                let token = bpf_token.context("missing bridge token")?;
-                return bridge::serve(tcp4, udp, opt.clone(), limit.clone(), token, child).await;
-            }
-            tokio::select! {
-                r=tcp_loop(tcp4,opt.clone(),limit.clone())=>r,
-                r=sockets::udp_loop(udp,opt.clone(),limit.clone(),verify_uid)=>r,
-            }
-        };
-        let v6 = async {
-            let Some((tcp, udp)) = six else {
-                return std::future::pending::<Result<()>>().await;
-            };
-            tokio::select! {
-                r=tcp_loop(tcp,opt.clone(),limit.clone()) => r,
-                r=sockets::udp_loop(udp,opt.clone(),limit.clone(),verify_uid) => r,
-            }
-        };
+        let limit = Arc::new(Semaphore::new(4096));
+        let bridge =
+            async { bridge::serve(tcp4, udp, opt.clone(), limit.clone(), token, child).await };
         let supervision = async {
             while matches!(watchdog.try_wait(), Ok(None)) && !rules::stopping(opt.uid) {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -195,8 +109,7 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
             _=crate::shutdown()=>Ok(()),
             _=health.read_u8()=>Ok(()),
             r=daemon::network_events(network,&lock)=>r,
-            r=v4=>r,
-            r=v6=>r,
+            r=bridge=>r,
             _=supervision=>bail!("supervisor stopped"),
         }
     }
@@ -216,61 +129,6 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     cleanup?;
     result
 }
-async fn tcp_loop(
-    listener: tokio::net::TcpListener,
-    opt: Arc<Options>,
-    limit: Arc<Semaphore>,
-) -> Result<()> {
-    loop {
-        let (sock, src) = listener.accept().await?;
-        let Ok(dest) = sockets::tcp_destination(&sock) else {
-            continue;
-        };
-        if dest.ip().is_loopback()
-            || dest.ip().is_unspecified()
-            || dest.ip().is_multicast()
-            || dest.port() == 0
-        {
-            continue;
-        }
-        let Ok(permit) = crate::client::flow_slot(&limit, &GUARD_DNS, dest.port()) else {
-            continue;
-        };
-        let opt = opt.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let _ = forward_tcp(sock, opt, src, dest).await;
-        });
-    }
-}
-async fn forward_tcp(
-    mut sock: TcpStream,
-    opt: Arc<Options>,
-    src: SocketAddr,
-    dest: SocketAddr,
-) -> Result<()> {
-    sock.set_nodelay(true)?;
-    let mut local = opt.connect().await?;
-    let uid = sockets::lookup_owner(src, dest, false)
-        .await?
-        .map(|owner| owner.uid);
-    ensure!(
-        opt.accepts(uid, dest.port()),
-        "unexpected TCP application identity"
-    );
-    local.write_u8(2).await?;
-    wire::send(
-        &mut local,
-        &Origin {
-            dest,
-            uid,
-            udp: false,
-        },
-    )
-    .await?;
-    io::copy_bidirectional_with_sizes(&mut sock, &mut local, 131072, 131072).await?;
-    Ok(())
-}
 pub async fn serve(path: &str, state: State) -> Result<()> {
     let listener = Local::bind(path).await?;
     let mut workers = tokio::task::JoinSet::new();
@@ -281,7 +139,8 @@ pub async fn serve(path: &str, state: State) -> Result<()> {
                 if local.peer_cred()?.uid()!=0 {continue}
                 let app=state.borrow().clone();
                 // One long-lived health channel in addition to the data streams.
-                if workers.len()>app.cfg.max_connections + crate::client::DNS_RESERVE {continue}
+                let cap=app.cfg.max_connections.saturating_mul(4).saturating_add(64);
+                if workers.len()>cap {continue}
                 workers.spawn(handle(local,app,state.clone()));
             },
             Some(result) = workers.join_next() => {
@@ -293,25 +152,10 @@ pub async fn serve(path: &str, state: State) -> Result<()> {
 
 async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: State) -> Result<()> {
     match timeout(SETUP, local.read_u8()).await?? {
-        kind @ (1 | 5) => {
+        1 => {
             local
                 .write_u8(if app.router.requires_uid() { 2 } else { 1 })
                 .await?;
-            let mut tun = if kind == 5 {
-                ensure!(!app.router.requires_uid(), "TUN lacks UID metadata");
-                let fd = timeout(
-                    SETUP * 2,
-                    local.async_io(tokio::io::Interest::READABLE, || {
-                        crate::vpn::receive(&local)
-                    }),
-                )
-                .await??;
-                let tasks = crate::vpn::start(state.clone(), fd, true)?;
-                local.write_u8(1).await?;
-                tasks
-            } else {
-                tokio::task::JoinSet::new()
-            };
             ensure!(local.read_u8().await? == 3, "missing guard readiness");
             ensure!(
                 !app.stats.transparent.swap(true, Relaxed),
@@ -333,8 +177,7 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
                     current.refresh_peers().await;
                 }
             };
-            tokio::select! { _=incoming=>{}, _=refresh=>{}, _=tun.join_next(), if !tun.is_empty()=>{} }
-
+            tokio::select! { _=incoming=>{}, _=refresh=>{} }
             stats.transparent.store(false, Relaxed);
             return Ok(());
         }
@@ -365,18 +208,23 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
             let mut flow = crate::client::UdpFlow::open(&app, t, "tproxy", origin.uid).await?;
             let mut down = Packet::framed(Box::new(local));
             let (mut a, mut b) = (vec![0; 65535], vec![0; 65535]);
+            let mut last_active = tokio::time::Instant::now();
+            let mut sweep = tokio::time::interval(Duration::from_secs(10));
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     n=flow.packet.recv(&mut a) => {
                         let n=n?;
                         down.send(&a[..n]).await?;
                         flow.live.received(n);
+                        last_active=tokio::time::Instant::now();
                     },
                     n=down.recv(&mut b) => {
                         let n=n?;
                         flow.send(&state, &b[..n]).await?;
+                        last_active=tokio::time::Instant::now();
                     },
-                    _=tokio::time::sleep(IDLE) => return Ok(()),
+                    _=sweep.tick()=>if last_active.elapsed()>=IDLE{return Ok(())},
                 }
             }
         }

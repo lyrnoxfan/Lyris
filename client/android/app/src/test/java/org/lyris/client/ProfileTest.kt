@@ -14,12 +14,7 @@ class ProfileTest {
         fun config(profile: Profile) = JSONObject(profile.runtime(File("/private")))
         assertEquals(5, config(p).getJSONObject("dns").getJSONObject("fake_ip").getInt("ttl"))
         assertFalse(config(p).getJSONObject("dns").has("strategy"))
-        val v4 = Profile.deserialize(p.copy(rootDnsV6 = false).serialize())
-        assertEquals("ipv4_only", config(v4).getJSONObject("dns").getString("strategy"))
-        assertFalse(config(v4.copy(root = false, vpn = true)).has("dns"))
-        assertEquals(p.guardArgs(), v4.guardArgs())
         assertFalse(config(p.copy(root = false, vpn = true)).has("dns"))
-        assertFalse(config(p.copy(sharing = setOf("wifi"))).has("dns"))
         for (mode in listOf("rules", "direct", "mainland")) {
             assertFalse(config(p.copy(mode = mode)).has("dns"))
         }
@@ -28,35 +23,24 @@ class ProfileTest {
         assertEquals("ipv4_only", config(custom).getJSONObject("dns").getString("strategy"))
     }
 
-    @Test fun rootBridgeAndSharingHaveDisjointArguments() {
+    @Test fun rootAlwaysUsesBpf2socksWithoutDriverChoices() {
         assertEquals(listOf("vpn_mode", "root_mode", "local_mode"), networkModes)
-        val p = Profile(root = true, sharing = setOf("ethernet", "wifi"))
-        assertEquals(listOf("--lan", "--share", "wifi,ethernet"), Profile.deserialize(p.serialize()).guardArgs())
-        val b = p.copy(bpf = true, sharing = emptySet())
-        assertEquals(listOf("--lan", "--bpf2socks"), Profile.deserialize(b.serialize()).guardArgs())
-        val tun = p.copy(rootTun = true, sharing = emptySet())
-        assertEquals(listOf("--lan", "--root-tun"), Profile.deserialize(tun.serialize()).guardArgs())
-        assertFalse(tun.canApplyToRoot(tun.copy(rootTun = false)))
-        assertTrue(runCatching { b.copy(rootTun = true) }.isFailure)
-        assertTrue(runCatching { p.copy(rootTun = true) }.isFailure)
-        assertEquals("guard_tun", rootFailure("guard_tun"))
-        assertFalse(p.canApplyToRoot(b))
-        assertFalse(p.canApplyToRoot(p.copy(sharing = emptySet())))
-        assertTrue(runCatching { p.copy(bpf = true) }.isFailure)
-        assertTrue(runCatching { p.copy(sharing = setOf("wlan+")) }.isFailure)
+        val p = Profile(root = true)
+        assertEquals(listOf("--lan"), Profile.deserialize(p.serialize()).guardArgs())
+        assertEquals(emptyList<String>(), p.copy(lan = false).guardArgs())
+        assertEquals("bpf2socks", p.rootDriver)
+        assertEquals("Root · bpf2socks", p.rootLabel)
+        assertFalse(p.canApplyToRoot(p.copy(root = false, vpn = true)))
         assertFalse(Profile.deserialize(Profile(vpn = false).serialize()).vpn)
-        assertEquals("guard_mark", rootFailure("guard_mark"))
-        val plainRoot = Profile(root = true)
-        assertEquals("Root", plainRoot.rootLabel)
-        assertEquals("Root · TUN", tun.rootLabel)
-        assertEquals("Root · eBPF", b.rootLabel)
-        assertTrue(shouldFallbackToRootTun(plainRoot, "guard_mangle4"))
-        assertTrue(shouldFallbackToRootTun(plainRoot, "guard_socket"))
-        assertFalse(shouldFallbackToRootTun(plainRoot, "guard_timeout"))
-        assertFalse(shouldFallbackToRootTun(plainRoot, "vpn"))
-        assertFalse(shouldFallbackToRootTun(p, "guard_mangle4"))
-        assertFalse(shouldFallbackToRootTun(b, "guard_mangle4"))
-        assertFalse(shouldFallbackToRootTun(tun, "guard_mangle4"))
+        for (stage in listOf(
+            "guard_lock", "guard_core", "guard_socket", "guard_policy", "guard_rules",
+            "guard_ip_rule", "guard_table", "guard_mark", "guard_tunnel", "guard_journal",
+            "guard_bpf", "guard_bridge", "guard_link", "guard_check", "recover",
+        )) {
+            assertEquals(stage, rootFailure(stage))
+        }
+        assertEquals("Root · bpf2socks", Profile(root = true).rootLabel)
+        assertEquals(6, ProxyService.ROOT_HEARTBEAT_MAX_MISS)
     }
 
     @Test fun rootUpdatesKeepTheExistingLeaseOnlyWhenCompatible() {

@@ -12,14 +12,12 @@ test "$1" = -s && test "$2" = fixture
 case "$3 $*" in
     get-state*) echo device;;
     *pidof*) echo "${UI:-ui-absent}";;
-    *mangle*)
+    *rule\ show*)
         test -n "${HOOK:-}" || exit 0
-        tag=012345ab
-        if [[ "$*" == *ip6tables* && $HOOK == mixed ]];then tag=abababab;fi
-        echo "-A OUTPUT -j LYR_O$tag"
-        echo "-A PREROUTING -i lo -j LYR_P$tag"
-        echo "-A LYR_P$tag -p tcp -j TPROXY"
-        if [[ $HOOK != tcp ]];then echo "-A LYR_P$tag -m mark --mark 1 -p udp -j TPROXY";fi;;
+        echo "9060: from all to fd7a:7374:6572:6973::/64 lookup 28400";;
+    *route\ show*)
+        test -n "${HOOK:-}" || exit 0
+        echo "local fd7a:7374:6572:6973::/64 dev lo table 28400 proto 242 scope host";;
     *) echo fixture;;
 esac
 STUB
@@ -29,9 +27,8 @@ test_stage before
 test_stage after
 HOOK=both test_stage running
 HOOK=both test_stage detached
-if HOOK=both UI=ui-running test_stage detached || HOOK=tcp test_stage running ||
-   HOOK=mixed test_stage detached || HOOK=both test_stage after || test_stage running; then
+if HOOK=both UI=ui-running test_stage detached || test_stage running || HOOK=both test_stage after || test_stage running; then
     echo "Device probe accepted an invalid state" >&2
     exit 1
 fi
-echo 'PASS device probe parser, UI absence, both protocols and matching hook generations'
+echo 'PASS device probe parser, UI absence and matching bpf2socks token routes'

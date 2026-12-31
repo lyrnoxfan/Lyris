@@ -21,23 +21,20 @@ if [[ $stage == detached ]]; then
   fi
   echo "No controller process found. Check forwarding independently."
 fi
-# Match only Lyris hook names, never print a device's full firewall or live targets.
-generation=
-for family in iptables ip6tables; do
-  rules=$("${device[@]}" shell "su -c '/system/bin/$family -w 2 -t mangle -S'" | tr -d '\r')
-  if [[ $stage == running || $stage == detached ]]; then
-    mapfile -t hooks < <(grep -E '^-A OUTPUT -j LYR_O[0-9a-f]{8}$' <<<"$rules")
-    test "${#hooks[@]}" -eq 1 || { echo "$family expected one owned OUTPUT hook" >&2; exit 1; }
-    tag=${hooks[0]##*LYR_O}
-    [[ -z $generation || $generation == "$tag" ]] || { echo "Mixed session generations" >&2; exit 1; }
-    generation=$tag
-    grep -Fxq -- "-A PREROUTING -i lo -j LYR_P$tag" <<<"$rules"
-    for protocol in tcp udp; do
-      grep -Eq "^-A LYR_P$tag (.* )?-p $protocol .*TPROXY" <<<"$rules"
-    done
-  elif grep -Eq 'LYR_[OP][0-9a-f]{8}' <<<"$rules"; then
-    echo "$family has remaining Lyris rules" >&2
+# Match only the bpf2socks token prefix, never print full live routes or targets.
+prefix=fd7a:7374:6572:6973::/64
+rules=$("${device[@]}" shell "su -c '/system/bin/ip -6 -N rule show'" | tr -d '\r')
+routes=$("${device[@]}" shell "su -c '/system/bin/ip -6 -N route show table all'" | tr -d '\r')
+if [[ $stage == running || $stage == detached ]]; then
+  mapfile -t owned < <(grep -E "to $prefix lookup [0-9]+" <<<"$rules" || true)
+  test "${#owned[@]}" -eq 1 || { echo "expected one bpf2socks token rule" >&2; exit 1; }
+  table=${owned[0]##*lookup }
+  table=${table%% *}
+  grep -Eq "^(2|local) +$prefix +dev lo .*table $table .*proto 242" <<<"$routes"
+else
+  if grep -Eq "$prefix|LYR_[OP][0-9a-f]{8}" <<<"$rules$routes"; then
+    echo "remaining Lyris bpf2socks route or legacy rule found" >&2
     exit 1
   fi
-  printf '%s %s hook checks passed\n' "$family" "$stage"
-done
+fi
+printf 'bpf2socks %s rule checks passed\n' "$stage"

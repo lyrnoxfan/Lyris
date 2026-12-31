@@ -181,19 +181,14 @@ fn spawn_session() -> Result<()> {
             b'L' => "guard_lock",
             b'C' => "guard_core",
             b'S' => "guard_socket",
-            b'U' => "guard_tun",
             b'P' => "guard_policy",
             b'A' => "guard_rules",
             b'F' => "recover",
-            b'4' => "guard_mangle4",
-            b'6' => "guard_mangle6",
             b'I' => "guard_ip_rule",
             b'T' => "guard_table",
             b'M' => "guard_mark",
-            b'X' => "guard_conflict",
             b'V' => "guard_tunnel",
             b'J' => "guard_journal",
-            b'H' => "guard_share",
             b'B' => "guard_bpf",
             b'D' => "guard_bridge",
             b'N' => "guard_link",
@@ -307,10 +302,6 @@ async fn supervise(opt: Options, dir: PathBuf) -> Result<()> {
 pub async fn daemon(opt: Options) -> Result<()> {
     // SAFETY: read-only process identity queries.
     ensure!(unsafe { libc::geteuid() } == 0, "root required");
-    ensure!(
-        !cfg!(target_os = "android") || !opt.ipv4_only,
-        "dual stack required"
-    );
     let dir = private_dir(&opt.path, opt.uid)?;
     if env::var_os(SESSION).is_some() {
         // SAFETY: verify the new process is session leader before taking ownership.
@@ -356,8 +347,10 @@ fn route_events() -> io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> 
         let fd = OwnedFd::from_raw_fd(fd);
         let mut addr: libc::sockaddr_nl = std::mem::zeroed();
         addr.nl_family = libc::AF_NETLINK as _;
-        // RTMGRP_LINK, IPv4 and IPv6 local addresses and routes.
-        addr.nl_groups = 0x1 | 0x10 | 0x40 | 0x100 | 0x400;
+        // RTMGRP_LINK plus IPv4/IPv6 routes. Address-lifetime churn (DHCP,
+        // IPv6 privacy addresses) is observed through route/default-egress
+        // changes only and must not reset healthy sessions.
+        addr.nl_groups = 0x1 | 0x40 | 0x400;
         if libc::bind(
             fd.as_raw_fd(),
             std::ptr::from_ref(&addr).cast(),
@@ -372,39 +365,130 @@ fn route_events() -> io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> 
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NetworkEvent {
     check_link: bool,
-    reset: bool,
+    link_reset: bool,
+    touched: bool,
 }
 
-fn classify(header: &[u8; 32], n: usize) -> NetworkEvent {
-    // Linux rtnetlink: nlmsghdr followed by ifinfomsg. A NEWLINK
-    // notification also covers metadata (e.g. wireless stats). Always
-    // recheck conflicts, but don't tear down sessions for those updates.
-    let kind = u16::from_ne_bytes([header[4], header[5]]);
-    let changed = u32::from_ne_bytes(header[28..32].try_into().unwrap());
-    const UP_OR_RUNNING: u32 = 0x1 | 0x40 | 0x10000; // UP, RUNNING, LOWER_UP
-    NetworkEvent {
-        check_link: matches!(kind, 16 | 17),
-        reset: kind != 16 || n < 32 || changed & UP_OR_RUNNING != 0,
+fn parse_message(buf: &[u8], ignore_table: u32) -> NetworkEvent {
+    if buf.len() < 16 {
+        return NetworkEvent::default();
+    }
+    let kind = u16::from_ne_bytes([buf[4], buf[5]]);
+    let body = &buf[16..];
+    match kind {
+        16 | 17 if body.len() >= 16 => {
+            let change = u32::from_ne_bytes(body[12..16].try_into().unwrap());
+            const UP_OR_RUNNING: u32 = 0x1 | 0x40 | 0x10000;
+            NetworkEvent {
+                check_link: true,
+                link_reset: kind == 17 || change & UP_OR_RUNNING != 0,
+                touched: true,
+            }
+        }
+        24 | 25 if body.len() >= 12 => {
+            let mut table = u32::from(body[4]);
+            // rtattr header is nlmsghdr-aligned after the 16-byte rtmsg body.
+            let mut pos = 12;
+            while pos + 4 <= body.len() {
+                let len = u16::from_ne_bytes([body[pos], body[pos + 1]]) as usize;
+                let rta_type = u16::from_ne_bytes([body[pos + 2], body[pos + 3]]);
+                if len < 4 || pos + len > body.len() {
+                    break;
+                }
+                if rta_type == 15 && len >= 8 {
+                    table = u32::from_ne_bytes(body[pos + 4..pos + 8].try_into().unwrap());
+                }
+                pos += (len + 3) & !3;
+            }
+            if table == ignore_table {
+                return NetworkEvent::default();
+            }
+            NetworkEvent {
+                touched: true,
+                ..Default::default()
+            }
+        }
+        _ => NetworkEvent::default(),
     }
 }
 
-fn event(fd: &std::os::fd::OwnedFd) -> io::Result<Option<NetworkEvent>> {
+fn merge_events(buf: &[u8], ignore_table: u32) -> Option<NetworkEvent> {
+    let mut out = NetworkEvent::default();
+    let mut pos = 0usize;
+    while pos + 16 <= buf.len() {
+        let len = u32::from_ne_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        if len < 16 || pos + len > buf.len() {
+            break;
+        }
+        let item = parse_message(&buf[pos..pos + len], ignore_table);
+        out.check_link |= item.check_link;
+        out.link_reset |= item.link_reset;
+        out.touched |= item.touched;
+        pos += (len + 3) & !3;
+    }
+    out.touched.then_some(out)
+}
+
+// UDP connect() performs a pure kernel route lookup without sending packets.
+// Comparing the chosen source address and interface flags ignores unrelated
+// route-table churn and catches real default-egress interface/failover changes.
+fn default_egress_signature() -> String {
+    let mut parts = Vec::new();
+    for target in ["192.0.2.1:80", "[2606:4700:4700::1111]:80"] {
+        let bind = if target.contains('[') {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        if let Ok(s) = std::net::UdpSocket::bind(bind)
+            && s.connect(target).is_ok()
+            && let Ok(local) = s.local_addr()
+        {
+            parts.push(format!("src:{}", local.ip()));
+        }
+    }
+    // Default routes carry interface and gateway identity even when a new
+    // network assigns the same private source address.
+    if let Ok(table) = std::fs::read_to_string("/proc/net/route") {
+        for line in table.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 8 && fields[1] == "00000000" && fields[7] == "00000000" {
+                parts.push(format!("v4:{}:{}:{}", fields[0], fields[2], fields[3]));
+            }
+        }
+    }
+    if let Ok(table) = std::fs::read_to_string("/proc/net/ipv6_route") {
+        for line in table.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 10
+                && fields[0] == "00000000000000000000000000000000"
+                && fields[1] == "00"
+            {
+                parts.push(format!("v6:{}:{}:{}", fields[9], fields[4], fields[3]));
+            }
+        }
+    }
+    parts.join("|")
+}
+
+fn event(
+    fd: &std::os::fd::OwnedFd,
+    buf: &mut [u8],
+    ignore_table: u32,
+) -> io::Result<Option<NetworkEvent>> {
     use std::os::fd::AsRawFd;
-    let mut header = [0u8; 32];
-    let n;
     // SAFETY: both buffers are live and their sizes are explicitly supplied.
-    // Inspect only the sender and fixed headers. Ignore all attributes.
     unsafe {
         let mut src: libc::sockaddr_nl = std::mem::zeroed();
         let mut len = std::mem::size_of_val(&src) as libc::socklen_t;
-        n = libc::recvfrom(
+        let n = libc::recvfrom(
             fd.as_raw_fd(),
-            header.as_mut_ptr().cast(),
-            header.len(),
-            libc::MSG_DONTWAIT,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::MSG_DONTWAIT | libc::MSG_TRUNC,
             std::ptr::from_mut(&mut src).cast(),
             &mut len,
         );
@@ -413,16 +497,25 @@ fn event(fd: &std::os::fd::OwnedFd) -> io::Result<Option<NetworkEvent>> {
             if e.raw_os_error() == Some(libc::ENOBUFS) {
                 return Ok(Some(NetworkEvent {
                     check_link: true,
-                    reset: true,
+                    link_reset: true,
+                    touched: true,
                 }));
             }
             return Err(e);
         }
+        if n as usize > buf.len() {
+            // Oversized skb: drop incomplete netlink sequence and re-check.
+            return Ok(Some(NetworkEvent {
+                check_link: true,
+                link_reset: false,
+                touched: true,
+            }));
+        }
         if n < 16 || len as usize != std::mem::size_of_val(&src) || src.nl_pid != 0 {
             return Ok(None);
         }
+        Ok(merge_events(&buf[..n as usize], ignore_table))
     }
-    Ok(Some(classify(&header, n as usize)))
 }
 
 pub(super) async fn network_events(
@@ -434,57 +527,98 @@ pub(super) async fn network_events(
         return std::future::pending().await;
     }
     let Ok(events) = route_events() else {
-        ensure!(!lease.sharing(), "cannot supervise sharing");
         return std::future::pending().await;
     };
+    let mut scratch = vec![0u8; 65536];
+    let mut last_signature = default_egress_signature();
     loop {
-        let mut batch = match events.async_io(Interest::READABLE, event).await {
+        let mut batch = match events
+            .async_io(Interest::READABLE, |fd| {
+                event(fd, &mut scratch, lease.table())
+            })
+            .await
+        {
             Ok(Some(event)) => event,
             Ok(None) => continue,
-            Err(_) if !lease.sharing() => return std::future::pending().await,
-            Err(e) => return Err(e.into()),
+            Err(_) => return std::future::pending().await,
         };
         // Coalesce the address/route burst of a single network switch.
         tokio::time::sleep(Duration::from_millis(450)).await;
-        for _ in 0..255 {
-            match event(events.get_ref()) {
+        for _ in 0..64 {
+            match event(events.get_ref(), &mut scratch, lease.table()) {
                 Ok(Some(v)) => {
                     batch.check_link |= v.check_link;
-                    batch.reset |= v.reset;
+                    batch.link_reset |= v.link_reset;
+                    batch.touched |= v.touched;
                 }
-                Ok(None) => continue,
+                Ok(None) => break,
                 Err(_) => break,
             }
         }
         if batch.check_link {
             super::rules::check_tunnel()?;
         }
-        lease.check_sharing()?;
-        if batch.reset {
+        let signature = default_egress_signature();
+        let egress_changed = signature != last_signature;
+        let signature_empty = signature.is_empty();
+        last_signature = signature;
+        if batch.touched && (egress_changed || (batch.link_reset && signature_empty)) {
             health.write_u8(4).await?;
         }
     }
 }
 
 #[test]
-fn metadata_checks_conflicts_without_flushing_tunnels() {
-    let mut header = [0; 32];
-    header[4..6].copy_from_slice(&16u16.to_ne_bytes());
+fn netlink_batches_parse_all_messages_and_ignore_own_routes() {
+    let mut link = vec![0u8; 32];
+    link[0..4].copy_from_slice(&32u32.to_ne_bytes());
+    link[4..6].copy_from_slice(&16u16.to_ne_bytes());
+    link[28..32].copy_from_slice(&1u32.to_ne_bytes());
     assert_eq!(
-        classify(&header, 32),
-        NetworkEvent {
+        merge_events(&link, 1234),
+        Some(NetworkEvent {
             check_link: true,
-            reset: false
-        }
+            link_reset: true,
+            touched: true,
+        })
     );
-    assert!(classify(&header, 16).reset);
-    for change in [1u32, 0x40, 0x10000, u32::MAX] {
-        header[28..].copy_from_slice(&change.to_ne_bytes());
-        assert!(classify(&header, 32).reset);
-    }
-    for kind in [17u16, 20, 21, 24, 25] {
-        header[4..6].copy_from_slice(&kind.to_ne_bytes());
-        header[28..].fill(0);
-        assert!(classify(&header, 32).reset);
-    }
+
+    // Two concatenated messages in one recvmsg datagram must both be read.
+    let mut route = vec![0u8; 36];
+    route[0..4].copy_from_slice(&36u32.to_ne_bytes());
+    route[4..6].copy_from_slice(&24u16.to_ne_bytes());
+    route[17] = 0; // rtmsg dst_len at 16 + 1
+    route[20] = 254; // rtmsg table at 16 + 4
+    let mut own = route.clone();
+    own[20] = 234; // Lyris private routing table
+    let mut joined = link.clone();
+    joined.extend_from_slice(&route);
+    joined.extend_from_slice(&own);
+    assert_eq!(
+        merge_events(&joined, 234),
+        Some(NetworkEvent {
+            check_link: true,
+            link_reset: true,
+            touched: true,
+        })
+    );
+    assert_eq!(merge_events(&own, 234), None);
+    assert_eq!(
+        merge_events(&route, 234),
+        Some(NetworkEvent {
+            check_link: false,
+            link_reset: false,
+            touched: true,
+        })
+    );
+    // Larger RTA_TABLE attribute overrides rtm_table byte.
+    // A route in a >255 table carries RTA_TABLE as the first attribute right
+    // after the 12-byte rtmsg (nlmsghdr is 16 bytes, so offset 28 overall).
+    let mut big_table = vec![0u8; 48];
+    big_table[0..4].copy_from_slice(&48u32.to_ne_bytes());
+    big_table[4..6].copy_from_slice(&24u16.to_ne_bytes());
+    big_table[20] = 252;
+    big_table[28..32].copy_from_slice(&[8, 0, 15, 0]);
+    big_table[32..36].copy_from_slice(&777u32.to_ne_bytes());
+    assert_eq!(merge_events(&big_table, 777), None);
 }

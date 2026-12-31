@@ -82,7 +82,7 @@
         "max_extra_percent": {"type": "integer", "minimum": 1, "maximum": 50, "default": 30},
         "window_mib": {"type": "integer", "minimum": 1, "maximum": 32, "default": 8},
         "keepalive_secs": {"type": "integer", "minimum": 0, "maximum": 120, "default": 20},
-        "datagram_buffer_kib": {"type": "integer", "minimum": 16, "maximum": 2048, "default": 256}
+        "datagram_buffer_kib": {"type": "integer", "minimum": 16, "maximum": 8192, "default": 256}
       },
       "allOf": [
         {"$ref": "#/$defs/repairRatio"},

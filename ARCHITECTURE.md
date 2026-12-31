@@ -8,7 +8,7 @@ flowchart LR
   A -->|system VPN| V[Android TUN]
   V -->|SCM_RIGHTS + userspace TCP and UDP| C
   A -->|OUTPUT + policy routing| G[Root guard]
-  G -->|TPROXY, original address, Unix socket| C[Client core]
+  G -->|bpf2socks cgroup hook, token route, Unix socket| C[Client core]
   G -->|detached supervision| C
   UI[Android UI / CLI] -->|same-UID control socket| C
   C --> D[DNS and FakeIP leases]
@@ -45,9 +45,9 @@ flowchart LR
 
 ## Transparent interception and recovery / 透明接管与恢复
 
-1. 客户端创建私有 Unix 套接字。Root 守护进程检查 UID、对端凭据和地址族能力，先绑定透明 TCP 与 UDP 套接字，再检查 mangle 表、策略规则、路由和常见隧道接口。Android 要求双栈。无空闲标记或已发现 TPROXY 冲突时拒绝启动。
+1. 客户端创建私有 Unix 套接字。Root 守护进程检查 UID、对端凭据和隧道接口冲突，选择空闲路由标记并写入 IPv6 token 策略路由，随后启动独立的 bpf2socks 子进程。Root 模式只保留 bpf2socks，不支持 TPROXY、Root TUN 或网络共享。
 2. 只在 Root 拥有的目录写入类型化计划。Android 用 `/data/adb/lyris`，Linux 用 `/run/lyris`。每次会话有随机链名与代号，先落盘再启动监护。只在所有地址族完成 PREROUTING 和策略路由后，为本地 OUTPUT 挂接规则。Root 与应用 UID、回环和部分特殊地址绕开接管。热点转发不在范围内。
-3. TCP 从已接收套接字获取原始目的，UDP 读取原始目的辅助消息并使用绑定该源地址的透明套接字回包。守护进程将目的、可能取得的 UID 和数据通过 Unix 流交给客户端。53 端口进入 DNS。依赖应用身份的透明规则无法识别 UID 时拒绝。应用 UID 核对依赖内核可见的连接表，存在共享 UID、受限访问及竞态。
+3. bpf2socks 通过 cgroup/socket eBPF 在回环 token 地址上保留原目的和内核 UID，桥接进程以 PROXY v2 + TLV `0xe0` 认证并交给核心。核心的 `guard.sock` 协议仍只接受 kind 1（健康通道）和 kind 2（原目的、UID 与数据流）；53 端口进入 DNS。UID 来自 eBPF，不扫描 `/proc`。内核不支持 cgroup/BPF 时启动失败并回滚，不切换其他实现。
 4. 正常停止、控制连接断开或安装失败触发精确回退。监护进程通过管道 EOF 识别主进程退出，使用锁和代号核对残留计划。清理失败时保留记录。紧急恢复参见 [Android 指南](client/android/README.md)。守护与监护同时被系统终止时，可能仍需手动恢复。不会改写 SELinux，也不会清空系统防火墙。
 
 ## English implementation notes
@@ -57,7 +57,7 @@ The Rust executable provides independent client, relay, exit, credential, diagno
 1. `inbound.rs` reads only the CONNECT header before handing off the stream. SOCKS UDP is tied to its control connection and source. `client.rs` resolves FakeIP leases before evaluating the immutable ordered router. The DNS path is independent. Unknown leases and exhausted proxy candidates fail closed. Policy and actual peer are reported separately.
 2. `tunnel.rs` multiplexes operations over one QUIC connection per peer. Each UDP flow has a bounded queue and a lifetime stream. FEC only protects DATAGRAM. TCP compatibility uses one TLS connection per operation. A network event clears resolver caches and tries a QUIC rebind and HELLO before invalidating a failed connection. Interrupted application bytes are never replayed.
 3. `server.rs` enforces identity, session, flow and payload limits. The exit resolves and checks numeric destinations before dialing. Relays authenticate independently at the configured next server. New QUIC streams use the current generation. Removing an identity, changing the rate limit or replacing the CA disconnects all sessions. Reload preserves client concurrency limits and compatible FakeIP leases. Changing listeners or connection limits requires a restart.
-4. The guard checks both peer UIDs, binds sockets, looks for conflicting routes and mangle rules, and records a typed plan before installation. Android requires IPv4 and IPv6. A marked local packet is policy-routed to loopback and intercepted in PREROUTING. Root, core UID, loopback and selected special ranges are excluded. TCP uses the accepted socket address. UDP uses original-destination ancillary data and a transparent reply socket. Application attribution uses kernel connection tables on a best-effort basis. UID-dependent transparent policy rejects unknown identities. Port 53 uses the local resolver. Forwarded hotspot clients are outside this path.
+4. The guard verifies peer UIDs, checks tunnel conflicts, allocates a mark/table, records a typed plan, installs the IPv6 token policy route and launches the standalone bpf2socks helper. Application traffic is rewritten by cgroup/socket eBPF to the token range. The helper authenticates flow metadata (destination + kernel UID) and hands it to the core over `guard.sock`; port 53 enters DNS. Unsupported cgroup/BPF setups fail closed with no alternative driver.
 5. The guard rolls back on setup errors, exit or control disconnect. A pipe watcher uses a generation check and lock to recover after unexpected exit. A failed cleanup keeps the journal. Emergency recovery may be required if both privileged processes die. No global firewall flush or SELinux modification is needed.
 
 

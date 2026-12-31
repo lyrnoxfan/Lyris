@@ -134,7 +134,7 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
         .put("tx_bytes", stat.tx).put("rx_bytes", stat.rx).put("cpu_ms", stat.cpuMs)
         .put("root_tcp_opened", stat.rootTcpOpened).put("root_tcp_failures", stat.rootTcpFailures)
         .put("network_resets", stat.networkResets)
-        .put("root_dns_v6", if (p.rootDomainDns) p.rootDnsV6 else null)
+        .put("root_driver", if (p.root) p.rootDriver else null)
         .put("root_dns_sent", stat.rootDnsSent)
         .put("root_sessions", stat.rootSessions).put("root_dns_queries", stat.rootDnsQueries)
         .put("root_dns_failures", stat.rootDnsFailures)
@@ -226,9 +226,6 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
                 Hint(t("累计接管会话", "Intercepted sessions") + " · " + stat.rootSessions)
                 Hint(t("UDP DNS 查询 / 失败", "UDP DNS queries / failures") +
                     " · " + (stat.rootDnsQueries ?: dash) + " / " + (stat.rootDnsFailures ?: dash))
-                if (!p.bpf && stat.rootDnsSent != null) {
-                    Hint(t("已发出 UDP DNS 回包", "UDP DNS replies sent") + " · " + stat.rootDnsSent)
-                }
                 Hint(t("TCP 出站成功 / 失败", "TCP opens / failures") +
                     " · " + (stat.rootTcpOpened ?: dash) + " / " + (stat.rootTcpFailures ?: dash))
             }

@@ -197,17 +197,11 @@ private fun duration(s: Long) =
         "logs" -> Logs(model, dismiss)
         "restore", "backup" -> BackupPanel(model, sheet == "restore", dismiss)
         "preset", "appearance", "limits", "rules", "upstreams" -> Editor(sheet, p, model, dismiss)
-        "driver", "sharing" -> RootOptions(sheet, p, model, state, dismiss)
         "recover" -> Panel(t("紧急恢复", "Emergency recovery"), dismiss, t("恢复", "Recover"), {
             model.recover()
             dismiss()
         }, enabled = !state.running && !state.busy && !saving) {
             Hint(t("仅在服务停止后使用。将请求 Root 权限，撤销属于本应用的接管规则。", "Use only when stopped. Requests root to remove this app's interception rules."))
-            if (p.root) {
-                TextButton(onClick = { sheet = "driver" }) {
-                    Text(t("底层接管与 IPv6 DNS 选项", "Advanced Root driver & IPv6 DNS"))
-                }
-            }
         }
     }
 }

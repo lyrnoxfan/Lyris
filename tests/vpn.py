@@ -252,77 +252,6 @@ def benchmark(label, fake, stream, node, delay):
         print(label, node["transport"], "download Mbit/s", round(statistics.median(rates), 2), flush=True)
 
 
-def root_tun(tmp, stack, node, stream, packet, logs, delay):
-    # An isolated veth provides a real initial egress route. Neither end
-    # connects to a network. IPv4 exercises the full OUTPUT path without SO_MARK.
-    ip("link", "add", "up0", "type", "veth", "peer", "name", "up1")
-    ip("addr", "add", "192.0.2.10/24", "dev", "up0")
-    for dev in ("up0", "up1"):
-        ip("link", "set", dev, "up")
-    ip("route", "add", "default", "dev", "up0")
-    ip("-6", "addr", "add", "2001:db8::10/64", "dev", "up0", "nodad")
-    ip("-6", "route", "add", "default", "dev", "up0")
-    save(tmp / "root.json", dict(mode="proxy", nodes=[node], transparent=True,
-         guard="guard.sock", preset=os.getenv("LYRIS_VPN_PRESET", "auto"), dns={"fake_ip": {"ttl": 5}}))
-    client = launch(tmp, "client", "root.json")
-    stack.callback(stop, client)
-
-    def await_file(name, proc):
-        until = time.monotonic() + 12
-        while not (tmp / name).exists():
-            assert proc.poll() is None and time.monotonic() < until, name
-            time.sleep(0.02)
-
-    await_file("guard.sock", client)
-    guard = subprocess.Popen([os.environ["LYRIS_TEST_PEER"], "--ignored", "--exact",
-        "guard::rules::tests::root_tun_peer", "--nocapture"], cwd=tmp,
-        env={**os.environ, "LYRIS_TEST_STATE": str(tmp / "supervisor"),
-             "XTABLES_LOCKFILE": str(tmp / "xtables.lock")})
-    stack.callback(stop, guard)
-    await_file("attached", guard)
-    fake = resolve("192.0.2.53", False)
-    assert fake.startswith(("198.18.", "198.19.")) and not logs
-    assert resolve("192.0.2.53", True) == fake
-    with socket.create_connection((fake, stream), timeout=8) as sock:
-        sock.sendall(b"hello")
-        assert read(sock, 5) == b"hello" and logs
-        # A short-lived status command exiting must not stop forwarding.
-        cli("status", "control.sock", cwd=tmp)
-        sock.sendall(b"again")
-        assert read(sock, 5) == b"again"
-    with socket.socket(type=socket.SOCK_DGRAM) as udp:
-        udp.settimeout(8)
-        udp.sendto(b"world", (fake, packet))
-        assert udp.recvfrom(64) == (b"world", (fake, packet))
-    if os.getenv("LYRIS_VPN_BENCH") == "1":
-        benchmark("Root TUN", fake, stream, node, delay)
-    mark = int((tmp / "attached").read_text())
-    fake6 = resolve("2001:db8::53", False, mark)
-    assert fake6.startswith("2001:2:")
-    with socket.socket(socket.AF_INET6) as tcp6:
-        tcp6.settimeout(8)
-        tcp6.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
-        tcp6.connect((fake6, stream))
-        tcp6.sendall(b"hello")
-        assert read(tcp6, 5) == b"hello"
-    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as udp6:
-        udp6.settimeout(8)
-        udp6.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
-        udp6.sendto(b"world", (fake6, packet))
-        payload, remote = udp6.recvfrom(64)
-        assert payload == b"world" and remote[:2] == (fake6, packet)
-    report = json.loads(cli("status", "control.sock", cwd=tmp))
-    assert report["root_dns_sent"] >= 2 and report["root_tcp_opened"] >= 2
-    if node["transport"] == "https":
-        client.kill()
-        assert client.wait(8) < 0
-    else:
-        cli("stop", "control.sock", cwd=tmp)
-        assert client.wait(8) == 0
-    assert guard.wait(8) == 0
-    print("PASS Root TUN, unmarked IPv4 OUTPUT and marked IPv6, TCP/UDP DNS, exit DNS, TCP/UDP echo and cleanup", node["transport"])
-
-
 def run(tmp, stack):
     if (
         os.geteuid() != 0
@@ -330,15 +259,14 @@ def run(tmp, stack):
     ):
         raise RuntimeError("private test network required")
     ip("link", "set", "lo", "up")
-    if not os.getenv("LYRIS_TEST_PEER"):
-        fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
-        stack.callback(os.close, fd)
-        fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH", b"lvpn", 0x1001))
-        ip("addr", "add", "10.77.0.2/24", "dev", "lvpn")
-        ip("-6", "addr", "add", "fd77:1975::2/64", "dev", "lvpn", "nodad")
-        ip("link", "set", "dev", "lvpn", "mtu", os.getenv("LYRIS_TEST_MTU", "16384"), "up")
-        ip("route", "add", "198.18.0.0/15", "dev", "lvpn")
-        ip("-6", "route", "add", "2001:2::/48", "dev", "lvpn")
+    fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
+    stack.callback(os.close, fd)
+    fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH", b"lvpn", 0x1001))
+    ip("addr", "add", "10.77.0.2/24", "dev", "lvpn")
+    ip("-6", "addr", "add", "fd77:1975::2/64", "dev", "lvpn", "nodad")
+    ip("link", "set", "dev", "lvpn", "mtu", os.getenv("LYRIS_TEST_MTU", "16384"), "up")
+    ip("route", "add", "198.18.0.0/15", "dev", "lvpn")
+    ip("-6", "route", "add", "2001:2::/48", "dev", "lvpn")
     _, stream = bind(stack, socket.SOCK_STREAM)
     context, trust = local_tls_contexts(tmp)
     https = stack.enter_context(socket.socket())
@@ -394,8 +322,6 @@ def run(tmp, stack):
         node["addr"] = f"{IP}:{front}"
     if os.getenv("LYRIS_VPN_DOMAIN") == "1":
         node["addr"] = "localhost:" + node["addr"].rsplit(":", 1)[1]
-    if os.getenv("LYRIS_TEST_PEER"):
-        return root_tun(tmp, stack, node, stream, packet, logs, delay)
     if os.getenv("LYRIS_ROOT_WEB") == "1":
         return root_web(tmp, stack, node, stream, packet, logs)
     pressure = os.getenv("LYRIS_VPN_DNS_PRESSURE") == "1"

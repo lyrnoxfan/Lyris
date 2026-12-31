@@ -153,7 +153,8 @@ struct Account {
     name: String,
     stats: Arc<Stats>,
     budget: Arc<Budget>,
-    slots: Arc<Semaphore>,
+    tcp_slots: Arc<Semaphore>,
+    udp_slots: Arc<Semaphore>,
 }
 struct Service {
     index: Bytes,
@@ -205,7 +206,8 @@ impl Service {
                         rate: cfg.bytes_per_second,
                         next: Mutex::new(Instant::now()),
                     }),
-                    slots: Arc::new(Semaphore::new(cfg.max_connections.min(128))),
+                    tcp_slots: Arc::new(Semaphore::new(cfg.max_connections)),
+                    udp_slots: Arc::new(Semaphore::new(cfg.max_connections)),
                 }),
             );
         }
@@ -281,12 +283,38 @@ impl Service {
         mux: Option<Arc<Mux>>,
         account: Arc<Account>,
     ) -> Result<()> {
-        let _limit = self.flows.clone().try_acquire_owned()?;
-        let _user = account.slots.clone().try_acquire_owned()?;
         let req = timeout(SETUP, wire::get::<Request>(&mut s)).await??;
         let ok = Reply {
             code: 0,
             datagram: mux.is_some(),
+        };
+        // UDP NAT associations must not consume TCP stream slots. Refuse
+        // explicitly when a budget is full instead of silently dropping.
+        let user_semaphore = match req {
+            Request::Tcp { .. } => account.tcp_slots.clone(),
+            _ => account.udp_slots.clone(),
+        };
+        let Ok(_user) = user_semaphore.try_acquire_owned() else {
+            wire::send(
+                &mut s,
+                &Reply {
+                    code: 2,
+                    datagram: false,
+                },
+            )
+            .await?;
+            return Ok(());
+        };
+        let Ok(_limit) = self.flows.clone().try_acquire_owned() else {
+            wire::send(
+                &mut s,
+                &Reply {
+                    code: 2,
+                    datagram: false,
+                },
+            )
+            .await?;
+            return Ok(());
         };
         match req {
             Request::Hello {
@@ -341,11 +369,14 @@ impl Service {
                     Packet::framed(s)
                 };
                 let (mut a, mut b) = (vec![0; 65535], vec![0; 65535]);
+                let mut last_active = Instant::now();
+                let mut sweep = tokio::time::interval(Duration::from_secs(10));
+                sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
-                    n=client.recv(&mut a)=>{let n=n?;account.budget.take(n).await;upstream.send(&a[..n]).await?;account.stats.tx.fetch_add(n as u64,Relaxed);},
-                    n=upstream.recv(&mut b)=>{let n=n?;account.budget.take(n).await;client.send(&b[..n]).await?;account.stats.rx.fetch_add(n as u64,Relaxed);},
-                    _=tokio::time::sleep(IDLE)=>break,
+                    n=client.recv(&mut a)=>{let n=n?;last_active=Instant::now();account.budget.take(n).await;upstream.send(&a[..n]).await?;account.stats.tx.fetch_add(n as u64,Relaxed);},
+                    n=upstream.recv(&mut b)=>{let n=n?;last_active=Instant::now();account.budget.take(n).await;client.send(&b[..n]).await?;account.stats.rx.fetch_add(n as u64,Relaxed);},
+                    _=sweep.tick()=>if last_active.elapsed()>=IDLE{break},
                     }
                 }
                 Ok(())
@@ -427,7 +458,7 @@ async fn tls_session(
     main: Arc<rustls::ServerConfig>,
     enroll: Arc<rustls::ServerConfig>,
 ) -> Result<()> {
-    sock.set_nodelay(true)?;
+    crate::tunnel::tune_tcp_stream(&sock)?;
     let (s, acct) = timeout(SETUP, async {
         let inc = tokio_rustls::LazyConfigAcceptor::new(Default::default(), sock).await?;
         let registering = inc
@@ -483,7 +514,7 @@ fn tls_configs(
     let main = Arc::new(identity::server_tls(&s.cfg, false)?);
     let enroll = Arc::new(identity::server_tls(&s.cfg, true)?);
     if let Some(web) = &s.cfg.web {
-        return self::web::configs(web, &s.settings);
+        return self::web::configs(web, &s.settings, s.cfg.max_connections);
     }
     let mut qc = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(main.clone())?,
@@ -527,7 +558,8 @@ pub async fn run(file: &str) -> Result<()> {
                     if let Some(old)=svc.accounts.get(key) {
                         let fresh=Arc::get_mut(user).context("account already shared")?;
                         if old.budget.rate==fresh.budget.rate{fresh.budget=old.budget.clone();}
-                        fresh.slots=old.slots.clone();
+                        fresh.tcp_slots=old.tcp_slots.clone();
+                        fresh.udp_slots=old.udp_slots.clone();
                         fresh.stats=old.stats.clone();
                     }
                 }

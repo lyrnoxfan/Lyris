@@ -142,7 +142,7 @@ impl Stats {
                 None
             }
         };
-        json!({"version":env!("CARGO_PKG_VERSION"),"rss_kib":rss,"cpu_ms":cpu,"uptime":self.start.get_or_init(Instant::now).elapsed().as_secs(),"tx":self.tx.load(Relaxed),"rx":self.rx.load(Relaxed),"active":active,"rtt_ms":self.rtt_ms.load(Relaxed),"quic_fallbacks":self.quic_fallbacks.load(Relaxed),
+        json!({"version":env!("CARGO_PKG_VERSION"),"root_driver":"bpf2socks","rss_kib":rss,"cpu_ms":cpu,"uptime":self.start.get_or_init(Instant::now).elapsed().as_secs(),"tx":self.tx.load(Relaxed),"rx":self.rx.load(Relaxed),"active":active,"rtt_ms":self.rtt_ms.load(Relaxed),"quic_fallbacks":self.quic_fallbacks.load(Relaxed),
         "quic_sent":self.quic_sent.load(Relaxed),"quic_cwnd":self.quic_cwnd.load(Relaxed),
         "quic_mtu":self.quic_mtu.load(Relaxed),"quic_min_rtt":self.quic_min_rtt.load(Relaxed),
         "fec_sent":self.fec_sent.load(Relaxed),"fec_skipped":self.fec_skipped.load(Relaxed),

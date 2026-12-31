@@ -1,6 +1,6 @@
 # Lyris
 
-面向中国大陆网络环境优化的自托管代理。服务端单二进制运行，支持 TLS 1.3 双向认证与 HTTPS V2（443 同端口真实网页伪装），Android 端一个 APK 即可连接，支持免 Root 的 VPN 及 Root 下的 TUN / TPROXY / bpf2socks。
+面向中国大陆网络环境优化的自托管代理。服务端单二进制运行，支持 TLS 1.3 双向认证与 HTTPS V2（443 同端口真实网页伪装），Android 端一个 APK 即可连接，支持免 Root 的 VPN 及 Root 下的 bpf2socks。
 
 [下载 Android 正式版](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.21/Lyris-v0.3.21-arm64-v8a.apk) · [离线安装脚本](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh) · [新版变化](https://github.com/lyrnoxfan/Lyris/releases/latest) · [English](README_EN.md)
 
@@ -11,7 +11,7 @@
 - **强加密与抗主动探测**：全链路 TLS 1.3；HTTPS V2 在 443 端口同时提供真实静态网页与 HTTP/2 / HTTP/3 代理，开启严格 SNI 校验（裸 IP 与错误域名探测直接终止握手、不暴露域名证书）、严格 `Host` 校验及 RFC 9266 通道绑定，默认零明文凭据日志。
 - **双协议与多跳链路**：支持经典模式（TCP / QUIC）与 HTTPS V2（HTTP/2 / HTTP/3），自动超时回退；客户端原生支持 2–4 跳多节点链式代理。
 - **大陆分流与防污染 DNS**：内置离线 **大陆直连** 规则库，支持 DoH / DoT 与代理 DNS，尽量减少跨境误代理和 DNS 泄露。
-- **灵活的 Android 接管**：Android 10+ 免 Root 开箱即用 VPN；Root 设备支持 Root TUN、双栈 TPROXY 及独立 `bpf2socks` 接管，退出 App 后仍可保持后台运行。
+- **灵活的 Android 接管**：Android 10+ 免 Root 开箱即用 VPN；Root 设备通过独立 `bpf2socks` 接管，退出 App 后仍可保持后台运行。
 
 <p align="center">
   <img src="docs/screens/main/nodes.png" width="31%" alt="节点列表与连接开关">
@@ -75,9 +75,7 @@ bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/ly
 | 模式 | 权限要求 | 后台持久 | 说明 |
 | :--- | :--- | :---: | :--- |
 | **VPN**（默认） | 免 Root | 前台服务 | 兼容性最好，无需系统修改，适合绝大多数设备 |
-| **Root TUN** | Root | 支持守护进程 | 本机 TCP、UDP 和 DNS 经临时虚拟网卡接管，无需 VPN 授权 |
-| **Root · TPROXY** | Root | 支持守护进程 | 双栈透明代理，支持共享热点与退出 App 后继续运行 |
-| **Root · bpf2socks** | Root（eBPF） | 支持守护进程 | 通过独立 GPLv3 `bpf2socks` 程序按 cgroup 接管（实验性） |
+| **Root · bpf2socks** | Root（eBPF） | 支持守护进程 | 通过独立 GPLv3 `bpf2socks` 程序按 cgroup 接管，退出 App 后继续运行 |
 | **本地代理** | 无 | 前台服务 | 仅开放本机 SOCKS5 / HTTP 端口，不改动系统路由 |
 
 > 使用 Root 接管前，建议先保存 [Android 紧急恢复脚本](client/android/scripts/recover-android.sh)。Android 17 上的 KernelSU 与休眠恢复仍需更多真机验证。
@@ -124,7 +122,7 @@ bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/ly
 | :--- | :--- |
 | [HTTPS V2 指南](docs/https.md) | 443 伪装部署、自动/手动证书续签、严格 SNI 与抗探测说明 |
 | [服务端与 Docker](docs/deploy.md) | 自定义端口与域名、多设备管理、Docker 与 systemd 配置 |
-| [Android 使用手册](client/android/README.md) | VPN / Root TUN / Root TPROXY / bpf2socks、共享热点与恢复说明 |
+| [Android 使用手册](client/android/README.md) | VPN / Root（bpf2socks）与恢复说明 |
 | [协议设计](docs/protocol.md) | Lyris 协议规范、认证机制与安全边界 |
 | [运维与排查](docs/operations.md) | 常见故障定位、日志与网络诊断 |
 | [开发与编译](docs/development.md) | Rust 内核与 Android APK 本地构建方式 |

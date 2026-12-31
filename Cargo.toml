@@ -47,3 +47,6 @@ strip = true
 lto = "thin"
 [profile.dev]
 debug = 0
+
+[patch.crates-io]
+netstack-smoltcp = { path = "vendor/netstack-smoltcp" }

@@ -166,6 +166,7 @@ pub async fn mixed(mut sock: TcpStream, app: Arc<App>) -> Result<()> {
 async fn udp_associate(mut control: TcpStream, app: Arc<App>, port: u16) -> Result<()> {
     let peer = control.peer_addr()?.ip();
     let socket = Arc::new(UdpSocket::bind(SocketAddr::new(control.local_addr()?.ip(), 0)).await?);
+    crate::tunnel::tune_udp_socket(&socket);
     let reply = Target::parse(&socket.local_addr()?.to_string())?.binary();
     control.write_all(&[5, 0, 0]).await?;
     control.write_all(&reply).await?;

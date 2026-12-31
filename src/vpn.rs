@@ -71,34 +71,33 @@ pub async fn serve(state: State) -> Result<()> {
     })
     .await??;
     drop(listener);
-    let mut workers = start(state, fd, false)?;
+    let mut workers = start(state, fd)?;
     socket.write_u8(1).await?;
     drop(socket);
     workers.join_next().await.context("missing VPN worker")??
 }
 
-// Root TUN and VpnService share the packet stack but never share a listener
-// or permissions. The owner of this JoinSet also owns the interface lifetime.
-pub(crate) fn start(state: State, tun: OwnedFd, root: bool) -> Result<JoinSet<Result<()>>> {
+// VpnService owns the packet stack and the lifetime of the returned workers.
+pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
     let flags = rustix::fs::fcntl_getfl(&tun)?;
     ensure!(flags.contains(rustix::fs::OFlags::NONBLOCK), "blocking TUN");
     // SAFETY: the exclusively owned, nonblocking TUN FD lives until AsyncFd drops.
     let fd = Arc::new(unsafe { AsyncFd::register(tun) }?);
-    let inbound = if root { "root-tun" } else { "vpn" };
+    let inbound = "vpn";
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
         .mtu(MTU)
-        .tcp_recv_buffer_size(1024 * 1024)
-        .tcp_send_buffer_size(1024 * 1024)
+        .tcp_recv_buffer_size(512 * 1024)
+        .tcp_send_buffer_size(512 * 1024)
         .stack_buffer_size(2048)
         .tcp_buffer_size(1024)
-        .udp_buffer_size(512)
+        .udp_buffer_size(1024)
         .build()?;
     let (mut stack_in, mut stack_out) = stack.split();
     let mut tcp = tcp.context("missing TCP stack")?;
     let (mut udp_in, mut udp_out) = udp.context("missing UDP stack")?.split();
-    let (tx, mut rx) = mpsc::channel::<UdpMsg>(512);
+    let (tx, mut rx) = mpsc::channel::<UdpMsg>(2048);
     // Run smoltcp, TUN reader, TUN writer, UDP writer, and flow dispatch in
     // parallel tasks so bulk upload/download packets never serialize each other.
     let mut workers: JoinSet<Result<()>> = JoinSet::new();
@@ -133,7 +132,6 @@ pub(crate) fn start(state: State, tun: OwnedFd, root: bool) -> Result<JoinSet<Re
         }
     });
     let fd_out = fd.clone();
-    let counts = root.then(|| state.borrow().stats.clone());
     workers.spawn(async move {
         while let Some(packet) = stack_out.next().await {
             let mut packet = packet?;
@@ -159,11 +157,6 @@ pub(crate) fn start(state: State, tun: OwnedFd, root: bool) -> Result<JoinSet<Re
                         }
                         Err(e) => return Err(io::Error::from(e).into()),
                     }
-                }
-                if let Some(stats) = &counts
-                    && is_dns_reply(&packet)
-                {
-                    stats.root_dns_sent.fetch_add(1, Relaxed);
                 }
                 if index == 63 {
                     break;
@@ -202,15 +195,9 @@ pub(crate) fn start(state: State, tun: OwnedFd, root: bool) -> Result<JoinSet<Re
                     tasks.spawn(async move{
                         let _slot=slot;
                         let forward=async{
-                            if root { app.stats.root_sessions.fetch_add(1,Relaxed); }
                             if dest.port()==53{return app.dns_tcp(Box::new(stream)).await}
                             let t=Target::new(dest.ip().to_string(),dest.port())?;
-                            let opened=timeout(SETUP*2,app.tcp(t,inbound,None)).await;
-                            if root {
-                                let count=if matches!(opened,Ok(Ok(_))){&app.stats.root_tcp_opened}else{&app.stats.root_tcp_failures};
-                                count.fetch_add(1,Relaxed);
-                            }
-                            let (up,live)=opened??;
+                            let (up,live)=timeout(SETUP*2,app.tcp(t,inbound,None)).await??;
                             server::transfer(Box::new(stream),up,&live).await
                         };
                         if forward.await.is_err(){tracing::debug!("VPN TCP ended");}
@@ -226,16 +213,10 @@ pub(crate) fn start(state: State, tun: OwnedFd, root: bool) -> Result<JoinSet<Re
                         let tx=tx.clone();
                         tasks.spawn(async move{
                             let _slot=slot;
-                            if root {
-                                app.stats.root_sessions.fetch_add(1,Relaxed);
-                                app.stats.root_dns_queries.fetch_add(1,Relaxed);
-                            }
                             if let Ok(Ok(body))=timeout(SETUP*2,app.dns.query_udp(&data)).await
                                 && body.len()<=payload_limit(dest) {
-                                let bad = body.len()<12 || !matches!(body[3] & 15,0|3);
-                                let queued = tx.send((body,dest,source)).await.is_ok();
-                                if root && (bad || !queued) {app.stats.root_dns_failures.fetch_add(1,Relaxed);}
-                            } else if root {app.stats.root_dns_failures.fetch_add(1,Relaxed);}
+                                let _ = tx.send((body,dest,source)).await;
+                            }
                             None
                         });
                         continue
@@ -247,11 +228,10 @@ pub(crate) fn start(state: State, tun: OwnedFd, root: bool) -> Result<JoinSet<Re
                         Entry::Occupied(entry) if !entry.get().is_closed() => entry.into_mut(),
                         entry => {
                             let Ok(slot)=app.limit.clone().try_acquire_owned() else {continue};
-                            let (sender,receiver)=mpsc::channel(64);
+                            let (sender,receiver)=mpsc::channel(128);
                             let (app,tx,state)=(app.clone(),tx.clone(),state.clone());
                             tasks.spawn(async move{
                                 let _slot=slot;
-                                if root {app.stats.root_sessions.fetch_add(1,Relaxed);}
                                 if forward_udp(app,state,pair,receiver,tx,inbound).await.is_err(){tracing::debug!("VPN UDP ended");}
                                 Some(pair)
                             });
@@ -266,16 +246,6 @@ pub(crate) fn start(state: State, tun: OwnedFd, root: bool) -> Result<JoinSet<Re
         }
     });
     Ok(workers)
-}
-
-// Only called for complete outgoing packets produced by this stack.
-fn is_dns_reply(packet: &[u8]) -> bool {
-    let offset = match packet.first().map(|v| v >> 4) {
-        Some(4) if packet.get(9) == Some(&17) => (packet[0] & 15) as usize * 4,
-        Some(6) if packet.get(6) == Some(&17) => 40,
-        _ => return false,
-    };
-    packet.get(offset..offset + 2) == Some(&[0, 53])
 }
 
 // Reject truncated headers, fragmentation and unsupported extensions before
@@ -322,17 +292,250 @@ async fn forward_udp(
     let target = Target::new(dest.ip().to_string(), dest.port())?;
     let mut flow = crate::client::UdpFlow::open(&app, target, inbound, None).await?;
     let mut buf = Vec::new();
+    let mut last_active = std::time::Instant::now();
+    let mut sweep = tokio::time::interval(std::time::Duration::from_secs(10));
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            Some(bytes)=rx.recv()=>{flow.send(&state,&bytes).await?;}
+            Some(bytes)=rx.recv()=>{
+                last_active=std::time::Instant::now();
+                flow.send(&state,&bytes).await?;
+            }
             body=flow.packet.recv_owned(&mut buf,MTU)=>{
                 let body=body?;
                 let n=body.len();
                 if n>payload_limit(dest){app.stats.queue_drops.fetch_add(1,Relaxed);continue}
                 tx.send((body,dest,source)).await?;
+                last_active=std::time::Instant::now();
                 flow.live.received(n);
             }
-            _=tokio::time::sleep(IDLE)=>return Ok(())
+            _=sweep.tick()=>if last_active.elapsed()>=IDLE{return Ok(())}
         }
+    }
+}
+
+#[cfg(test)]
+mod tun_throughput_bench {
+    use super::*;
+    use std::os::fd::FromRawFd;
+    use tokio::io::AsyncWriteExt;
+
+    fn checksum(mut data: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        while data.len() >= 2 {
+            sum += u16::from_be_bytes([data[0], data[1]]) as u32;
+            data = &data[2..];
+        }
+        if let Some(&b) = data.first() {
+            sum += (b as u32) << 8;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn segment(
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        win: u16,
+        syn: bool,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut tcp = vec![0u8; if syn { 32 } else { 20 }];
+        tcp[0..2].copy_from_slice(&sport.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dport.to_be_bytes());
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp[12] = (tcp.len() as u8 / 4) << 4;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&win.to_be_bytes());
+        if syn {
+            // MSS = MTU(16384) - IPv4(20) - TCP(20); NOP, WS=8, NOP, EOL, pad.
+            tcp[20..32].copy_from_slice(&[2, 4, 0x3f, 0xd8, 1, 3, 3, 8, 1, 0, 0, 0]);
+        }
+        tcp.extend_from_slice(payload);
+        let mut pseudo = Vec::with_capacity(12 + tcp.len());
+        pseudo.extend_from_slice(&src_ip);
+        pseudo.extend_from_slice(&dst_ip);
+        pseudo.extend_from_slice(&[0, 6]);
+        pseudo.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
+        pseudo.extend_from_slice(&tcp);
+        let tcp_sum = checksum(&pseudo);
+        tcp[16..18].copy_from_slice(&tcp_sum.to_be_bytes());
+
+        let mut out = vec![0u8; 20 + tcp.len()];
+        out[0] = 0x45;
+        let total = out.len() as u16;
+        out[2..4].copy_from_slice(&total.to_be_bytes());
+        out[6] = 0x40; // DF
+        out[8] = 64;
+        out[9] = 6;
+        out[12..16].copy_from_slice(&src_ip);
+        out[16..20].copy_from_slice(&dst_ip);
+        let ip_sum = checksum(&out[..20]);
+        out[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+        out[20..].copy_from_slice(&tcp);
+        out
+    }
+
+    async fn run_download(workers_threads_label: &str) -> Result<f64> {
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        probe.connect("192.0.2.1:80")?;
+        let host_ip = match probe.local_addr()?.ip() {
+            std::net::IpAddr::V4(v) => v.octets(),
+            _ => bail!("IPv4 needed"),
+        };
+        let listener =
+            tokio::net::TcpListener::bind((std::net::Ipv4Addr::from(host_ip), 0)).await?;
+        let target_port = listener.local_addr()?.port();
+        let body = vec![0x42u8; 64 * 1024 * 1024];
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        let app = App::new(
+            serde_json::from_str(r#"{"mode":"direct"}"#)?,
+            crate::stats::Stats::new(),
+        )?;
+        let (_tx, state) = tokio::sync::watch::channel(app);
+        let mut fds = [0i32; 2];
+        unsafe {
+            assert_eq!(
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                    fds.as_mut_ptr(),
+                ),
+                0
+            );
+        }
+        let tun_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let peer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let peer_async = unsafe { tokio::io::unix::AsyncFd::register(peer)? };
+        let workers = start(state, tun_fd)?;
+
+        let src_ip = [10, 77, 0, 2];
+        let sport = 45678u16;
+        let syn = segment(
+            src_ip,
+            host_ip,
+            sport,
+            target_port,
+            1000,
+            0,
+            0x02,
+            65535,
+            true,
+            &[],
+        );
+        rustix::io::write(peer_async.get_ref(), &syn)?;
+
+        let mut buf = vec![0u8; MTU + 64];
+        let mut expected = 0u32;
+        let client_next = 1001u32;
+        let mut established = false;
+        let mut received = Vec::with_capacity(64 * 1024 * 1024);
+        let start = std::time::Instant::now();
+        while received.len() < 64 * 1024 * 1024 {
+            let mut ready =
+                timeout(std::time::Duration::from_secs(15), peer_async.readable()).await??;
+            let mut got_any = false;
+            for _ in 0..64 {
+                let read =
+                    ready.try_io(|s| rustix::io::read(s.get_ref(), &mut buf).map_err(Into::into));
+                let n = match read {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => break,
+                };
+                got_any = true;
+                if n < 40 {
+                    continue;
+                }
+                let ihl = (buf[0] & 15) as usize * 4;
+                let thl = (buf[ihl + 12] >> 4) as usize * 4;
+                let flags = buf[ihl + 13];
+                let seq = u32::from_be_bytes(buf[ihl + 4..ihl + 8].try_into().unwrap());
+                if !established {
+                    if flags & 0x12 == 0x12 {
+                        expected = seq.wrapping_add(1);
+                        established = true;
+                        let ack = segment(
+                            src_ip,
+                            host_ip,
+                            sport,
+                            target_port,
+                            client_next,
+                            expected,
+                            0x10,
+                            65535,
+                            false,
+                            &[],
+                        );
+                        rustix::io::write(peer_async.get_ref(), &ack)?;
+                    }
+                    continue;
+                }
+                let payload = &buf[ihl + thl..n];
+                if !payload.is_empty() {
+                    assert_eq!(seq, expected, "in-order socketpair delivery expected");
+                    received.extend_from_slice(payload);
+                    expected = expected.wrapping_add(payload.len() as u32);
+                }
+            }
+            if got_any && established {
+                let ack = segment(
+                    src_ip,
+                    host_ip,
+                    sport,
+                    target_port,
+                    client_next,
+                    expected,
+                    0x10,
+                    65535,
+                    false,
+                    &[],
+                );
+                rustix::io::write(peer_async.get_ref(), &ack)?;
+            }
+        }
+        let secs = start.elapsed().as_secs_f64();
+        let mbps = received.len() as f64 * 8.0 / secs / 1e6;
+        println!(
+            "{workers_threads_label}: {} MiB in {secs:.3}s = {mbps:.1} Mbps",
+            received.len() / 1024 / 1024
+        );
+        drop(workers);
+        Ok(mbps)
+    }
+
+    #[test]
+    #[ignore = "opt-in TUN stack throughput benchmark; no kernel TUN needed"]
+    fn socketpair_tun_download_speed() -> Result<()> {
+        let workers: usize = std::env::var("LYRIS_BENCH_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()?;
+        rt.block_on(run_download("VPN socketpair download"))?;
+        Ok(())
     }
 }

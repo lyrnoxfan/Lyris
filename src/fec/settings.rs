@@ -83,8 +83,8 @@ impl TryFrom<Custom> for Settings {
         ensure!((1..=32).contains(&c.window_mib), "window outside 1..32 MiB");
         ensure!(c.keepalive_secs <= 120, "keepalive outside 0..120 s");
         ensure!(
-            (16..=2048).contains(&c.datagram_buffer_kib),
-            "datagram buffer outside 16..2048 KiB"
+            (16..=8192).contains(&c.datagram_buffer_kib),
+            "datagram buffer outside 16..8192 KiB"
         );
         Ok(Self(c))
     }
@@ -104,17 +104,19 @@ impl Settings {
             "auto" => Custom {
                 cc: Congestion::Bbr,
                 window_mib: 24,
+                datagram_buffer_kib: 4096,
                 ..Default::default()
             },
             "balanced" => Custom {
                 data_shards: 12,
                 max_extra_percent: 20,
+                datagram_buffer_kib: 2048,
                 ..Default::default()
             },
             "performance" => Custom {
                 cc: Congestion::Bbr,
                 window_mib: 32,
-                datagram_buffer_kib: 512,
+                datagram_buffer_kib: 8192,
                 ..Default::default()
             },
             "lowlatency" | "latency" => Custom {
@@ -148,11 +150,7 @@ impl Settings {
         let buffer = usize::from(self.datagram_buffer_kib) << 10;
         let interval = u64::from(self.keepalive_secs);
         t.receive_window(VarInt::from_u32(window))
-            .stream_receive_window(VarInt::from_u32(if self.cc == Congestion::Bbr {
-                window
-            } else {
-                window / 2
-            }))
+            .stream_receive_window(VarInt::from_u32(window))
             .send_window(u64::from(window))
             .initial_mtu(1350)
             .max_idle_timeout(Some(

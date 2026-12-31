@@ -1,3 +1,5 @@
+> 当前实现已删除 TPROXY 与 Root TUN，Root 模式只保留 bpf2socks；本文保留 0.3.20 的历史调研记录。
+
 # Root TUN 参考记录 · 0.3.20
 
 查阅 [AsteriskNG 的 Root 模式说明](https://github.com/Asterisk4Magisk/AsteriskNG/blob/22947ba223e85df6f4db92ebde79dd354fed3c0b/README_zh_CN.md) 及对应 [asteriskd 的 TUN 策略路由](https://github.com/Asterisk4Magisk/asteriskd/blob/e139a941056cff3f6d8e566c426a84b2c5471d57/rules/rules_tun.c) 和 [核心进程](https://github.com/Asterisk4Magisk/asteriskd/blob/e139a941056cff3f6d8e566c426a84b2c5471d57/process/core.c)。参考其分离内核路由与守护进程的思路。Lyris 自行创建 TUN，复用已有 Rust 包处理栈，保持进程降权，不引入 Xray 或 hev-socks5-tunnel。
