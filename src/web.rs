@@ -22,26 +22,41 @@ pub fn selected(node: &Node) -> bool {
     matches!(node.transport.as_str(), "h2" | "h3" | "https")
 }
 
-// Dropping the application side cancels pending reads even if the peer
-// never sends FIN. Give pending writes a bounded opportunity to drain.
-struct Body {
-    io: tokio::io::DuplexStream,
-    _cancel: tokio::sync::oneshot::Sender<()>,
-}
+// Poll the HTTP response directly from the consuming application. Keep
+// only a partially consumed frame. The write side still drains on close.
 use std::{
     io,
     pin::Pin,
     task::{Context as Cx, Poll},
 };
+type Receive =
+    Box<dyn FnMut(&mut Cx<'_>, &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> + Send>;
+struct Body {
+    io: tokio::io::DuplexStream,
+    read: Receive,
+    _cancel: tokio::sync::oneshot::Sender<()>,
+}
+
 impl tokio::io::AsyncRead for Body {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Cx<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        (self.read)(cx, buf)
     }
 }
+
+fn consume(bytes: &mut Bytes, buf: &mut tokio::io::ReadBuf<'_>) -> usize {
+    let n = bytes.len().min(buf.remaining());
+    buf.put_slice(&bytes[..n]);
+    bytes.advance(n);
+    n
+}
+
 impl tokio::io::AsyncWrite for Body {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -57,16 +72,14 @@ impl tokio::io::AsyncWrite for Body {
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
-async fn pump(
-    input: impl Future<Output = Result<()>>,
+async fn drain(
     output: impl Future<Output = Result<()>>,
     cancel: tokio::sync::oneshot::Receiver<()>,
 ) {
-    tokio::pin!(output, input, cancel);
+    tokio::pin!(output);
     tokio::select! {
-        _=&mut cancel=>{let _=timeout(SETUP,output).await;}
-        result=&mut input=>{if result.is_ok(){tokio::select!{_=&mut output=>{},_=cancel=>{let _=timeout(SETUP,output).await;}}}}
-        result=&mut output=>{if result.is_ok(){tokio::select!{_=input=>{},_=cancel=>{}}}}
+        _=cancel=>{let _=timeout(SETUP,output).await;}
+        _=&mut output=>{}
     }
 }
 
@@ -100,21 +113,26 @@ async fn chunks_preserve_short_and_bulk_writes() -> Result<()> {
     Ok(())
 }
 
-// Don't release receive credit until the pipe has actually accepted the bytes.
+// Grant credit only for bytes actually consumed by the application.
 pub fn h2_pipe(mut tx: h2::SendStream<Bytes>, mut rx: h2::RecvStream) -> Stream {
-    let (app, io) = tokio::io::duplex(256 * 1024);
+    let (mut r, app) = tokio::io::duplex(256 * 1024);
     let (drop_tx, cancel) = tokio::sync::oneshot::channel();
-    let (mut r, mut w) = tokio::io::split(io);
-    tokio::spawn(async move {
-        let input = async {
-            while let Some(data) = rx.data().await {
-                let data = data?;
-                w.write_all(&data).await?;
-                rx.flow_control().release_capacity(data.len())?;
+    let mut pending = Bytes::new();
+    let read: Receive = Box::new(move |cx, buf| {
+        while pending.is_empty() {
+            match std::task::ready!(rx.poll_data(cx)) {
+                Some(Ok(data)) => pending = data,
+                Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
+                None => return Poll::Ready(Ok(())),
             }
-            w.shutdown().await?;
-            Ok::<_, anyhow::Error>(())
-        };
+        }
+        let n = consume(&mut pending, buf);
+        rx.flow_control()
+            .release_capacity(n)
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(()))
+    });
+    tokio::spawn(async move {
         let output = async {
             let mut buf = BytesMut::new();
             loop {
@@ -135,10 +153,11 @@ pub fn h2_pipe(mut tx: h2::SendStream<Bytes>, mut rx: h2::RecvStream) -> Stream 
             }
             Ok::<_, anyhow::Error>(())
         };
-        pump(input, output, cancel).await;
+        drain(output, cancel).await;
     });
     Box::new(Body {
         io: app,
+        read,
         _cancel: drop_tx,
     })
 }
@@ -150,21 +169,68 @@ macro_rules! pipe {
             stream: h3::$side::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
         ) -> Stream {
             let (mut tx, mut rx) = stream.split();
-            let (app, io) = tokio::io::duplex(256 * 1024);
+            let (mut r, app) = tokio::io::duplex(256 * 1024);
             let (drop_tx, cancel) = tokio::sync::oneshot::channel();
-            let (mut r, mut w) = tokio::io::split(io);
-            tokio::spawn(async move {
-                let input = async {
-                    while let Some(mut data) = rx.recv_data().await? {
-                        while data.has_remaining() {
-                            let len = data.chunk().len();
-                            w.write_all(data.chunk()).await?;
-                            data.advance(len);
-                        }
+            let mut pending = Bytes::new();
+            let mut eof = false;
+            let mut deferred = None;
+            let read: Receive = Box::new(move |cx, buf| {
+                if let Some(err) = deferred.take() {
+                    return Poll::Ready(Err(err));
+                }
+                if eof {
+                    return Poll::Ready(Ok(()));
+                }
+                // QUIC commonly delivers MTU-sized pieces. Drain immediately
+                // available pieces into a single application read, never wait
+                // for a batch and never mask an error after a partial read.
+                let start = buf.filled().len();
+                consume(&mut pending, buf);
+                for _ in 0..64 {
+                    if buf.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
                     }
-                    w.shutdown().await?;
-                    Ok::<_, anyhow::Error>(())
-                };
+                    let result = match rx.poll_recv_data(cx) {
+                        Poll::Pending if buf.filled().len() > start => return Poll::Ready(Ok(())),
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(result) => result,
+                    };
+                    match result {
+                        Ok(Some(mut data)) => {
+                            if !data.has_remaining() {
+                                continue;
+                            }
+                            let n = data.remaining().min(buf.remaining());
+                            let mut part = (&mut data).take(n);
+                            while part.has_remaining() {
+                                let chunk = part.chunk();
+                                let len = chunk.len();
+                                buf.put_slice(chunk);
+                                part.advance(len);
+                            }
+                            if data.has_remaining() {
+                                pending = data.copy_to_bytes(data.remaining());
+                            }
+                        }
+                        Ok(None) => {
+                            eof = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        Err(e) if buf.filled().len() > start => {
+                            deferred = Some(io::Error::other(e));
+                            return Poll::Ready(Ok(()));
+                        }
+                        Err(e) => return Poll::Ready(Err(io::Error::other(e))),
+                    }
+                }
+                if buf.filled().len() > start {
+                    Poll::Ready(Ok(()))
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            });
+            tokio::spawn(async move {
                 let output = async {
                     let mut buf = BytesMut::new();
                     loop {
@@ -177,10 +243,11 @@ macro_rules! pipe {
                     }
                     Ok::<_, anyhow::Error>(())
                 };
-                pump(input, output, cancel).await;
+                drain(output, cancel).await;
             });
             Box::new(Body {
                 io: app,
+                read,
                 _cancel: drop_tx,
             })
         }
@@ -266,7 +333,8 @@ async fn h2_connect(addr: &str, host: &str) -> Result<Session> {
         .1
         .export_keying_material([0; 32], EXPORT, Some(&[]))?;
     let (sender, driver) = h2::client::Builder::new()
-        .initial_window_size(8 << 20)
+        .initial_window_size(16 << 20)
+        .max_frame_size(65536)
         .initial_connection_window_size(24 << 20)
         .max_header_list_size(16384)
         .handshake(tls)

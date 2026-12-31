@@ -363,7 +363,8 @@ pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
         h2::server::Builder::new()
             .max_concurrent_streams(128)
             .max_header_list_size(16384)
-            .initial_window_size(8 << 20)
+            .initial_window_size(16 << 20)
+            .max_frame_size(65536)
             .initial_connection_window_size(24 << 20)
             .handshake(io),
     )

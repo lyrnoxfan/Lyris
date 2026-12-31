@@ -1,6 +1,6 @@
 # Lyris Android
 
-## 0.3.14
+## 0.3.15
 
 [查看 Root 设置](../../docs/screens/main/settings-root.png)。首次安装默认 VPN，升级沿用已保存的模式。HTTPS 入口使用 [专用链接与 H2/H3 选择](../../docs/https.md)。Root 模式在设置里选择驱动。TPROXY 可单独开启 Wi-Fi、USB、蓝牙或以太网共享，默认全部关闭。先在系统里开启共享，再启动 Lyris。只接受系统报告为正在共享的下游，选择后若没有可用接口则启动失败。共享设备可能使用你的节点，请仅限可信网络。下游变化后检查状态，必要时重新启动。手机本地服务、DHCP 和链路本地地址不接管。
 
@@ -20,6 +20,8 @@ Fresh installs default to VPN. TPROXY can opt into already active and trusted te
 
 节点卡片的「建连」包含节点解析、隧道建立、出口连接及 Cloudflare TLS 握手。「HTTPS」为同一 TLS 连接上的 204 请求延迟中位数。两项分开计时。HTTPS ×N 表示成功的 204 请求次数，多次成功时显示最小到最大耗时。
 
+Root 全局代理在未开启共享、DNS 设为自动时，先为应用分配短期临时地址（FakeIP，TTL 5 秒），连接时由出口节点解析原域名。域名节点本身仍需能被引导解析。若应用不接受临时地址或使用严格 DNSSEC，进入「路由 → 域名解析」选择「代理」，关闭 FakeIP 并保存。切换后部分应用可能仍缓存旧地址，需要重新建立连接。
+
 Root 能测延迟但网页打不开时，在「状态」查看累计接管会话和 UDP DNS 查询 / 失败。打开几个新网页后，若会话一直为零，检查应用范围和接管驱动。若查询和失败同步增加，检查上游 DNS 与节点连通性。私人 DNS、应用加密 DNS 和缓存命中都可能使 UDP DNS 查询数保持为零。节点测速独立发起，不验证系统流量接管。
 
 Root 模式切换节点、规则、DNS 和性能预设时优先热更新，已有连接可能沿用旧节点。要马上断开旧连接，手动停止后重连。若启动失败，请查看「状态 → 事件日志」中的阶段，分享时请勿附带节点链接或私钥。
@@ -29,7 +31,7 @@ Root 模式切换节点、规则、DNS 和性能预设时优先热更新，已�
 | 页面 | 常用操作 |
 | --- | --- |
 | 节点 | 右上角加号导入，点节点选择，右下角启动。长按后依次选择节点可以创建链路。 |
-| 路由 | 选择流量模式，修改 DNS，查询实际命中。展开自定义规则后编辑例外和其他出站。 |
+| 路由 | 选择流量模式，修改域名解析，打开连接诊断。其他出站在高级设置中。 |
 | 状态 | 查看本次运行、流量和延迟。点实时连接查看明细，事件日志和内核诊断也在这里。 |
 | 设置 | 切换本地、Root、VPN，调整性能和外观，管理权限、备份与紧急恢复。 |
 
@@ -39,7 +41,7 @@ Root 模式切换节点、规则、DNS 和性能预设时优先热更新，已�
 2. 首页右上角点加号，粘贴服务端生成的 `lyris://enroll/` 一次性邀请、单个或多行 `lyris://v1/` 私密节点链接，或打开客户端 JSON、节点文本或二维码图片。空列表可直接从剪贴板导入。核对预览后确认。邀请会发起一次联网注册。客户端 JSON 只导入节点，忽略监听、路由及提权设置。
 3. 有节点后可按名称、分组或地址搜索。分组标签仅筛选列表。点击节点名称选择节点。全局直连时先确认是否切换到全局代理。右侧三个按钮依次为分享或复制、编辑、删除。长按进入多选，可批量测速或删除。节点编辑可修改地址、端口和 TLS 验证名称。以证书中的服务名作为 TLS 验证名称，变更连接地址无需更改验证名称。右下角秒表通过各个单节点访问 https://cp.cloudflare.com/generate_204，在同一 TLS 连接上最多采样三次并显示中位数。单次计时为 TLS 建连后从发送请求到收到 HTTP 204 状态行的耗时（不含建连，不能验证其他应用的 Root 接管）。节点出口无法访问该地址也会显示失败，电源键启动或停止。多选模式下只测试选中的节点。测速使用当前性能预设，参数变更会清空旧结果。重测会清空目标节点的旧结果，最多同时测三个节点，任一完成就开始下一个。状态页 RTT 是实际内核统计。手动更新 HTTPS 订阅可读取每行一个节点或含 nodes 的客户端 JSON，不跟随跳转。同名节点会被替换，未填分组时沿用旧分组，缺失的旧节点保留。分享单节点链接或二维码会包含客户端私钥，优先分配新邀请。
 4. 长按首个节点，按顺序再选 1 至 3 个，点链路图标。也可在加号菜单点“新建链路”或“链式代理”。草稿确认前不会切换出站。点击路径上的名称选择已有节点。用“添加中继”和上下箭头将 2 至 4 个不同节点按入口、中继、出口排序，保存并激活。首跳采用节点自身传输，后续每跳 TLS/TCP。中间服务器必须可达下一跳且没有配置服务端 `next`。激活后 `proxy` 出站和默认代理 DNS 经链路转发，指定名称的出站仍按规则单独选择。链断开时不降级到单节点或直连。需停用后再删除活动链，先移除引用再删除成员。复制链路只复制名称与顺序。
-5. 在“路由”选择全局代理、规则、大陆直连或全局直连。大陆直连使用 APK 随附的独立离线规则，默认 DNS 经代理。展开“自定义规则”可添加例外。大陆直连优先应用这些例外，规则分流按顺序匹配，两种全局模式均暂停例外。点按常用的单条件规则可编辑，也可上下排序，删除前会要求确认。组合条件和端口范围保留在 JSON 中。编辑规则保留当前模式。高级 JSON 可配置 SOCKS5、HTTP CONNECT 出站及自定义 DNS 分流。选择系统、代理、DoH 或 DoT 时注意检查解析路径，使用加密 DNS 时按界面填写引导 IP。自定义 DNS 覆盖默认选择。路由诊断可离线匹配或显式发起解析。
+5. 在“路由”选择全局代理、规则、大陆直连或全局直连。大陆直连使用 APK 随附的独立离线规则，默认 DNS 经代理。分流模式下展开“自定义规则”可添加例外。全局模式下从“高级设置”进入规则列表。大陆直连优先应用这些例外，规则分流按顺序匹配，两种全局模式均暂停例外。点按常用的单条件规则可编辑，也可上下排序，删除前会要求确认。组合条件和端口范围保留在 JSON 中。编辑规则保留当前模式。高级 JSON 可配置 SOCKS5、HTTP CONNECT 出站及自定义 DNS 分流。选择系统、代理、DoH 或 DoT 时注意检查解析路径，使用加密 DNS 时按界面填写引导 IP。自定义 DNS 覆盖默认选择。路由诊断可离线匹配或显式发起解析。
 6. 默认本地代理模式在 `127.0.0.1:1080` 提供 HTTP、SOCKS5 混合入口，DNS 在 `127.0.0.1:1053`。设备上的其他应用也可能访问这些端口。本地模式不会修改系统代理。Android 17 连接局域网节点可能需要在设置中授权。先在本地模式确认节点正常。
 7. 停止会话后可以在“设置 → 接管方式”切换。VPN 首次启动时通过系统授权，使用双栈 TUN，系统撤销授权会停止会话。VPN 和本地模式使用 Android 前台服务，支持从通知停止。VPN 与 Root 互斥，均关闭额外的本地代理和 DNS 端口。私人 DNS 或应用自带 DoH 可能绕过普通端口 53 解析。
 8. 启用 Root 前保存下方恢复脚本，关闭其他 VPN，确认 KernelSU 允许授权。Root 经 TPROXY 接管本机流量，可按需绕过局域网。启动时短暂使用前台服务，独立守护进程报告就绪后结束服务。退出界面不会停止它。再次打开应用或快捷设置磁贴可通过私有控制套接字发现会话并停止。Root 接管不依赖 VpnService。厂商对进程的限制仍可能终止守护进程。
@@ -74,7 +76,7 @@ On main, the four tabs are Nodes, Routing, Status and Settings. Open Status for 
 
 Long-press the entry node, select the next nodes in order and tap the chain icon. The plus menu also offers New chain or Proxy chains. Pick two to four different existing nodes in order from entry through any relays to exit and activate the saved chain. The entry uses its configured transport. Later hops use TLS/TCP. Each intermediate server must reach the next one and have no server-side `next`. The `proxy` outbound and default proxied DNS follow the active chain. Explicitly named routes keep their own destination. A failed chain does not fall back to a single node or to direct access. Disable the active chain before deleting it and remove references to any member before deleting a node. Copying a chain copies only the ordered names.
 
-Routing has global proxy, rule, mainland direct and global direct modes. Mainland direct uses the separately licensed offline rules bundled with the app, with proxy DNS by default. Expand Custom rules to add exceptions. They take precedence over mainland classification and are paused in both global modes. Tap a simple condition to edit it in place. Use JSON for compound conditions and port ranges. Removal needs confirmation. Saving preserves the selected mode. DNS Auto follows the mode. You can also set a system resolver, proxy DNS, DoH, DoT or a custom resolver rule set. Custom DNS overrides automatic selection. Supply bootstrap addresses for encrypted DNS as prompted. The diagnostics page can test a route offline or explicitly send a query. Applications with built-in DoH and Android Private DNS may bypass ordinary port 53 resolution.
+Routing has global proxy, rule, mainland direct and global direct modes. Mainland direct uses the separately licensed offline rules bundled with the app, with proxy DNS by default. Expand Custom rules to add exceptions. They take precedence over mainland classification and are paused in both global modes. Tap a simple condition to edit it in place. Use JSON for compound conditions and port ranges. Removal needs confirmation. Saving preserves the selected mode. DNS Auto follows the mode. Root global proxy without sharing uses temporary addresses (FakeIP, TTL 5 seconds) and resolves the original hostname at the exit. Select Proxy DNS with FakeIP off for real addresses. Advanced contains other outbounds and the inactive rule list in global modes. You can also set a system resolver, proxy DNS, DoH, DoT or a custom resolver rule set. Custom DNS overrides automatic selection. Supply bootstrap addresses for encrypted DNS as prompted. The diagnostics page can test a route offline or explicitly send a query. Applications with built-in DoH and Android Private DNS may bypass ordinary port 53 resolution.
 
 Try local mode first. It listens on loopback port 1080 for HTTP and SOCKS5 and port 1053 for DNS by default. Other apps on this device can reach those ports. Grant local network access if an Android 17 LAN node requires it. Stop before switching modes. The two device-wide modes close the local listeners. VPN needs explicit Android consent and a running foreground service. Android can revoke its dual-stack tunnel. Local mode also uses a foreground service. For Root, keep a recovery script handy, disconnect other VPNs and enable KernelSU access. The foreground service exits after the independent TPROXY daemon is ready. Closing the UI leaves the daemon running. Reopen the app or the Quick Settings tile to rediscover the session through its private socket and stop it. OEM restrictions may still kill it. Root interception does not rely on VpnService.
 

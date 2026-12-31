@@ -336,6 +336,12 @@ data class Profile(
     internal fun canApplyToRoot(next: Profile) = root && next.root && !next.reviewRequired &&
         bpf == next.bpf && sharing == next.sharing && lan == next.lan && limits == next.limits && localPort == next.localPort && dnsPort == next.dnsPort
 
+    // Give intercepted apps short-lived synthetic answers. The exit resolves
+    // the original hostname when a connection is opened. Never replace a
+    // configured resolver or change direct, split, VPN or shared-device DNS.
+    internal val rootDomainDns get() = root && mode == "proxy" && sharing.isEmpty() &&
+        nodes.isNotEmpty() && dns.isBlank()
+
     fun runtime(dir: File): String {
         require(!reviewRequired)
         require(!hasRetiredConditions(JSONArray(rules)))
@@ -350,7 +356,8 @@ data class Profile(
             .put("rules", JSONArray(rules)).put("max_connections", limits)
             .put("upstreams", JSONObject(upstreams)).apply {
                 if (root) put("guard", File(dir, "guard.sock").absolutePath)
-                if (dns.isNotBlank()) put("dns", JSONObject(dns))
+                if (rootDomainDns) put("dns", JSONObject().put("fake_ip", JSONObject().put("ttl", 5)))
+                else if (dns.isNotBlank()) put("dns", JSONObject(dns))
                 if (preset == "custom") put("custom", JSONObject(custom))
             }.toString().also { require(it.toByteArray().size <= MAX_CONFIG) }
     }

@@ -7,7 +7,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
@@ -27,7 +26,6 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
@@ -41,43 +39,35 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
 }
 
 @Composable private fun TrafficModes(current: String, choose: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth().selectableGroup().padding(vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        for (modes in MODES.chunked(2)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                for (mode in modes) {
-                    val active = mode == current
-                    val tint = if (active) colors.primary else colors.onSurface
-                    Surface(
-                        modifier = Modifier.weight(1f).clip(RoundedCornerShape(20.dp))
-                            .selectable(active, role = Role.RadioButton) { if (!active) choose(mode) },
-                        shape = RoundedCornerShape(20.dp),
-                        color = if (active) colors.primaryContainer else colors.surfaceContainerLow,
-                        border = cardBorder(active),
-                    ) {
-                        Row(Modifier.heightIn(min = 60.dp).padding(horizontal = 13.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                Modifier.size(34.dp).background(
-                                    if (active) colors.primary.copy(alpha = if (isDarkSurface) 0.24f else 0.14f)
-                                    else colors.surfaceContainerHigh,
-                                    RoundedCornerShape(10.dp),
-                                ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(when (mode) {
-                                    "proxy" -> Ink.nodes
-                                    "rules" -> Ink.routes
-                                    "mainland" -> Ink.globe
-                                    else -> Ink.direct
-                                }, null, Modifier.size(18.dp), tint)
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Text(label(mode), color = tint,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                fontSize = 14.sp, lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
+    SectionCard {
+        Column(Modifier.fillMaxWidth().selectableGroup()) {
+            for (mode in listOf("proxy", "mainland", "rules", "direct")) {
+                val active = mode == current
+                if (mode != "proxy") InsetDivider()
+                Row(
+                    Modifier.fillMaxWidth()
+                        .background(if (active) colors.primaryContainer.copy(alpha = 0.48f) else colors.surfaceContainerLow)
+                        .selectable(active, role = Role.RadioButton) { if (!active) choose(mode) }
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(when (mode) {
+                        "proxy" -> Ink.nodes
+                        "mainland" -> Ink.globe
+                        "rules" -> Ink.routes
+                        else -> Ink.direct
+                    }, null, Modifier.size(21.dp), if (active) colors.primary else colors.onSurfaceVariant)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(label(mode), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text(when (mode) {
+                            "proxy" -> t("所有接管的流量都走所选节点", "Send captured traffic through the selected proxy")
+                            "mainland" -> t("大陆网站直连，其他网站走代理", "Connect directly in mainland China and proxy other sites")
+                            "rules" -> t("按自定义规则分流，其余走代理", "Use your rules and proxy unmatched traffic")
+                            else -> t("不经过代理节点", "Connect without a proxy")
+                        }, fontSize = 13.sp, lineHeight = 18.sp, color = colors.onSurfaceVariant)
                     }
+                    RadioButton(selected = active, onClick = null)
                 }
             }
         }
@@ -86,55 +76,65 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
 
 @Composable fun Routes(p: Profile, model: AppModel, show: (String) -> Unit) {
     val rules = remember(p.rules) { JSONArray(p.rules) }
-    var expanded by rememberSaveable(p.mode) { mutableStateOf(p.mode == "rules") }
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         Heading(t("路由", "Routing"))
-        Subhead(t("流量处理", "Traffic mode"))
+        Subhead(t("哪些流量走代理？", "Choose what to proxy"))
         TrafficModes(p.mode) { mode -> model.save { it.copy(mode = mode) } }
-        Spacer(Modifier.height(6.dp))
-        Box(Modifier.padding(horizontal = 6.dp)) {
-            Hint(when (p.mode) {
-                "mainland" -> t("中国大陆直连，其他流量走代理。", "Mainland China goes direct. Other traffic uses the proxy.")
-                "rules" -> t("自上而下首次匹配。未命中时使用代理。", "First match wins. Unmatched traffic uses the proxy.")
-                "direct" -> t("访问目标时不经过代理节点。", "Connect to destinations without a proxy node.")
-                else -> if (p.chain == null) t("默认通过首选节点转发。", "Send traffic through the preferred node.")
-                    else p.chain!!.path
-            })
-        }
-        if (p.mode == "mainland") TextButton(onClick = { show("notices") }) {
-            Text(t("离线规则与许可证", "Offline rules and licenses"))
-        }
-        Subhead(t("网络", "Network"))
-        SectionCard {
-            if (p.root) {
-                Toggle(Icons.Rounded.Lan, t("跳过局域网", "Bypass LAN"),
-                    t("Root 接管时保留私有网络访问", "Preserve access to private networks in root mode"), p.lan, inCard = true) { v ->
-                    model.save { it.copy(lan = v) }
-                }
-                InsetDivider()
+        if (p.mode == "mainland" || p.mode == "rules") {
+            Spacer(Modifier.height(12.dp))
+            SectionCard {
+                Option(Ink.routes, t("自定义规则", "Custom rules") + " · ${rules.length()}",
+                    rulePriority(p.mode), inCard = true, trailing = {
+                        Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            t("展开或收起规则", "Toggle rules"))
+                    }) { expanded = !expanded }
             }
-            Option(Ink.globe, "DNS", if (p.dns.isBlank()) {
-                if (p.mode == "direct") t("自动 · 系统", "Auto · System") else t("自动 · 通过代理查询", "Auto · Via proxy")
-            } else label("custom"), selected = p.dns.isNotBlank(), inCard = true) { show("dns") }
-            InsetDivider()
-            Option(Ink.search, t("路由与 DNS 诊断", "Route and DNS diagnostics"),
-                inCard = true) { show("route") }
+            if (expanded) RuleList(p, rules, model, show)
         }
-        Spacer(Modifier.height(14.dp))
+        Subhead(t("连接设置", "Connection"))
         SectionCard {
-            Option(Ink.routes, t("自定义规则", "Custom rules") + " · ${rules.length()}",
-                rulePriority(p.mode), inCard = true, trailing = {
-                    Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        t(if (expanded) "收起规则" else "展开规则", if (expanded) "Collapse rules" else "Expand rules"),
-                        tint = colors.onSurfaceVariant)
-                }) { expanded = !expanded }
-            if (expanded) {
+            Option(Ink.globe, t("域名解析", "DNS"), when {
+                p.dns.isNotBlank() -> t("自定义 DNS", "Custom DNS")
+                p.rootDomainDns -> t("自动 · 节点解析域名", "Auto · Resolve at the exit")
+                p.mode == "direct" -> t("自动 · 系统 DNS", "Auto · System DNS")
+                else -> t("自动 · 通过代理查询", "Auto · Via proxy")
+            }, inCard = true) { show("dns") }
+            InsetDivider()
+            Option(Ink.search, t("连接诊断", "Connection diagnostics"),
+                t("检查域名解析和路由选择", "Check DNS and routing"), inCard = true) { show("route") }
+        }
+        Spacer(Modifier.height(12.dp))
+        SectionCard {
+            Option(Icons.Rounded.Tune, t("高级设置", "Advanced"), inCard = true, trailing = {
+                Icon(if (advanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    t("展开或收起高级设置", "Toggle advanced settings"))
+            }) { advanced = !advanced }
+            if (advanced) {
+                if (p.root) {
+                    InsetDivider()
+                    Toggle(Icons.Rounded.Lan, t("跳过局域网", "Bypass LAN"),
+                        t("直接访问路由器等本地设备", "Reach devices on your local network directly"), p.lan, inCard = true) { v ->
+                        model.save { it.copy(lan = v) }
+                    }
+                }
+                if (p.mode == "proxy" || p.mode == "direct") {
+                    InsetDivider()
+                    Option(Ink.routes, t("自定义规则", "Custom rules") + " · ${rules.length()}",
+                        rulePriority(p.mode), inCard = true, trailing = {
+                            Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                t("展开或收起规则", "Toggle rules"))
+                        }) { expanded = !expanded }
+                }
                 InsetDivider()
                 Option(Icons.AutoMirrored.Rounded.AltRoute, t("其他出站", "Other outbounds"),
                     "HTTP CONNECT · SOCKS5", inCard = true) { show("upstreams") }
+                InsetDivider()
+                Option(Ink.globe, t("离线规则与许可证", "Offline rules and licenses"), inCard = true) { show("notices") }
             }
         }
-        if (expanded) RuleList(p, rules, model, show)
+        if (advanced && expanded && (p.mode == "proxy" || p.mode == "direct")) RuleList(p, rules, model, show)
     }
 }
 
@@ -428,8 +428,11 @@ internal fun dnsForm(
             }
         }
         when (resolver) {
-            "dns_auto" -> Hint(t("跟随路由模式。全局直连使用系统 DNS，其余模式通过代理解析。",
-                "Use system DNS in Direct mode and proxy DNS in all other modes."))
+            "dns_auto" -> if (p.root && p.mode == "proxy" && p.sharing.isEmpty()) {
+                Hint(t("Root 全局代理使用临时地址（FakeIP），连接时由节点解析域名。选择“代理”可改用真实地址。",
+                    "Root proxy mode uses temporary addresses (FakeIP). The exit resolves names on connection. Choose Proxy for real addresses."))
+            } else Hint(t("全局直连使用系统 DNS，其余模式通过代理解析。",
+                "Direct uses system DNS. Other modes use the proxy."))
             "dns_proxy" -> Hint(p.chain?.path ?: t("使用代理出站解析", "Resolve through the proxy"))
             "dns_system" -> Hint(t("系统解析可能暴露查询域名。", "The system resolver may see your queries."))
             "doh", "dot" -> {
@@ -493,32 +496,68 @@ internal fun dnsForm(
 }
 
 @Composable fun TracePanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
-    var host by remember { mutableStateOf("") }
+    var host by remember { mutableStateOf("cp.cloudflare.com") }
     var port by remember { mutableStateOf("443") }
     var network by remember { mutableStateOf("tcp") }
-    var result by remember { mutableStateOf("") }
+    var advanced by remember { mutableStateOf(false) }
+    var details by remember { mutableStateOf(false) }
+    var result by remember(host, port, network) { mutableStateOf<JSONObject?>(null) }
+    var waiting by remember { mutableStateOf(false) }
     val portNumber = port.toIntOrNull()
-    Panel(t("路由与 DNS 诊断", "Route and DNS diagnostics"), dismiss) {
-        OutlinedTextField(host, { host = it.trim(); result = "" }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-            label = { Text(t("域名或 IP", "Domain or IP")) })
-        OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5); result = "" }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            label = { Text(t("端口", "Port")) })
-        Choices(listOf("tcp", "udp"), network) { network = it; result = "" }
+    Panel(t("连接诊断", "Connection diagnostics"), dismiss) {
+        OutlinedTextField(host, { host = it.trim() }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+            enabled = !waiting, label = { Text(t("域名或 IP", "Domain or IP")) })
+        TextButton(onClick = { advanced = !advanced }) {
+            Text(if (advanced) t("收起端口和协议", "Hide port and protocol") else "$network · $port")
+        }
+        if (advanced) {
+            OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5) }, singleLine = true,
+                enabled = !waiting, modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                label = { Text(t("端口", "Port")) })
+            Choices(listOf("tcp", "udp"), network) { if (!waiting) network = it }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(onClick = {
-                model.perform { result = model.native.route(p, host, requireNotNull(portNumber), network).toString(2) }
-            }, enabled = host.isNotBlank() && portNumber in 1..65535, shape = CircleShape) { Text(t("匹配", "Match")) }
+                model.perform {
+                    waiting = true
+                    result = null
+                    try { result = model.native.dns(p, host) }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) { result = JSONObject().put("failed", true) }
+                    finally { waiting = false }
+                }
+            }, enabled = !waiting && host.isNotBlank(), shape = CircleShape) { Text(t("查询 DNS", "Test DNS")) }
             FilledTonalButton(onClick = {
-                model.perform { result = model.native.dns(p, host).toString(2) }
-            }, enabled = host.isNotBlank(), shape = CircleShape) { Text(t("查询 DNS", "DNS query")) }
+                model.perform {
+                    waiting = true
+                    result = null
+                    try { result = model.native.route(p, host, requireNotNull(portNumber), network) }
+                    finally { waiting = false }
+                }
+            }, enabled = !waiting && host.isNotBlank() && portNumber in 1..65535, shape = CircleShape) {
+                Text(t("查看路由", "Check route"))
+            }
         }
-        if (result.isBlank()) Hint(t("匹配不发送流量。查询 DNS 将实际联网。", "Match works offline. DNS query contacts your resolver."))
-        else Box(
-            Modifier.fillMaxWidth().background(colors.surfaceContainerHigh, RoundedCornerShape(14.dp))
-                .border(1.dp, colors.outlineVariant, RoundedCornerShape(14.dp)).padding(12.dp),
-        ) {
-            Text(result, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+        if (waiting) LinearProgressIndicator(Modifier.fillMaxWidth())
+        val report = result
+        when {
+            report == null -> Hint(t("DNS 查询会联网。查看路由只检查当前规则。", "DNS uses the network. Routing checks local rules only."))
+            report.optBoolean("failed") -> Hint(t("查询失败。请检查节点连接和 DNS 设置。", "Lookup failed. Check your proxy and DNS settings."), true)
+            report.has("answers") -> {
+                val answers = report.getJSONArray("answers")
+                Text(t("解析成功", "Resolved"), fontWeight = FontWeight.SemiBold)
+                Text((0 until answers.length()).joinToString("\n") { answers.getString(it) }, fontFamily = FontFamily.Monospace)
+                Hint(t("这是配置的解析器返回的地址。应用流量是否被接管，请查看状态页。", "These addresses come from your resolver. Check Status for traffic capture."))
+            }
+            else -> Text(t("流量去向", "Outbound") + " · " + outboundLabel(report.optString("outbound")),
+                fontWeight = FontWeight.SemiBold)
+        }
+        if (report != null && !report.optBoolean("failed")) {
+            TextButton(onClick = { details = !details }) {
+                Text(if (details) t("收起详情", "Hide details") else t("技术详情", "Technical details"))
+            }
+            if (details) Text(report.toString(2), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
         }
     }
 }

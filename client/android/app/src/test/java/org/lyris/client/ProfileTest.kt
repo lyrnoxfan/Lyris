@@ -9,6 +9,20 @@ import java.security.SecureRandom
 import java.util.Base64
 
 class ProfileTest {
+    @Test fun automaticRootDomainDnsPreservesExplicitAndSplitPolicies() {
+        val p = Profile(nodes = listOf(node("entry")), root = true)
+        fun config(profile: Profile) = JSONObject(profile.runtime(File("/private")))
+        assertEquals(5, config(p).getJSONObject("dns").getJSONObject("fake_ip").getInt("ttl"))
+        assertFalse(config(p.copy(root = false, vpn = true)).has("dns"))
+        assertFalse(config(p.copy(sharing = setOf("wifi"))).has("dns"))
+        for (mode in listOf("rules", "direct", "mainland")) {
+            assertFalse(config(p.copy(mode = mode)).has("dns"))
+        }
+        val custom = p.copy(dns = """{"strategy":"ipv4_only"}""")
+        assertFalse(config(custom).getJSONObject("dns").has("fake_ip"))
+        assertEquals("ipv4_only", config(custom).getJSONObject("dns").getString("strategy"))
+    }
+
     @Test fun rootBridgeAndSharingHaveDisjointArguments() {
         assertEquals(listOf("vpn_mode", "root_mode", "local_mode"), networkModes)
         val p = Profile(root = true, sharing = setOf("ethernet", "wifi"))

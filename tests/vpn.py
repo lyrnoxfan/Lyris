@@ -133,6 +133,48 @@ def resolve(host, tcp):
     return socket.inet_ntoa(answer[-4:])
 
 
+def root_web(tmp, stack, node, stream, packet, logs):
+    """Feed the Root Unix bridge from UID 0 inside the isolated namespace."""
+    save(tmp / "root.json", dict(mode="proxy", nodes=[node], transparent=True,
+         guard="guard.sock", dns={"fake_ip": {"ttl": 5}}))
+    proc = launch(tmp, "client", "root.json")
+    stack.callback(stop, proc)
+    guard = tmp / "guard.sock"
+    deadline = time.monotonic() + 5
+    while not guard.is_socket():
+        assert proc.poll() is None and time.monotonic() < deadline
+        time.sleep(0.02)
+
+    def frame(data):
+        return struct.pack("!I", len(data)) + data
+
+    def receive(sock):
+        return read(sock, int.from_bytes(read(sock, 4), "big"))
+
+    def channel(addr, udp):
+        sock = stack.enter_context(socket.socket(socket.AF_UNIX))
+        sock.settimeout(8)
+        sock.connect(str(guard))
+        origin = json.dumps(dict(dest=addr, uid=10001, udp=udp)).encode()
+        sock.sendall(bytes([2]) + frame(origin))
+        return sock
+
+    dns = channel("192.0.2.53:53", True)
+    question = bytes.fromhex("123401000001000000000000046563686f04746573740000010001")
+    dns.sendall(frame(question))
+    answer = receive(dns)
+    assert answer[:2] == question[:2] and answer[7] == 1 and not logs
+    fake = socket.inet_ntoa(answer[-4:])
+    assert fake.startswith(("198.18.", "198.19."))
+    tcp = channel(f"{fake}:{stream}", False)
+    tcp.sendall(b"hello")
+    assert read(tcp, 5) == b"hello" and logs
+    udp = channel(f"{fake}:{packet}", True)
+    udp.sendall(frame(b"world"))
+    assert receive(udp) == b"world"
+    print("PASS Root bridge, local FakeIP, exit DNS, TCP and UDP", node["transport"])
+
+
 def run(tmp, stack):
     if (
         os.geteuid() != 0
@@ -194,9 +236,13 @@ def run(tmp, stack):
         print("H3 setup ms", result["rtt_ms"])
         assert result["rtt_ms"] < 2500
     if delay := int(os.environ.get("LYRIS_TEST_RTT", 0)):
-        assert node["transport"] == "tcp"
+        assert node["transport"] in ("tcp", "h2")
         front = delayed_link(stack, int(node["addr"].split(":")[-1]), delay)
         node["addr"] = f"{IP}:{front}"
+    if os.getenv("LYRIS_VPN_DOMAIN") == "1":
+        node["addr"] = "localhost:" + node["addr"].rsplit(":", 1)[1]
+    if os.getenv("LYRIS_ROOT_WEB") == "1":
+        return root_web(tmp, stack, node, stream, packet, logs)
     pressure = os.getenv("LYRIS_VPN_DNS_PRESSURE") == "1"
     dns_config = {"fake_ip": {}}
     silent_dns = os.getenv("LYRIS_VPN_SILENT_DNS") == "1"
