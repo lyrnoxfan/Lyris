@@ -1,6 +1,7 @@
 # 开发状态 · Working state
 
-- 0.3.25 准备中：分离服务端 TCP 与 UDP/DNS 全局流配额；缩短 bpf2socks 预检与绑定之间的竞争窗口，恢复失效的 netlink 监听。窗口扩大实验未显示稳定收益，保留原 TUN 默认值并在缓冲分配前约束 128 个驻留 TCP socket。已验证半开 SYN 占用名额、同 tuple 重传去重、RST 后名额回收；仍需以短连接 churn 压测确认长期 RSS。KernelSU 与 Android 公网测速仍待真机核验。
+- 0.3.26 准备中：VPN TUN UDP writer 合并最多 64 个已排队 datagram 的 flush；稀疏流量立即发出。网络/Root 稳定性与 TCP socket admission 继承 0.3.25。
+- 0.3.25：已发布，增加 TUN TCP socket 上限与 SYN 4-tuple 去重、Root netlink egress flap 修复、bridge port reservation、TCP/UDP 独立服务端配额。分离服务端 TCP 与 UDP/DNS 全局流配额；缩短 bpf2socks 预检与绑定之间的竞争窗口，恢复失效的 netlink 监听。窗口扩大实验未显示稳定收益，保留原 TUN 默认值并在缓冲分配前约束 128 个驻留 TCP socket。已验证半开 SYN 占用名额、同 tuple 重传去重、RST 后名额回收；仍需以短连接 churn 压测确认长期 RSS。KernelSU 与 Android 公网测速仍待真机核验。
 - 0.3.24：Root 热修复：恢复旧 TPROXY/Root TUN journal 的精确迁移清理，补充无 journal 的 Lyris 孤儿规则扫描；修复 UID 0 DNS 被 bpf2socks 自环保护误丢弃；固定 token 监听地址回归测试；恢复经本机基准验证更快的 512 KiB TUN 窗口与 256 KiB relay ring。Rust、Android 单测、Lint、verify.sh 已通过，真机 KernelSU 与公网吞吐仍待复测。
 - 0.3.23：修复 0.3.22 bpf2socks `bridgeListenAddress` 误绑 `127.0.0.1` 导致 Root 完全不可用；恢复 `0.0.0.0` 并加回归测试。提升 TUN TCP 窗口至 4 MiB、内部环至 1 MiB，外层 H2 TCP 申请 4 MiB 缓冲并恢复发送容量预留，继续改善 VPN 高延迟吞吐。需客户端与 VPS 同时升级。
 - 0.3.22（VPN 限速与 Root 精简）：`#[tokio::main]` 取消 2 worker 硬限制；vendor `netstack-smoltcp` 修 Nagle/ACK delay、控制环、读取初始化、半关闭等待与调度；UDP 队列/缓冲、`Mux::send` 锁粒度与可靠流批量封帧优化；服务端 TCP/UDP 配额分离并显式拒绝超限；HTTPS 会话加 keepalive/失败剔除/关闭清理。Root 只保留 `bpf2socks`：删除 TPROXY、Root TUN、自动回退、兼容模式、网络共享、旧 UI 与对应测试脚本；`guard` 只做 bpf2socks 的 IPv6 token 策略路由、守护和清理，核心通过 `guard.sock` 处理 DNS/TCP/UDP。网络 netlink 噪声与双源重置合并，心跳误杀先清理再报错；升级时旧 TPROXY/Root TUN 守护会话先停止。已通过 fmt/clippy/`cargo test`、`scripts/verify.sh`、Android 34 项单元测试与 Debug/Release 构建/APK 校验；本机 TUN socketpair 2 worker 基准约 2730→4753 Mbps。当前环境无netns/真实 Android 设备，`tests/vpn.py` 与真机公网千兆/KernelSU/bpf2socks 验证待补。

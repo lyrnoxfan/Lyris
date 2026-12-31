@@ -7,7 +7,7 @@ use crate::{
     wire::Target,
 };
 use anyhow::{Context, Result, bail, ensure};
-use futures::{SinkExt, StreamExt};
+use futures::{Sink, SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, udp::UdpMsg};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg};
 use std::{
@@ -31,6 +31,34 @@ use tokio::{
 // syscalls. The outbound TCP and QUIC stacks still enforce path MTU.
 pub(crate) const MTU: usize = 16384;
 type Pair = (SocketAddr, SocketAddr);
+
+async fn udp_writer(
+    mut rx: mpsc::Receiver<UdpMsg>,
+    mut out: impl Sink<UdpMsg, Error = io::Error> + Unpin,
+) -> Result<(usize, usize)> {
+    let mut sent = 0;
+    let mut flushes = 0;
+    loop {
+        let Some(first) = rx.recv().await else {
+            return Ok((sent, flushes));
+        };
+        out.feed(first).await?;
+        sent += 1;
+        // A single receive wakes this task; drain a bounded already-queued
+        // burst and flush once. Sparse datagrams still take the immediate path.
+        for _ in 1..64 {
+            match rx.try_recv() {
+                Ok(next) => {
+                    out.feed(next).await?;
+                    sent += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        out.flush().await?;
+        flushes += 1;
+    }
+}
 
 pub(crate) fn receive(socket: &UnixStream) -> io::Result<OwnedFd> {
     let mut tag = [0u8; 1];
@@ -103,8 +131,8 @@ pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
         .build()?;
     let (mut stack_in, mut stack_out) = stack.split();
     let mut tcp = tcp.context("missing TCP stack")?;
-    let (mut udp_in, mut udp_out) = udp.context("missing UDP stack")?.split();
-    let (tx, mut rx) = mpsc::channel::<UdpMsg>(2048);
+    let (mut udp_in, udp_out) = udp.context("missing UDP stack")?.split();
+    let (tx, rx) = mpsc::channel::<UdpMsg>(2048);
     // Run smoltcp, TUN reader, TUN writer, UDP writer, and flow dispatch in
     // parallel tasks so bulk upload/download packets never serialize each other.
     let mut workers: JoinSet<Result<()>> = JoinSet::new();
@@ -178,9 +206,7 @@ pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
         bail!("TUN output stopped")
     });
     workers.spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            udp_out.send(msg).await?;
-        }
+        udp_writer(rx, udp_out).await?;
         bail!("VPN UDP writer closed")
     });
     workers.spawn(async move {
@@ -530,6 +556,35 @@ mod tun_throughput_bench {
         let first = timeout(Duration::from_secs(3), listener.next()).await?;
         let second = timeout(Duration::from_secs(3), listener.next()).await?;
         assert!(first.is_some() && second.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vpn_udp_writer_batches_queued_datagrams_without_loss() -> Result<()> {
+        let (mut stack, _, udp, _) = StackBuilder::default()
+            .enable_udp(true)
+            .udp_buffer_size(256)
+            .build()?;
+        let (_, out) = udp.context("missing UDP stack")?.split();
+        let (tx, rx) = mpsc::channel(256);
+        let writer = tokio::spawn(udp_writer(rx, out));
+        let src: SocketAddr = "10.77.0.2:40000".parse()?;
+        let dst: SocketAddr = "198.51.100.1:443".parse()?;
+        for index in 0..128u32 {
+            tx.try_send((index.to_be_bytes().to_vec(), src, dst))?;
+        }
+        drop(tx);
+        let (sent, flushes) = writer.await??;
+        assert_eq!(sent, 128);
+        assert!(flushes <= 2, "128 queued datagrams should use <=2 flushes");
+        for index in 0..128u32 {
+            let packet = timeout(std::time::Duration::from_secs(1), stack.next())
+                .await?
+                .context("UDP output closed before batch drained")??;
+            assert_eq!(packet.len(), 32);
+            assert_eq!(&packet[28..32], &index.to_be_bytes());
+        }
+        assert!(stack.next().await.is_none());
         Ok(())
     }
 

@@ -1,3 +1,9 @@
+# 0.3.26
+
+- VPN TUN UDP writer 从逐包 `send+flush` 改为直接写首包、排空最多 63 个已排队数据报后合并 flush；空闲/sparse traffic 不等待额外批次。128 包回归测试验证顺序、完整 payload 且最多两次 flush。
+- 继续使用 0.3.25 已加的 TCP socket admission（先取得容量再分配 smoltcp buffers，重复 SYN tuple 复用原 socket，RST/Closed 后回收 permit），以及 Root bridge port reservation、默认网卡 flap 监测和独立 TCP/UDP 配额。
+- 本轮已跑 Rust strict Clippy 与 UDP batching 回归测试；完整 Rust/e2e/Android build 正在复跑。UDP 公网吞吐增益需用设备实测，不从回环测试外推。
+
 # 0.3.25
 
 - 服务端分别限制 TCP 与 UDP/DNS 数据流，UDP 关联用尽全局配额时仍能建立 TCP 流。每类均以 `max_connections` 为上限，底层传输连接仍使用原有合计上限。
