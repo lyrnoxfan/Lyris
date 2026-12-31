@@ -213,6 +213,62 @@ async fn staggered<T, F: Future<Output = std::io::Result<T>>>(
     }
 }
 
+// Overlap only handshakes. The winning connection alone receives HELLO
+// and the application request. Protocol and authentication errors are fatal.
+async fn race_quic<T, F: Future<Output = Result<Option<T>>>>(
+    addrs: Vec<SocketAddr>,
+    dial: impl Fn(SocketAddr) -> F,
+) -> Result<Option<T>> {
+    use futures::{StreamExt, stream::FuturesUnordered};
+    let mut pending = FuturesUnordered::new();
+    let mut candidates = addrs.into_iter().take(4);
+    if let Some(first) = candidates.next() {
+        pending.push(dial(first));
+    }
+    while !pending.is_empty() {
+        tokio::select! {
+            biased;
+            result = pending.next() => {
+                if let Some(winner) = result.expect("pending handshake")? {
+                    return Ok(Some(winner));
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)), if candidates.len() > 0 => {}
+        }
+        if let Some(addr) = candidates.next() {
+            pending.push(dial(addr));
+        }
+    }
+    Ok(None)
+}
+
+#[tokio::test]
+async fn quic_skips_a_stall_but_stops_on_authentication_failure() -> Result<()> {
+    let a: SocketAddr = "127.0.0.1:1".parse()?;
+    let b: SocketAddr = "127.0.0.1:2".parse()?;
+    let winner = timeout(
+        Duration::from_secs(1),
+        race_quic(vec![a, b], |addr| async move {
+            if addr == a {
+                std::future::pending().await
+            } else {
+                Ok(Some(addr))
+            }
+        }),
+    )
+    .await??;
+    assert_eq!(winner, Some(b));
+    assert!(
+        race_quic(vec![a, b], |addr| async move {
+            ensure!(addr != a, "authentication failed");
+            Ok(Some(addr))
+        })
+        .await
+        .is_err()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn tcp_fallback_skips_stalled_and_refused_addresses() -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -625,7 +681,7 @@ impl Peer {
             .into_iter()
             .take(4)
             .collect::<Vec<_>>();
-        for addr in addrs {
+        let established = race_quic(addrs, |addr| async move {
             let Ok(mut ep) = endpoint(
                 if addr.is_ipv4() {
                     "0.0.0.0:0"
@@ -635,7 +691,7 @@ impl Peer {
                 .parse()?,
                 None,
             ) else {
-                continue;
+                return Ok(None);
             };
             let config = quinn::crypto::rustls::QuicClientConfig::try_from(self.tls.clone())?;
             let mut qc = quinn::ClientConfig::new(Arc::new(config));
@@ -650,10 +706,14 @@ impl Peer {
             .await;
             let conn = match result {
                 Ok(Ok(c)) => c,
-                Ok(Err(quinn::ConnectionError::TimedOut)) | Err(_) => continue,
+                Ok(Err(quinn::ConnectionError::TimedOut)) | Err(_) => return Ok(None),
                 Ok(Err(e)) => return Err(e.into()),
             };
             check_protocol(&conn)?;
+            Ok(Some((conn, ep)))
+        })
+        .await?;
+        if let Some((conn, ep)) = established {
             let mux = Mux::new(conn, self.settings.clone(), self.stats.clone(), Some(ep));
             let mut h = mux.stream().await?;
             // Stream zero is always HELLO. After 1-RTT TLS authentication,
@@ -801,7 +861,8 @@ impl Peer {
         }
         Ok(s)
     }
-    pub async fn cloudflare_probe(&self) -> Result<Duration> {
+    pub async fn cloudflare_probe(&self) -> Result<(Duration, Duration)> {
+        let started = std::time::Instant::now();
         const HOST: &str = "cp.cloudflare.com";
         let deadline = tokio::time::Instant::now() + SETUP + Duration::from_secs(3);
         let stream = tokio::time::timeout_at(deadline, self.tcp(Target::new(HOST.into(), 443)?, 0))
@@ -818,7 +879,8 @@ impl Peer {
                 .connect(ServerName::try_from(HOST)?, stream),
         )
         .await??;
-        measure_204(tls, HOST, deadline).await
+        let setup = started.elapsed();
+        Ok((measure_204(tls, HOST, deadline).await?, setup))
     }
     pub async fn probe(&self) -> Result<()> {
         if crate::web::selected(&self.node) {

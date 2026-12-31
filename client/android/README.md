@@ -1,6 +1,6 @@
 # Lyris Android
 
-## 0.3.10
+## 0.3.11
 
 [查看 Root 设置](../../docs/screens/main/settings-root.png)。首次安装默认 VPN，升级沿用已保存的模式。HTTPS 入口使用 [专用链接与 H2/H3 选择](../../docs/https.md)。Root 模式在设置里选择驱动。TPROXY 可单独开启 Wi-Fi、USB、蓝牙或以太网共享，默认全部关闭。先在系统里开启共享，再启动 Lyris。只接受系统报告为正在共享的下游，选择后若没有可用接口则启动失败。共享设备可能使用你的节点，请仅限可信网络。下游变化后检查状态，必要时重新启动。手机本地服务、DHCP 和链路本地地址不接管。
 
@@ -17,6 +17,8 @@ Fresh installs default to VPN. TPROXY can opt into already active and trusted te
 首次导入 `lyris://s/` 短链接时，在 10 分钟内确认服务器地址并兑换。安装脚本签发的短链接默认选 TCP。旧节点可直接编辑，无需重装。
 
 打开「节点 → 编辑 → 传输方式」，选 TCP、UDP · QUIC 或自动，保存到该节点。自动模式先尝试 QUIC，路径超时才回退 TCP。TCP 模式也能转发应用的 UDP 数据报。通过链路连接时，第一跳使用入口节点选择，后续每一跳使用 TLS/TCP。TLS 验证名称要与证书匹配，不能随意填第三方站点。
+
+节点卡片的「建连」包含节点解析、隧道建立、出口连接及 Cloudflare TLS 握手。「HTTPS」为同一 TLS 连接上的 204 请求延迟中位数。两项分开计时。
 
 Root 能测延迟但网页打不开时，在「状态」查看累计接管会话和 UDP DNS 查询 / 失败。打开几个新网页后，若会话一直为零，检查应用范围和接管驱动。若查询和失败同步增加，检查上游 DNS 与节点连通性。私人 DNS、应用加密 DNS 和缓存命中都可能使 UDP DNS 查询数保持为零。节点测速独立发起，不验证系统流量接管。
 
@@ -68,7 +70,7 @@ The build runs Android Lint against the minimum Android 10 API. The Robolectric 
 
 ## First use
 
-On main, the four tabs are Nodes, Routing, Status and Settings. Open Status for live connections, logs and diagnostics. Use the plus button in Proxy nodes to import from the clipboard, files, QR images, text or HTTPS subscriptions. Check the preview before enrolling. An invitation will contact its issuer. Paste one or more private links, load a QR image or open a client JSON file to import just its nodes. HTTPS subscription refresh is manual, follows no redirects and merges by name. Old nodes absent from the update stay in place. Leaving the group blank preserves local groups. Sharing a node includes the client's private key. Prefer a fresh invitation. Filter by group, search, edit host and port, or set the TLS server name to match the certificate. Probes use the current transport preset and custom parameters. Changing them clears previous timings. Retesting clears the targeted results and runs up to three probes concurrently. The speed button requests https://cp.cloudflare.com/generate_204 through each listed node. It reports the median of up to three requests on one TLS connection. Timing starts after TLS setup and ends at the HTTP 204 status line. An unreachable endpoint fails the test. This does not check Root interception of other apps.
+On main, the four tabs are Nodes, Routing, Status and Settings. Open Status for live connections, logs and diagnostics. Use the plus button in Proxy nodes to import from the clipboard, files, QR images, text or HTTPS subscriptions. Check the preview before enrolling. An invitation will contact its issuer. Paste one or more private links, load a QR image or open a client JSON file to import just its nodes. HTTPS subscription refresh is manual, follows no redirects and merges by name. Old nodes absent from the update stay in place. Leaving the group blank preserves local groups. Sharing a node includes the client's private key. Prefer a fresh invitation. Filter by group, search, edit host and port, or set the TLS server name to match the certificate. Probes use the current transport preset and custom parameters. Changing them clears previous timings. Retesting clears the targeted results and runs up to three probes concurrently. The speed button requests https://cp.cloudflare.com/generate_204 through each listed node. Setup includes dialing the node, opening the tunnel and completing Cloudflare TLS. HTTPS reports the median of up to three requests on one TLS connection. Timing starts after TLS setup and ends at the HTTP 204 status line. An unreachable endpoint fails the test. This does not check Root interception of other apps.
 
 Long-press the entry node, select the next nodes in order and tap the chain icon. The plus menu also offers New chain or Proxy chains. Pick two to four different existing nodes in order from entry through any relays to exit and activate the saved chain. The entry uses its configured transport. Later hops use TLS/TCP. Each intermediate server must reach the next one and have no server-side `next`. The `proxy` outbound and default proxied DNS follow the active chain. Explicitly named routes keep their own destination. A failed chain does not fall back to a single node or to direct access. Disable the active chain before deleting it and remove references to any member before deleting a node. Copying a chain copies only the ordered names.
 

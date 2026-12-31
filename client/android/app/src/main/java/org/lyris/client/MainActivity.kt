@@ -59,9 +59,9 @@ class MainActivity : ComponentActivity() {
 
 fun Profile.isChinese() = language == "zh" || (language == "system" && Locale.getDefault().language == "zh")
 
-internal fun retainProbes(
-    previous: List<Node>, updated: List<Node>, probes: Map<String, Long>,
-): Map<String, Long> {
+internal fun <T : Any> retainProbes(
+    previous: List<Node>, updated: List<Node>, probes: Map<String, T>,
+): Map<String, T> {
     if (probes.isEmpty()) return emptyMap()
     val byName = previous.associateBy { it.name }
     return buildMap {
@@ -83,7 +83,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     val messages = notices.receiveAsFlow()
     val ctx get() = getApplication<Application>()
     val native = Native(app)
-    val probes = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val probes = MutableStateFlow<Map<String, ProbeTiming>>(emptyMap())
 
     private val connectivity = app.getSystemService(ConnectivityManager::class.java)
     private var probeNetwork = connectivity?.activeNetwork

@@ -1,3 +1,10 @@
+# 0.3.11 验证记录
+
+- 真实 TUN，LYRIS_VPN_DNS_PRESSURE=1 和 LYRIS_VPN_IDLE_DNS=1。连接上限为 1 时保持已收到应答的 DNS TCP 会话。0.3.10 业务回显超时，0.3.11 发布构建连续三次通过业务回显和并发期间的 TCP、UDP DNS 验证。
+- tests/quic_addresses.py 使用双栈 localhost、静默 IPv6 UDP 和经认证的 IPv4 QUIC 服务。0.3.10 发布构建建连 2016 ms，0.3.11 三次分别 277、261、267 ms。仅针对首地址无响应的场景，不是公网 Cloudflare 延迟。
+- Linux 独立命名空间 TUN，零附加 RTT，单轮 TCP 隧道的 TCP 回显为 623.26 Mbit/s，IPv4 和 IPv6 UDP 为 45.24、29.21 Mbit/s。QUIC 隧道依次为 355.2、21.18、47.79 Mbit/s。未证实持续吞吐提升。
+- Rust 测试通过 72 项，Clippy、端到端、Web 隧道和设备模拟检查通过。IPv4 TPROXY 另测通过，IPv6 缺少 mangle 表，仅覆盖策略路由、套接字与原始目标。未验证 Android 实机及公网 Cloudflare。
+
 # 0.3.10 验证记录
 
 隔离命名空间真实 TUN，LYRIS_VPN_DNS_PRESSURE=1 将普通连接数限制为 1。v0.3.9 保持 TCP 回显连接时 UDP DNS 8 秒超时。最终版连续四次通过 UDP 和 TCP DNS 查询及原连接回显。压力用例先建立业务流，避免前序 TCP DNS 尚未关闭时占用唯一普通名额。备用容量仅供 DNS 使用。

@@ -131,7 +131,7 @@ private const val CHAINS = "\u0000"
 @OptIn(ExperimentalFoundationApi::class)
 @Composable private fun ProxyRow(
     title: String, secondary: String, tag: String, selected: Boolean,
-    isChain: Boolean = false, groupLabel: String = "", probeMs: Long? = null,
+    isChain: Boolean = false, groupLabel: String = "", timing: ProbeTiming? = null,
     picking: Boolean = false, checked: Boolean = false, longPress: (() -> Unit)? = null,
     click: () -> Unit, copy: () -> Unit, edit: () -> Unit, delete: () -> Unit,
 ) {
@@ -155,6 +155,7 @@ private const val CHAINS = "\u0000"
                 if (selected) {
                     Icon(Icons.Rounded.CheckCircle, t("已选中", "Selected"), Modifier.size(17.dp), tint = colors.primary)
                 }
+                val probeMs = timing?.rttMs
                 if (probeMs != null) {
                     val (probeText, probeColor) = when {
                         probeMs < 0 -> t("失败", "Failed") to colors.error
@@ -166,6 +167,10 @@ private const val CHAINS = "\u0000"
                 }
             }
             Spacer(Modifier.height(2.dp))
+            if (timing != null && timing.setupMs >= 0) {
+                Text(t("建连", "Setup") + " ${timing.setupMs} ms · HTTPS ${timing.rttMs} ms",
+                    color = colors.onSurfaceVariant, fontSize = 12.sp)
+            }
             Text(secondary, color = colors.onSurfaceVariant, fontSize = 13.5.sp, lineHeight = 19.sp,
                 maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = 9.dp))
             Spacer(Modifier.height(5.dp))
@@ -290,7 +295,7 @@ private const val CHAINS = "\u0000"
                             while (generation == model.probeGeneration && pending.hasNext()) {
                                 ensureActive()
                                 val node = pending.next()
-                                val elapsed = runCatching { model.native.probe(node, p) }.getOrDefault(-1L)
+                                val elapsed = runCatching { model.native.probe(node, p) }.getOrDefault(ProbeTiming(-1L, -1L))
                                 ensureActive()
                                 val current = model.config.value
                                 if (generation == model.probeGeneration && current != null && current.preset == p.preset && current.custom == p.custom &&
@@ -480,7 +485,7 @@ private const val CHAINS = "\u0000"
                     val selected = p.mode != "direct" && p.chain == null && n === p.nodes.firstOrNull()
                     ProxyRow(n.name, n.address, if (n.transport == "quic") "UDP · QUIC" else label(n.transport), selected,
                         groupLabel = if (activeGroup == null && groups.size > 1) n.group else "",
-                        probeMs = probes[n.name],
+                        timing = probes[n.name],
                         picking = check.isNotEmpty(), checked = n.name in check,
                         longPress = { check = check + n.name }, click = { selectOne(n) },
                         copy = { share = n }, edit = { edit = n }, delete = { remove = setOf(n.name) })

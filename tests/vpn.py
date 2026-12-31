@@ -206,6 +206,13 @@ def run(tmp, stack):
         fake = resolve(host, False)
         assert fake.startswith("2001:2:" if ":" in host else ("198.18.", "198.19."))
         if pressure:
+            # Keep a verified TCP DNS session open before admitting the data flow.
+            if os.getenv("LYRIS_VPN_IDLE_DNS") == "1":
+                idle = stack.enter_context(socket.create_connection((host, 53), timeout=5))
+                query = bytes.fromhex("123401000001000000000000046563686f04746573740000010001")
+                idle.sendall(struct.pack("!H", len(query)) + query)
+                answer = read(idle, int.from_bytes(read(idle, 2), "big"))
+                assert answer[:2] == query[:2] and answer[7] == 1
             # Hold the only data slot while resolving over both transports.
             with socket.create_connection((fake, stream), timeout=10) as busy:
                 busy.sendall(b"busy")

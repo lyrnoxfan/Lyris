@@ -1,3 +1,9 @@
+# 0.3.11
+
+- Root 和 VPN 优先使用 8 个专用 DNS 名额，减少空闲 DNS 长连接抢占普通连接的情况。专用名额耗尽后仍可使用普通名额。
+- 原生 QUIC 最多尝试 4 个节点地址，首个地址无响应时每隔 250 毫秒启动下一次握手。仅向获选连接发送业务请求，认证错误仍会终止连接。
+- Android 节点卡片分列建连耗时与 Cloudflare HTTPS 204 请求延迟。命令行 probe --cloudflare 增加 setup_ms，保留 rtt_ms。
+
 # 0.3.10
 
 - Root 与 VPN 在普通连接满载时仍可处理 DNS。核心和 TPROXY 接管层各有 8 个 DNS 备用名额，bpf2socks 的 UDP 入口也使用此机制。非 DNS 流量仍遵守原有连接上限。

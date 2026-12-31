@@ -253,13 +253,16 @@ async fn main() -> Result<()> {
             };
             let p = tunnel::Peer::new(node, settings, stats::Stats::new())?;
             let start = std::time::Instant::now();
-            let elapsed = if cloudflare {
-                p.cloudflare_probe().await?
+            if cloudflare {
+                let (elapsed, setup) = p.cloudflare_probe().await?;
+                println!(
+                    "{}",
+                    json!({"rtt_ms":elapsed.as_millis(), "setup_ms":setup.as_millis()})
+                );
             } else {
                 timeout(tunnel::SETUP, p.probe()).await??;
-                start.elapsed()
-            };
-            println!("{}", json!({"rtt_ms":elapsed.as_millis()}));
+                println!("{}", json!({"rtt_ms":start.elapsed().as_millis()}));
+            }
         }
         Command::Route {
             file,
