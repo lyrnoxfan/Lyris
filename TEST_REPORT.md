@@ -1,3 +1,20 @@
+# 0.3.19 验证记录
+
+- 以 GitHub main 的 0.3.18 为基线。在独立网络命名空间分别运行 `bash scripts/test-tproxy.sh` 和 `LYRIS_TEST_TPROXY_ONLY=1 bash scripts/test-tproxy.sh`，验证 IPv4 REDIRECT 与纯 TPROXY、原始目标恢复、UDP DNS 发包确认、同一连接跨一秒空闲期、端口重用、清理和重复清理。测试用 SO_MARK 模拟被选中的应用。环境无 IPv6 mangle 表，仅测 IPv6 套接字、策略路由和原始目标。
+- 0.3.19 客户端配 0.3.18 服务端，通过独立 guard.sock 桥接测试 HTTP/2、HTTP/3、自动模式的 FakeIP、出口解析、TCP 与 UDP 回包。此测试单独验证桥接与核心，不模拟手机固件。
+- 性能测试在 Linux x86_64 同机隔离 TUN 中，使用 release、performance 预设、localhost 解析和本地测试证书。客户端与服务端同时切换，三轮交替。表内吞吐为五个样本的轮中位数再取三轮中位数，单位 Mbps。每轮另测一次连接重叠时的首字节。
+
+| 项目 | 0.3.18 | 0.3.19 |
+|---|---:|---:|
+| HTTP/2 已有活跃流，第二条连接首字节，模拟 40 ms RTT | 308.29 ms | 130.97 ms |
+| HTTP/2 TCP 8 MiB 回显，模拟 40 ms RTT | 395.19 | 496.65 |
+| HTTP/2 TCP 16 MiB 回显 | 1612.06 | 2180.14 |
+| HTTP/3 TCP 16 MiB 回显 | 1069.54 | 957.32 |
+| HTTP/2 IPv4 / IPv6 UDP 1100 B | 226.96 / 240.27 | 265.99 / 237.38 |
+| HTTP/3 IPv4 / IPv6 UDP 1100 B | 161.13 / 169.78 | 182.18 / 170.52 |
+
+复测重叠连接用 `LYRIS_BIN=target/release/lyris LYRIS_VPN_TRANSPORT=h2 LYRIS_VPN_DOMAIN=1 LYRIS_VPN_PRESET=performance LYRIS_VPN_BENCH=1 LYRIS_VPN_BENCH_MIB=8 LYRIS_VPN_OVERLAP=1 LYRIS_TEST_RTT=40 python3 tests/vpn.py`。延迟仅施加于 TCP 负载。回环吞吐波动大，HTTP/3 TCP 轮中位数为旧版 1068–1561、新版 738–1397。未改 HTTP/3 数据转发，不据此推断公网速度。未采用实验中的 HTTP/2 直接写入或缩小 TUN 缓冲方案。没有实机验证 Android 17、KernelSU、划掉任务或手机千兆。
+
 # 0.3.18 验证记录
 
 - 针对 Android 17（API 37）真机诊断日志（`root_dns_queries: 112`、`root_dns_failures: 110`、`transport: h2`）定位并修复三类根因：

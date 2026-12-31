@@ -50,6 +50,7 @@ data class Reading(
     val sendDrops: Long? = null, val queueDrops: Long? = null,
     val quicFallbacks: Long? = null, val fecSent: Long? = null, val fecSkipped: Long? = null,
     val rootSessions: Long? = null, val rootDnsQueries: Long? = null, val rootDnsFailures: Long? = null,
+    val rootDnsSent: Long? = null, val rootTcpOpened: Long? = null, val rootTcpFailures: Long? = null,
     val quicSent: Long? = null, val quicCwnd: Long? = null, val quicMtu: Long? = null, val quicMinRtt: Long? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
@@ -85,6 +86,7 @@ data class Reading(
             } else null, j.counter("send_drops"), j.counter("queue_drops"),
             j.counter("quic_fallbacks"), j.counter("fec_sent"), j.counter("fec_skipped"),
             j.counter("root_sessions"), j.counter("root_dns_queries"), j.counter("root_dns_failures"),
+            j.counter("root_dns_sent"), j.counter("root_tcp_opened"), j.counter("root_tcp_failures"),
             j.counter("quic_sent"), j.counter("quic_cwnd"), j.counter("quic_mtu"), j.counter("quic_min_rtt"))
     }
 }
@@ -312,6 +314,10 @@ class ProxyService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: "stop"
+        if (action == "attach" && session?.isActive == true) {
+            sessionRequest = startId
+            return START_NOT_STICKY
+        }
         if (action == "start" && session?.isActive == true) {
             sessionRequest = startId
             if (Engine.state.value.running) {
@@ -350,7 +356,11 @@ class ProxyService : VpnService() {
                     session?.join()
                     if (startId != lastRequest) return@withLock
                     sessionRequest = startId
-                    session = scope.launch { runSession() }
+                    if (action == "attach" && !needsRootAttach(Engine.state.value, Engine.rootServiceActive)) {
+                        stopSelfResult(startId)
+                        return@withLock
+                    }
+                    session = scope.launch { runSession(action == "attach") }
                 }
             }
         }
@@ -359,8 +369,8 @@ class ProxyService : VpnService() {
 
     // Local and Android VPN sessions own a child, its sockets and callbacks.
     // A late callback can only address the old session, never the next one.
-    private suspend fun runSession() {
-        publish(Phase.STARTING)
+    private suspend fun runSession(attachOnly: Boolean) {
+        if (!attachOnly) publish(Phase.STARTING)
         var problem = "vault"
         var failure = false
         var files: SessionFiles? = null
@@ -375,9 +385,10 @@ class ProxyService : VpnService() {
             problem = "config"
             require(!profile.reviewRequired)
             require(profile.mode == "direct" || profile.nodes.isNotEmpty())
+            if (attachOnly && !profile.root) throw RecoveryNeeded()
             if (profile.root) {
                 problem = "guard"
-                val first = DetachedRoot.start(this, profile)
+                val first = if (attachOnly) DetachedRoot.attach(this) else DetachedRoot.start(this, profile)
                 publish(Phase.RUNNING, first = first, detached = true)
                 // Keep the Foreground Service alive while Root mode is active.
                 // Because `lyris client` runs as our app UID, stopping the FGS

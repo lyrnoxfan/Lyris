@@ -408,6 +408,56 @@ pub(super) fn owner(src: SocketAddr, dest: SocketAddr, udp: bool) -> Option<Owne
     found
 }
 
+pub(super) fn tcp_destination(sock: &tokio::net::TcpStream) -> io::Result<SocketAddr> {
+    let local = sock.local_addr()?;
+    if local.is_ipv4() && local.ip().is_loopback() {
+        return socket2::SockRef::from(sock)
+            .original_dst_v4()?
+            .as_socket()
+            .ok_or(io::ErrorKind::InvalidData.into());
+    }
+    Ok(local)
+}
+
+// The DNS core retires idle channels after one second. Never enqueue a
+// fresh query on a potentially retired channel. Each bounded request owns
+// its reply socket until the answer has been sent or the deadline expires.
+async fn dns_request(
+    opt: Arc<Options>,
+    src: SocketAddr,
+    dest: SocketAddr,
+    expected: Option<Owner>,
+    verify_uid: bool,
+    query: Vec<u8>,
+) -> Result<()> {
+    let mut stream = opt.connect().await?;
+    stream.write_u8(2).await?;
+    wire::send(
+        &mut stream,
+        &Origin {
+            dest,
+            uid: expected.map(|o| o.uid),
+            udp: true,
+        },
+    )
+    .await?;
+    wire::write(&mut stream, &query).await?;
+    let data = wire::read(&mut stream, 65507).await?;
+    if data.len() < 12
+        || data[..2] != query[..2]
+        || (verify_uid && lookup_owner(src, dest, true).await? != expected)
+    {
+        return Ok(());
+    }
+    let reply = socket(dest.is_ipv6(), Type::DGRAM)?;
+    reply.bind(&dest.into())?;
+    UdpSocket::from_std(reply.into())?
+        .send_to(&data, src)
+        .await?;
+    // A one-byte guard acknowledgement cannot be confused with a DNS query.
+    wire::write(&mut stream, &[1]).await
+}
+
 struct Binding {
     owner: Option<Owner>,
     tx: mpsc::Sender<Queued>,
@@ -489,6 +539,28 @@ pub(super) async fn udp_loop(
         } else {
             None
         };
+        if dest.port() == 53 {
+            if !(12..=4096).contains(&n)
+                || (verify_uid && current.is_none())
+                || !opt.accepts(current.map(|o| o.uid), 53)
+            {
+                continue;
+            }
+            let Ok(permit) = crate::client::flow_slot(&limit, &super::GUARD_DNS, 53) else {
+                continue;
+            };
+            let query = buf[..n].to_vec();
+            let opt = opt.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                timeout(
+                    SETUP * 2,
+                    dns_request(opt, src, dest, current, verify_uid, query),
+                )
+                .await?
+            });
+            continue;
+        }
         // Revalidate before dispatch. On socket reuse the first request belongs
         // to the new socket, never to an old worker that will silently drop it.
         if map

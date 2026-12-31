@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.3.19：Root IPv4 TCP 兼容路径、独立 UDP DNS 请求、只接回已有会话、HTTP/2 连接池按需后台扩容。手机实测待确认。
 - 0.3.18：修复 Android 14–17 Root 模式后台断网（`ProxyService` 在 Root 模式下保持前台服务并监听网络变化与套接字状态，避免 `app_uid` 切到后台被 `BpfNetMaps`/应用冻结阻断）、修复 TPROXY `OUTPUT` 链改为 `-A OUTPUT` 追加（防止 OEM `CONNMARK` 清除 fwmark）、启用 Android `NETLINK_SOCK_DIAG` 属主查询、接管 `netd` DoT 853 端口并放行 IPsec 500/4500、修复 `bpf2socks` 1 秒空闲 DNS 通道关闭竞态；新增自定义 DNS（UDP/TCP/DoT/DoH）经代理隧道转发（`via: "proxy"`，Android DNS 设置在非直连模式默认开启，彻底解决大陆填 Google/Cloudflare DNS 被墙导致 110/112 失败）；VPN `vpn.rs` 将 TUN 读写、`smoltcp` runner 与会话分发拆分为独立并发任务并增大 TCP 缓冲至 2 MiB，`web.rs` 增大 H2 帧至 256 KiB、批量消费接收帧并引入按需 4 连接 H2 池消除单 TCP 队头阻塞与高 RTT 单流瓶颈，开启 Release Thin LTO。`scripts/verify.sh`、`tests/vpn.py`（默认/H2/H3）及 Android 单元测试全量通过；真机实测仍待设备验证。
 - 0.3.17：HTTPS v2 接收数据直接交给应用，Root 自动 DNS 在全局代理未共享时启用短期 FakeIP，简化路由和诊断。
 - 0.3.14：验证显式 UDP DNS 静默时同地址 TCP 恢复，HTTP/3 测速和转发支持多个节点地址。

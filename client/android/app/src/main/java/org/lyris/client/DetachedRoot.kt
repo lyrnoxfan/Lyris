@@ -1,10 +1,8 @@
 package org.lyris.client
 
 import android.content.Context
-import android.net.ConnectivityManager
 import android.os.SystemClock
 import kotlinx.coroutines.*
-import android.os.FileObserver
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -119,68 +117,23 @@ internal object DetachedRoot {
         if (next != before) Engine.state.compareAndSet(before, next)
     }
 
-    suspend fun observe(ctx: Context, mode: Sampling, power: Boolean) = withContext(Dispatchers.IO) {
-        if (!Engine.state.value.detached) {
-            discover(ctx)
-        }
-        if (!Engine.state.value.detached) return@withContext
-        if (Engine.rootServiceActive) return@withContext
-        // Daemon survived a process restart without a live Foreground Service;
-        // re-attach ProxyService so Android 14-17 keeps our app UID network-exempt.
-        Engine.action(ctx, "start")
-        val native = Native(ctx)
-        val reader = StatusReader(native::control)
-        val networks = SessionNetworks(ctx.getSystemService(ConnectivityManager::class.java), this, true,
-            reset = { check(native.control("network").optBoolean("ok")) },
-            alert = {
-                if (Engine.state.value.detached) {
-                    Engine.log("vpn", true)
-                    Engine.action(ctx, "stop")
-                }
-            })
-        val removed = CompletableDeferred<Unit>()
-        val watcher = if (mode == Sampling.PAUSED) object : FileObserver(native.control.parentFile!!, FileObserver.DELETE or FileObserver.MOVED_FROM) {
-            override fun onEvent(event: Int, path: String?) {
-                if (path == native.control.name) removed.complete(Unit)
-            }
-        } else null
-        try {
-            networks.register()
-            watcher?.startWatching()
-            val interval = mode.delayMs(power)
-            var missed = 0
-            while (isActive && Engine.state.value.detached) {
-                val current = Engine.state.value
-                // On a non-statistics screen, revalidate once on resume, then wait
-                // for a socket removal event rather than running a polling loop.
-                val value = sample(reader, if (interval == null) Sampling.SUMMARY else mode, current.stats)
-                if (value != null) {
-                    missed = 0
-                    if (interval == null) {
-                        if (removed.isCompleted) return@withContext
-                        removed.await()
-                        continue
-                    }
-                    if (Engine.sampling.current == mode) {
-                        Engine.state.compareAndSet(current, current.copy(stats = value))
-                    }
-                } else if (++missed >= 3) {
-                    Engine.state.compareAndSet(current, EngineState(Phase.ERROR, problem = "recover"))
-                    Engine.log("recover", true)
-                    break
-                }
-                delay(interval ?: 400L)
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            Engine.log("network", true)
-        } finally {
-            watcher?.stopWatching()
-            networks.close()
+    // Reopening the UI must never start a new proxy or install a second
+    // network monitor. Only ProxyService observes a confirmed live core.
+    suspend fun observe(ctx: Context) = withContext(Dispatchers.IO) {
+        if (!Engine.state.value.detached) discover(ctx)
+        if (needsRootAttach(Engine.state.value, Engine.rootServiceActive)) {
+            Engine.action(ctx, "attach")
         }
     }
+
+    suspend fun attach(ctx: Context): Reading = lock.withLock {
+        sample(StatusReader(Native(ctx)::control), Sampling.SUMMARY) ?: throw RecoveryNeeded()
+    }
 }
+
+internal fun needsRootAttach(state: EngineState, monitoring: Boolean) =
+    state.detached && state.running && state.stats.transparent && !monitoring
+
 
 internal fun rootDiscovery(before: EngineState, reading: Reading?): EngineState = when {
     before.busy || before.problem == "recover" || before.running && !before.detached -> before

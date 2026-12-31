@@ -201,8 +201,14 @@ async fn tcp_loop(
 ) -> Result<()> {
     loop {
         let (sock, src) = listener.accept().await?;
-        let dest = sock.local_addr()?;
-        if dest.ip().is_loopback() {
+        let Ok(dest) = sockets::tcp_destination(&sock) else {
+            continue;
+        };
+        if dest.ip().is_loopback()
+            || dest.ip().is_unspecified()
+            || dest.ip().is_multicast()
+            || dest.port() == 0
+        {
             continue;
         }
         let Ok(permit) = crate::client::flow_slot(&limit, &GUARD_DNS, dest.port()) else {
@@ -310,7 +316,12 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
         (false, 53) => app.dns_tcp(Box::new(local)).await,
         (true, 53) => dns_datagrams(local, &app.dns, &app.stats).await,
         (false, _) => {
-            let (up, live) = timeout(SETUP * 2, app.tcp(t, "tproxy", origin.uid)).await??;
+            let result = timeout(SETUP * 2, app.tcp(t, "tproxy", origin.uid)).await;
+            if !matches!(result, Ok(Ok(_))) {
+                app.stats.root_tcp_failures.fetch_add(1, Relaxed);
+            }
+            let (up, live) = result??;
+            app.stats.root_tcp_opened.fetch_add(1, Relaxed);
             server::transfer(Box::new(local), up, &live).await
         }
         (true, _) => {
@@ -350,6 +361,10 @@ async fn dns_datagrams(
         tokio::select! {
             q = channel.recv_owned(&mut scratch, 4096), if pending.len() < 8 => {
                 let q = q?;
+                if q == [1] {
+                    stats.root_dns_sent.fetch_add(1, Relaxed);
+                    return Ok(());
+                }
                 if !(12..=4096).contains(&q.len()) { continue; }
                 stats.root_dns_queries.fetch_add(1, Relaxed);
                 pending.push(async move { timeout(SETUP * 2, dns.query_udp(&q)).await });

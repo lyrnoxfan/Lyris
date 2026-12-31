@@ -80,6 +80,10 @@ class SessionPolicyTest {
         assertEquals(off, rootDiscovery(off, Reading()))
         val live = rootDiscovery(off, active)
         assertTrue(live.running && live.detached)
+        assertTrue(needsRootAttach(live, false))
+        assertFalse(needsRootAttach(live, true))
+        assertFalse(needsRootAttach(live.copy(phase = Phase.STOPPING), false))
+        assertFalse(needsRootAttach(live.copy(stats = Reading()), false))
         assertEquals("recover", rootDiscovery(live, null).problem)
         for (phase in listOf(Phase.STARTING, Phase.STOPPING, Phase.RUNNING)) {
             val old = EngineState(phase)

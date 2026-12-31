@@ -338,11 +338,7 @@ impl Session {
         }
         match self.sender.clone() {
             Sender::H2(s) => {
-                let mut sender = s.ready().await?;
-                let (resp, tx) =
-                    sender.send_request(builder.version(http::Version::HTTP_2).body(())?, false)?;
-                let resp = resp.await?;
-                ensure!(resp.status() == 200, "HTTP request refused");
+                // Count in-flight opens, including the wait for response headers.
                 let guard = if track {
                     self.active
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -350,6 +346,11 @@ impl Session {
                 } else {
                     None
                 };
+                let mut sender = s.ready().await?;
+                let (resp, tx) =
+                    sender.send_request(builder.version(http::Version::HTTP_2).body(())?, false)?;
+                let resp = resp.await?;
+                ensure!(resp.status() == 200, "HTTP request refused");
                 Ok(h2_body(tx, resp.into_body(), guard))
             }
             Sender::H3(mut sender) => {
@@ -482,11 +483,11 @@ const H2_POOL_MAX: usize = 4;
 #[derive(Default)]
 pub struct Pool {
     state: Mutex<PoolState>,
-    pending_h2: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Default)]
 struct PoolState {
+    expanding: tokio::task::JoinSet<Result<Arc<Session>>>,
     sessions: Vec<Arc<Session>>,
     next: usize,
     retry_h3: Option<tokio::time::Instant>,
@@ -555,7 +556,9 @@ impl Pool {
         if auth.read_u8().await? != 2 {
             bail!("device denied")
         }
-        auth.shutdown().await?;
+        // The authenticated acknowledgement is final. The peer may already
+        // have closed this control stream before our TLS close_notify.
+        let _ = auth.shutdown().await;
         Ok((Arc::new(session), fell_back))
     }
     fn pick(cache: &mut PoolState) -> Arc<Session> {
@@ -581,39 +584,43 @@ impl Pool {
     ) -> Result<Arc<Session>> {
         use std::sync::atomic::Ordering::Relaxed;
         let mut cache = self.state.lock().await;
+        // Only this generation owns these handshakes. Clearing the pool
+        // cancels unfinished jobs and drops their unpublished sessions.
+        while let Some(done) = cache.expanding.try_join_next() {
+            if let Ok(Ok(session)) = done {
+                cache.sessions.push(session);
+            }
+        }
         cache.sessions.retain(|s| !s.task.is_finished());
         let want_h2 = cache.use_h2(&node.transport);
-        let pending = self.pending_h2.load(Relaxed);
-        let should_dial_h2 = want_h2
-            && (cache.sessions.is_empty()
-                || (scale
-                    && cache.sessions.len() + pending < H2_POOL_MAX
-                    && cache.sessions.iter().all(|s| s.active.load(Relaxed) > 0)));
-        if !cache.sessions.is_empty() && !should_dial_h2 {
-            return Ok(Self::pick(&mut cache));
-        }
-        if !want_h2 {
-            // Keep single-connection H3/auto handshake serialized under the lock.
-            let (session, fell_back) = Self::establish(node, settings, tls, false).await?;
+        if cache.sessions.is_empty() {
+            cache.expanding = tokio::task::JoinSet::new();
+            // Serialize the first handshake. No active connection means a
+            // burst of cold flows must not all bypass the pool size limit.
+            let (session, fell_back) = Self::establish(node, settings, tls, want_h2).await?;
             if fell_back {
                 cache.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
             }
             cache.sessions.push(session.clone());
             return Ok(session);
         }
-        if cache.sessions.len() + pending >= H2_POOL_MAX && !cache.sessions.is_empty() {
-            return Ok(Self::pick(&mut cache));
+        // A request with a healthy authenticated connection should not
+        // wait for another TCP, TLS and device handshake. Grow the pool for
+        // subsequent streams without replaying any application request.
+        if want_h2
+            && scale
+            && cache.sessions.len() + cache.expanding.len() < H2_POOL_MAX
+            && cache.sessions.iter().all(|s| s.active.load(Relaxed) > 0)
+        {
+            let node = node.clone();
+            let settings = settings.clone();
+            cache.expanding.spawn(async move {
+                let (session, _) =
+                    timeout(SETUP, Self::establish(&node, &settings, tls, true)).await??;
+                Ok(session)
+            });
         }
-        self.pending_h2.fetch_add(1, Relaxed);
-        let _pending_guard = ActiveGuard(self.pending_h2.clone());
-        drop(cache);
-        let (session, _) = Self::establish(node, settings, tls, true).await?;
-        let mut cache = self.state.lock().await;
-        cache.sessions.retain(|s| !s.task.is_finished());
-        if cache.sessions.len() < H2_POOL_MAX {
-            cache.sessions.push(session.clone());
-        }
-        Ok(session)
+        Ok(Self::pick(&mut cache))
     }
     pub async fn probe(
         &self,

@@ -1,6 +1,6 @@
 # Lyris Android
 
-## 0.3.18
+## 0.3.19
 
 [查看 Root 设置](../../docs/screens/main/settings-root.png)。首次安装默认 VPN，升级沿用已保存的模式。HTTPS 入口使用 [专用链接与 H2/H3 选择](../../docs/https.md)。Root 模式在设置里选择驱动。TPROXY 可单独开启 Wi-Fi、USB、蓝牙或以太网共享，默认全部关闭。先在系统里开启共享，再启动 Lyris。只接受系统报告为正在共享的下游，选择后若没有可用接口则启动失败。共享设备可能使用你的节点，请仅限可信网络。下游变化后检查状态，必要时重新启动。手机本地服务、DHCP 和链路本地地址不接管。
 
@@ -19,6 +19,8 @@ Fresh installs default to VPN. TPROXY can opt into already active and trusted te
 打开「节点 → 编辑 → 传输方式」，选 TCP、UDP · QUIC 或自动，保存到该节点。自动模式先尝试 QUIC，路径超时才回退 TCP。TCP 模式也能转发应用的 UDP 数据报。通过链路连接时，第一跳使用入口节点选择，后续每一跳使用 TLS/TCP。TLS 验证名称要与证书匹配，不能随意填第三方站点。
 
 节点卡片的「建连」包含节点解析、隧道建立、出口连接及 Cloudflare TLS 握手。「HTTPS」为同一 TLS 连接上的 204 请求延迟中位数。两项分开计时。HTTPS ×N 表示成功的 204 请求次数，多次成功时显示最小到最大耗时。
+
+Root TPROXY 在未启用共享和 UID 过滤且内核支持时，用 IPv4 REDIRECT 接收已标记的 TCP 连接。其他流量继续使用原来的 TPROXY 策略。UDP DNS 的“已发出”表示守护进程成功调用系统发包接口，无法证明请求应用已接收。TCP 出站计数不包括 53 端口。强行停止、系统冻结、更新或重启手机仍可能中断代理。
 
 Root 全局代理在未开启共享、DNS 设为自动时，先为应用分配短期临时地址（FakeIP，TTL 5 秒），连接时由出口节点解析原域名。域名节点本身仍需能被引导解析。若应用不接受临时地址或使用严格 DNSSEC，进入「路由 → 域名解析」选择「代理」，关闭 FakeIP 并保存。切换后部分应用可能仍缓存旧地址，需要重新建立连接。
 
@@ -44,7 +46,7 @@ Root 模式切换节点、规则、DNS 和性能预设时优先热更新，已�
 5. 在“路由”选择全局代理、规则、大陆直连或全局直连。大陆直连使用 APK 随附的独立离线规则，默认 DNS 经代理。分流模式下展开“自定义规则”可添加例外。全局模式下从“高级设置”进入规则列表。大陆直连优先应用这些例外，规则分流按顺序匹配，两种全局模式均暂停例外。点按常用的单条件规则可编辑，也可上下排序，删除前会要求确认。组合条件和端口范围保留在 JSON 中。编辑规则保留当前模式。高级 JSON 可配置 SOCKS5、HTTP CONNECT 出站及自定义 DNS 分流。选择系统、代理、DoH 或 DoT 时注意检查解析路径，使用加密 DNS 时按界面填写引导 IP。自定义 DNS 覆盖默认选择。路由诊断可离线匹配或显式发起解析。
 6. 默认本地代理模式在 `127.0.0.1:1080` 提供 HTTP、SOCKS5 混合入口，DNS 在 `127.0.0.1:1053`。设备上的其他应用也可能访问这些端口。本地模式不会修改系统代理。Android 17 连接局域网节点可能需要在设置中授权。先在本地模式确认节点正常。
 7. 停止会话后可以在“设置 → 接管方式”切换。VPN 首次启动时通过系统授权，使用双栈 TUN，系统撤销授权会停止会话。VPN 和本地模式使用 Android 前台服务，支持从通知停止。VPN 与 Root 互斥，均关闭额外的本地代理和 DNS 端口。私人 DNS 或应用自带 DoH 可能绕过普通端口 53 解析。
-8. 启用 Root 前保存下方恢复脚本，关闭其他 VPN，确认 KernelSU 允许授权。Root 经 TPROXY 接管本机流量，可按需绕过局域网。启动时短暂使用前台服务，独立守护进程报告就绪后结束服务。退出界面不会停止它。再次打开应用或快捷设置磁贴可通过私有控制套接字发现会话并停止。Root 接管不依赖 VpnService。厂商对进程的限制仍可能终止守护进程。
+8. 启用 Root 前保存下方恢复脚本，关闭其他 VPN，确认 KernelSU 允许授权。Root 经 TPROXY 接管本机流量，可按需绕过局域网。内核按规则接管，独立 Root 守护进程管理规则和套接字，使用应用 UID 的 Rust 核心处理 DNS、加密与转发。前台服务保留通知和网络监听。退出界面不会主动停止代理。再次打开应用或快捷设置磁贴可通过私有控制套接字发现会话并停止。Root 接管不依赖 VpnService。厂商对进程的限制仍可能终止守护进程。
 9. 网络配置保存前会执行原生校验。运行中的网络配置变更会重启会话并中断已有连接。只调整分组、保存备用链、重命名链路、在全局模式编辑暂停的规则、切换主题、语言和开机选项都不会重启会话。开机启动默认关闭，取决于系统是否允许解锁后启动服务，无法代替 VPN 或 Root 授权。受限旧配置须手动确认迁移到本地模式，关闭系统接管和开机启动，含已停用条件的旧规则列表会清空。
 
 ## 安全与恢复
@@ -78,7 +80,7 @@ Long-press the entry node, select the next nodes in order and tap the chain icon
 
 Routing has global proxy, rule, mainland direct and global direct modes. Mainland direct uses the separately licensed offline rules bundled with the app, with proxy DNS by default. Expand Custom rules to add exceptions. They take precedence over mainland classification and are paused in both global modes. Tap a simple condition to edit it in place. Use JSON for compound conditions and port ranges. Removal needs confirmation. Saving preserves the selected mode. DNS Auto follows the mode. Root global proxy without sharing uses temporary addresses (FakeIP, TTL 5 seconds) and resolves the original hostname at the exit. Select Proxy DNS with FakeIP off for real addresses. Advanced contains other outbounds and the inactive rule list in global modes. You can also set a system resolver, proxy DNS, DoH, DoT or a custom resolver rule set. Custom DNS overrides automatic selection. Supply bootstrap addresses for encrypted DNS as prompted. The diagnostics page can test a route offline or explicitly send a query. Applications with built-in DoH and Android Private DNS may bypass ordinary port 53 resolution.
 
-Try local mode first. It listens on loopback port 1080 for HTTP and SOCKS5 and port 1053 for DNS by default. Other apps on this device can reach those ports. Grant local network access if an Android 17 LAN node requires it. Stop before switching modes. The two device-wide modes close the local listeners. VPN needs explicit Android consent and a running foreground service. Android can revoke its dual-stack tunnel. Local mode also uses a foreground service. For Root, keep a recovery script handy, disconnect other VPNs and enable KernelSU access. The foreground service exits after the independent TPROXY daemon is ready. Closing the UI leaves the daemon running. Reopen the app or the Quick Settings tile to rediscover the session through its private socket and stop it. OEM restrictions may still kill it. Root interception does not rely on VpnService.
+Try local mode first. It listens on loopback port 1080 for HTTP and SOCKS5 and port 1053 for DNS by default. Other apps on this device can reach those ports. Grant local network access if an Android 17 LAN node requires it. Stop before switching modes. The two device-wide modes close the local listeners. VPN needs explicit Android consent and a running foreground service. Android can revoke its dual-stack tunnel. Local mode also uses a foreground service. For Root, keep a recovery script handy, disconnect other VPNs and enable KernelSU access. A separate Root daemon owns the rules and sockets. The app-UID Rust process handles DNS, encryption and forwarding. The foreground service monitors network changes and exposes the Stop action. Closing the UI leaves the daemon running. Reopen the app or the Quick Settings tile to rediscover the session through its private socket and stop it. OEM restrictions may still kill it. Root interception does not rely on VpnService.
 
 Changing the active network configuration restarts the session and closes existing connections. Group changes, inactive chain edits, chain renames and paused rule edits leave the session running. Boot startup is opt-in, subject to Android restrictions and existing grants. Profiles with retired interception restrictions require explicit migration to local mode. The migration leaves interception and boot startup off and removes any rule list containing retired conditions.
 

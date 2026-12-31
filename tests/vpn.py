@@ -223,6 +223,10 @@ def run(tmp, stack):
             server = launch(folder, "server", "server.json")
             stack.callback(stop, server)
             wait(server, int(node["addr"].split(":")[-1]))
+    if client_binary := os.getenv("LYRIS_VPN_CLIENT_BIN"):
+        # Keep the running server at LYRIS_BIN for mixed-version tests.
+        import e2e
+        e2e.BIN = str(Path(client_binary).resolve())
     if os.getenv("LYRIS_VPN_H3_FALLBACK") == "1":
         assert node["transport"] in ("h3", "https")
         sp = int(node["addr"].rsplit(":", 1)[1])
@@ -268,6 +272,7 @@ def run(tmp, stack):
             "nodes": [node],
             **({"max_connections": 1} if pressure else {}),
             "mode": "rules",
+            "preset": os.getenv("LYRIS_VPN_PRESET", "auto"),
             "dns": dns_config,
         },
     )
@@ -391,6 +396,18 @@ def run(tmp, stack):
         import statistics
 
         fake = resolve("10.77.0.1", False)
+        if os.getenv("LYRIS_VPN_OVERLAP") == "1":
+            # Time a second flow with the first flow still in use.
+            with socket.create_connection((fake, stream), timeout=15) as busy:
+                busy.sendall(b"a")
+                assert busy.recv(1) == b"a"
+                started = time.perf_counter()
+                with socket.create_connection((fake, stream), timeout=15) as second:
+                    second.sendall(b"b")
+                    assert second.recv(1) == b"b"
+                    print("Overlap ms", round((time.perf_counter() - started) * 1000, 2), flush=True)
+                busy.sendall(b"c")
+                assert busy.recv(1) == b"c"
         first, rates = [], []
         mib = int(os.getenv("LYRIS_VPN_BENCH_MIB", "2"))
         assert 1 <= mib <= 64

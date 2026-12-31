@@ -33,6 +33,9 @@ struct Plan {
     // Old journals must regenerate the original unconditional UID 0 exemption.
     #[serde(default)]
     capture_root_dns: bool,
+    // Only new journals may own an IPv4 nat OUTPUT rule.
+    #[serde(default)]
+    redirect_tcp: bool,
 }
 pub(super) struct Lease {
     _lock: File,
@@ -466,8 +469,13 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
         include: opt.include.clone(),
         exclude: opt.exclude.clone(),
         lan: opt.lan,
-        downstream,
         bpf: opt.bpf2socks,
+        redirect_tcp: !opt.bpf2socks
+            && downstream.is_empty()
+            && opt.include.is_empty()
+            && opt.exclude.is_empty()
+            && tool(xt(false), "-w 2 -t nat -S OUTPUT").is_ok(),
+        downstream,
         capture_root_dns: !opt.bpf2socks && opt.include.is_empty() && opt.exclude.is_empty(),
     };
     let temp = root().join(format!("{}.tmp", p.tag));
@@ -600,6 +608,16 @@ impl Plan {
                 self.priority, self.table
             ),
         ]
+    }
+    // Match only packets already selected by our mangle OUTPUT policy.
+    // REDIRECT uses conntrack for the reverse path, avoiding transparent
+    // TCP replies with a non-local source on Android. Leave UDP untouched.
+    fn redirect(&self, op: &str) -> String {
+        let mark = self.mark;
+        format!(
+            "-w 2 -t nat {op} OUTPUT -p tcp -m mark --mark {mark:#x}/{mark:#x} -m comment --comment LYR_R{:08x} -j REDIRECT --to-ports {}",
+            self.tag, self.v4
+        )
     }
     fn hooks(&self) -> Vec<String> {
         let (out, pre) = self.chains();
@@ -755,6 +773,11 @@ pub(super) fn apply(l: &Lease) -> Result<()> {
         );
         super::daemon::stage(b'A')?;
     }
+    if p.redirect_tcp {
+        // Some kernels have nat but lack xt_REDIRECT or xt_comment.
+        // The original TPROXY listener remains active for those devices.
+        let _ = tool(xt(false), &p.redirect("-A"));
+    }
     // Insert PREROUTING at head so redirected loopback traffic enters TPROXY
     // immediately, but append OUTPUT at tail so Android/OEM CONNMARK or QoS
     // rules in mangle OUTPUT cannot overwrite Lyris's fwmark bit afterward.
@@ -842,6 +865,14 @@ fn remove(uid: u32) -> Result<()> {
         });
         failed |= rules().map_or(true, |s| p.policy_present(&s));
         failed |= routes().map_or(true, |s| p.route_present(&s));
+    }
+    if p.redirect_tcp {
+        let tag = format!("LYR_R{:08x}", p.tag);
+        let inventory = || tool(xt(false), "-w 2 -t nat -S OUTPUT");
+        if inventory().is_ok_and(|s| s.contains(&tag)) {
+            let _ = tool(xt(false), &p.redirect("-D"));
+        }
+        failed |= inventory().map_or(true, |s| s.contains(&tag));
     }
     ensure!(!failed, "cleanup incomplete, journal retained");
     fs::remove_file(path(uid))?;
@@ -1013,6 +1044,7 @@ mod tests {
                 != fs::read_link("/proc/self/ns/net")?,
             "refuse host network namespace"
         );
+        let nat = tool(xt(false), "-w 2 -t nat -S OUTPUT").ok();
         let snapshot = tool(xt(false), "-w 2 -t mangle -S")?;
         let opts = Options {
             uid: 10123,
@@ -1047,6 +1079,9 @@ mod tests {
             lease.plan.v6 = Some(tcp6.local_addr()?.port());
         }
         lease.plan.uid = 0;
+        if std::env::var_os("LYRIS_TEST_TPROXY_ONLY").is_some() {
+            lease.plan.redirect_tcp = false;
+        }
         crate::identity::private(&path(0), &lease.plan)?;
         apply(&lease)?;
         let mark = lease.plan.mark;
@@ -1059,7 +1094,11 @@ mod tests {
             let mut c = src.connect(to).await?;
             c.write_all(b"TCP").await?;
             let (mut accepted, _) = listener.accept().await?;
-            assert_eq!(accepted.local_addr()?, to);
+            if lease.plan.redirect_tcp && tool(xt(false), &lease.plan.redirect("-C")).is_ok() {
+                assert!(accepted.local_addr()?.ip().is_loopback());
+                eprintln!("IPv4 TCP REDIRECT matched");
+            }
+            assert_eq!(sockets::tcp_destination(&accepted)?, to);
             let mut data = [0; 3];
             accepted.read_exact(&mut data).await?;
             assert_eq!(&data, b"TCP");
@@ -1152,6 +1191,28 @@ mod tests {
                 assert_eq!(buffer[7], 1);
                 assert_eq!(&buffer[n - 4..n], &answer[answer.len() - 4..]);
             }
+            // A connected resolver can keep using a single source port
+            // across the old one-second retirement boundary.
+            let connected = tokio::net::UdpSocket::bind("192.0.2.1:0").await?;
+            socket2::SockRef::from(&connected).set_mark(mark)?;
+            connected.connect(dns).await?;
+            for id in 10..12 {
+                let mut question = *query;
+                question[1] = id;
+                connected.send(&question).await?;
+                let size = connected.recv(&mut buffer).await?;
+                assert_eq!(&buffer[..2], &question[..2]);
+                assert_eq!(&buffer[2..size], &answer[2..]);
+                if id == 10 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            timeout(Duration::from_secs(1), async {
+                while app.stats.snapshot()["root_dns_sent"].as_u64().unwrap() < 5 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
             // Reusing the same source port with a new socket (even the same
             // UID) must create a fresh binding before the very first query.
             let source = out.local_addr()?;
@@ -1214,6 +1275,9 @@ mod tests {
         cleanup(&lease)?;
         cleanup(&lease)?;
         assert_eq!(snapshot, tool(xt(false), "-w 2 -t mangle -S")?);
+        if let Some(original) = nat {
+            assert_eq!(original, tool(xt(false), "-w 2 -t nat -S OUTPUT")?);
+        }
         if let Some(initial) = snapshot6 {
             assert_eq!(initial, tool(xt(true), "-w 2 -t mangle -S")?);
         }
@@ -1243,6 +1307,7 @@ mod tests {
             downstream: vec![],
             bpf: false,
             capture_root_dns: false,
+            redirect_tcp: false,
         };
         assert!(plan.valid());
         assert!(plan.policy_present("9060: from all fwmark 0x2000000/0x2000000 lookup 28400"));

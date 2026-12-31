@@ -127,8 +127,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    internal fun observeRoot(mode: Sampling, power: Boolean) =
-        viewModelScope.launch { DetachedRoot.observe(ctx, mode, power) }
+    internal fun observeRoot() =
+        viewModelScope.launch { DetachedRoot.observe(ctx) }
 
     fun message(zh: String, en: String) {
         notices.trySend(if (config.value?.isChinese() == true) zh else en)

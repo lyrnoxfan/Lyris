@@ -98,7 +98,7 @@ private fun duration(s: Long) =
     LifecycleResumeEffect(mode, state.detached, p.preset) {
         val token = Any()
         Engine.observe(token, mode)
-        val observer = model.observeRoot(mode, p.preset == "power")
+        val observer = model.observeRoot()
         onPauseOrDispose {
             observer.cancel()
             Engine.observe(token, Sampling.PAUSED)
