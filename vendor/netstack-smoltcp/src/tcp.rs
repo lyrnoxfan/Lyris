@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -11,7 +11,7 @@ use std::{
 
 use futures::Stream;
 use smoltcp::{
-    iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
+    iface::{Config as InterfaceConfig, Interface, SocketSet},
     phy::Device,
     socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState},
     storage::RingBuffer,
@@ -23,7 +23,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{
         mpsc::{unbounded_channel, Receiver, Sender, UnboundedReceiver, UnboundedSender},
-        Notify,
+        Notify, OwnedSemaphorePermit, Semaphore,
     },
 };
 use tracing::{error, trace};
@@ -49,6 +49,8 @@ struct TcpSocketControl {
     recv_waker: Option<Waker>,
     recv_state: TcpSocketState,
     send_state: TcpSocketState,
+    // Both the protocol socket and the application stream hold this control.
+    _slot: Option<OwnedSemaphorePermit>,
 }
 
 impl TcpSocketControl {
@@ -68,10 +70,12 @@ impl TcpSocketControl {
 struct TcpSocketCreation {
     control: SharedControl,
     socket: TcpSocket<'static>,
+    endpoints: Endpoints,
 }
 
 type SharedNotify = Arc<Notify>;
 type SharedControl = Arc<SpinMutex<TcpSocketControl>>;
+type Endpoints = (SocketAddr, SocketAddr);
 
 struct TcpListenerRunner;
 
@@ -85,16 +89,19 @@ impl TcpListenerRunner {
         iface_ingress_len: Arc<AtomicUsize>,
         tcp_rx: Receiver<AnyIpPktFrame>,
         stream_tx: UnboundedSender<TcpStream>,
-        sockets: HashMap<SocketHandle, SharedControl>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
+        slots: Option<Arc<Semaphore>>,
     ) -> Runner {
         Runner::new(async move {
             let notify = Arc::new(Notify::new());
+            // Both arms are polled by this runner. The index covers sockets
+            // already queued for insertion as well as those in the SocketSet.
+            let endpoints = SpinMutex::new(HashSet::new());
             let (socket_tx, socket_rx) = unbounded_channel::<TcpSocketCreation>();
             let res = tokio::select! {
-                v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), iface_ingress_len, tcp_rx, stream_tx, socket_tx, tcp_recv_buffer_size, tcp_send_buffer_size) => v,
-                v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, sockets, socket_rx) => v,
+                v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), iface_ingress_len, tcp_rx, stream_tx, socket_tx, tcp_recv_buffer_size, tcp_send_buffer_size, slots, &endpoints) => v,
+                v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, socket_rx, &endpoints) => v,
             };
             res?;
             trace!("VirtDevice::poll thread exited");
@@ -113,6 +120,8 @@ impl TcpListenerRunner {
         socket_tx: UnboundedSender<TcpSocketCreation>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
+        slots: Option<Arc<Semaphore>>,
+        endpoints: &SpinMutex<HashSet<Endpoints>>,
     ) -> std::io::Result<()> {
         // Lyris patch: bound how much this arm runs without yielding so the
         // sibling `handle_socket` arm in the outer `tokio::select!` cannot be
@@ -179,8 +188,18 @@ impl TcpListenerRunner {
             let src_addr = SocketAddr::new(src_ip, src_port);
             let dst_addr = SocketAddr::new(dst_ip, dst_port);
 
-            // TCP first handshake packet, create a new Connection
-            if packet.syn() && !packet.ack() {
+            // Retransmissions still reach smoltcp, but must not allocate a
+            // second listener or deliver a second connection to the caller.
+            let flow = (src_addr, dst_addr);
+            let admission = if packet.syn() && !packet.ack() && !endpoints.lock().contains(&flow) {
+                match slots.as_ref() {
+                    Some(limit) => limit.clone().try_acquire_owned().ok().map(Some),
+                    None => Some(None),
+                }
+            } else {
+                None
+            };
+            if let Some(slot) = admission {
                 let mut socket = TcpSocket::new(
                     TcpSocketBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
                     TcpSocketBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
@@ -198,20 +217,26 @@ impl TcpListenerRunner {
                     error!("listen error: {:?}", err);
                     continue;
                 }
+                endpoints.lock().insert(flow);
 
                 trace!("created TCP connection for {} <-> {}", src_addr, dst_addr);
 
                 let control = Arc::new(SpinMutex::new(TcpSocketControl {
+                    _slot: slot,
                     // Lyris patch: cap duplicate relay rings at 256 KiB (min
                     // 64 KiB) instead of duplicating full tcp_*_buffer_size.
                     send_buffer: RingBuffer::new(vec![
                         0u8;
-                        TcpSocketControl::ring_capacity(tcp_send_buffer_size)
+                        TcpSocketControl::ring_capacity(
+                            tcp_send_buffer_size
+                        )
                     ]),
                     send_waker: None,
                     recv_buffer: RingBuffer::new(vec![
                         0u8;
-                        TcpSocketControl::ring_capacity(tcp_recv_buffer_size)
+                        TcpSocketControl::ring_capacity(
+                            tcp_recv_buffer_size
+                        )
                     ]),
                     recv_waker: None,
                     recv_state: TcpSocketState::Normal,
@@ -227,7 +252,11 @@ impl TcpListenerRunner {
                     })
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
                 socket_tx
-                    .send(TcpSocketCreation { control, socket })
+                    .send(TcpSocketCreation {
+                        control,
+                        socket,
+                        endpoints: flow,
+                    })
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
             }
 
@@ -247,14 +276,20 @@ impl TcpListenerRunner {
         mut device: VirtualDevice,
         mut iface: Interface,
         iface_ingress_tx_avail: Arc<AtomicBool>,
-        mut sockets: HashMap<SocketHandle, SharedControl>,
         mut socket_rx: UnboundedReceiver<TcpSocketCreation>,
+        endpoints: &SpinMutex<HashSet<Endpoints>>,
     ) -> std::io::Result<()> {
         let mut socket_set = SocketSet::new(vec![]);
+        let mut sockets = HashMap::new();
         loop {
-            while let Ok(TcpSocketCreation { control, socket }) = socket_rx.try_recv() {
+            while let Ok(TcpSocketCreation {
+                control,
+                socket,
+                endpoints: flow,
+            }) = socket_rx.try_recv()
+            {
                 let handle = socket_set.add(socket);
-                sockets.insert(handle, control);
+                sockets.insert(handle, (control, flow));
             }
 
             let before_poll = Instant::now();
@@ -269,7 +304,7 @@ impl TcpListenerRunner {
             // Check all the sockets' status
             let mut sockets_to_remove = Vec::new();
 
-            for (socket_handle, control) in sockets.iter() {
+            for (socket_handle, (control, _)) in sockets.iter() {
                 let socket_handle = *socket_handle;
                 let socket = socket_set.get_mut::<TcpSocket>(socket_handle);
                 let mut control = control.lock();
@@ -407,8 +442,10 @@ impl TcpListenerRunner {
             }
 
             for socket_handle in sockets_to_remove {
-                sockets.remove(&socket_handle);
                 socket_set.remove(socket_handle);
+                if let Some((_, flow)) = sockets.remove(&socket_handle) {
+                    endpoints.lock().remove(&flow);
+                }
             }
 
             // Ensure every loop iteration yields to the runtime. When egress
@@ -453,7 +490,14 @@ impl TcpListener {
         mtu: usize,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
+        socket_limit: Option<usize>,
     ) -> std::io::Result<(Runner, Self)> {
+        if socket_limit.is_some_and(|limit| limit == 0 || limit > Semaphore::MAX_PERMITS) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid TCP socket limit",
+            ));
+        }
         let (mut device, iface_ingress_tx, iface_ingress_tx_avail, iface_ingress_len) =
             VirtualDevice::new(stack_tx, mtu);
         let iface = Self::create_interface(&mut device)?;
@@ -468,9 +512,9 @@ impl TcpListener {
             iface_ingress_len,
             tcp_rx,
             stream_tx,
-            HashMap::new(),
             tcp_recv_buffer_size,
             tcp_send_buffer_size,
+            socket_limit.map(|limit| Arc::new(Semaphore::new(limit))),
         );
 
         Ok((runner, Self { stream_rx }))
@@ -688,18 +732,13 @@ mod tests {
     fn test_stream(send_cap: u32, recv_cap: u32) -> (TcpStream, SharedControl, SharedNotify) {
         let notify = Arc::new(Notify::new());
         let control = Arc::new(SpinMutex::new(TcpSocketControl {
-            send_buffer: RingBuffer::new(vec![
-                0u8;
-                TcpSocketControl::ring_capacity(send_cap)
-            ]),
+            send_buffer: RingBuffer::new(vec![0u8; TcpSocketControl::ring_capacity(send_cap)]),
             send_waker: None,
-            recv_buffer: RingBuffer::new(vec![
-                0u8;
-                TcpSocketControl::ring_capacity(recv_cap)
-            ]),
+            recv_buffer: RingBuffer::new(vec![0u8; TcpSocketControl::ring_capacity(recv_cap)]),
             recv_waker: None,
             recv_state: TcpSocketState::Normal,
             send_state: TcpSocketState::Normal,
+            _slot: None,
         }));
         let stream = TcpStream {
             src_addr: "127.0.0.1:1234".parse().unwrap(),
@@ -740,7 +779,10 @@ mod tests {
 
         let mut big_buf = vec![0u8; 512 * 1024];
         let mut read_buf = ReadBuf::new(&mut big_buf);
-        assert!(matches!(Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf), Poll::Ready(Ok(()))));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf),
+            Poll::Ready(Ok(()))
+        ));
         assert_eq!(read_buf.filled().len(), 64 * 1024);
 
         // Remaining bytes come out on subsequent reads, preserving stream data.
@@ -792,7 +834,10 @@ mod tests {
                 w.wake();
             }
         }
-        assert!(counter.0.load(Ordering::SeqCst) >= 1, "send_waker must be woken");
+        assert!(
+            counter.0.load(Ordering::SeqCst) >= 1,
+            "send_waker must be woken"
+        );
         assert!(matches!(
             Pin::new(&mut stream).poll_shutdown(&mut cx),
             Poll::Ready(Ok(()))

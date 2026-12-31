@@ -1,3 +1,9 @@
+# 0.3.25
+
+- 服务端分别限制 TCP 与 UDP/DNS 数据流，UDP 关联用尽全局配额时仍能建立 TCP 流。每类均以 `max_connections` 为上限，底层传输连接仍使用原有合计上限。
+- Root 仍只使用 bpf2socks。在 BPF probe 期间保留桥接端口，缩短预检与绑定之间的竞争窗口；netlink 监听遇到错误后退避重建，并按默认出口接口识别 link flap。
+- VPN 在分配 TCP 缓冲前限制本地协议栈的驻留 socket 数量。半开、关闭中的连接也计入 128 条上限；超额 SYN 由 smoltcp 按无监听 socket 的规则处理。这个本机并发上限与公网连接速率不是同一个指标。
+
 # 0.3.24
 
 - Root/bpf2socks 可靠性热修复：补回旧版 TPROXY/Root TUN journal 的精确清理路径，升级时先清理残留链、策略路由、REDIRECT 规则和旧 TUN 接口，再启动 bpf2socks；紧急恢复在没有 journal 时也会扫描并清理带有 Lyris 标记的孤儿链/规则。

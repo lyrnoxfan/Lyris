@@ -94,6 +94,9 @@ pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
         // per-connection memory (1.5 MiB instead of 10 MiB).
         .tcp_recv_buffer_size(512 * 1024)
         .tcp_send_buffer_size(512 * 1024)
+        // Bound TUN TCP buffers independently of application flow permits,
+        // which are acquired after socket creation and released before close.
+        .tcp_socket_limit(128)
         .stack_buffer_size(2048)
         .tcp_buffer_size(1024)
         .udp_buffer_size(1024)
@@ -387,6 +390,147 @@ mod tun_throughput_bench {
         out[10..12].copy_from_slice(&ip_sum.to_be_bytes());
         out[20..].copy_from_slice(&tcp);
         out
+    }
+
+    #[tokio::test]
+    async fn tun_tcp_admission_limits_half_open_sockets() -> Result<()> {
+        use std::time::Duration;
+
+        let (mut stack, runner, _, listener) = StackBuilder::default()
+            .enable_tcp(true)
+            .tcp_socket_limit(1)
+            .mtu(MTU)
+            .build()?;
+        let mut listener = listener.context("missing TCP listener")?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(runner.context("missing TCP runner")?);
+        let packet = |port| {
+            segment(
+                [10, 77, 0, 2],
+                [192, 0, 2, 1],
+                port,
+                443,
+                1000,
+                0,
+                0x02,
+                65535,
+                true,
+                &[],
+            )
+        };
+        stack.send(packet(45678)).await?;
+        let (stream, src, _) = timeout(Duration::from_secs(3), listener.next())
+            .await?
+            .context("first SYN was not admitted")?;
+        assert_eq!(src.port(), 45678);
+        let syn_ack = timeout(Duration::from_secs(3), stack.next())
+            .await?
+            .context("missing SYN-ACK")??;
+        let ihl = usize::from(syn_ack[0] & 0x0f) * 4;
+        let server_seq = u32::from_be_bytes(syn_ack[ihl + 4..ihl + 8].try_into()?);
+        // A protocol socket counts even before the peer completes its handshake.
+        stack.send(packet(45679)).await?;
+        assert!(
+            timeout(Duration::from_millis(100), listener.next())
+                .await
+                .is_err()
+        );
+        // Reset the first half-open socket; its slot stays occupied until
+        // smoltcp publishes Closed and removes its SocketSet entry.
+        stack
+            .send(segment(
+                [10, 77, 0, 2],
+                [192, 0, 2, 1],
+                45678,
+                443,
+                1001,
+                server_seq.wrapping_add(1),
+                0x14,
+                65535,
+                false,
+                &[],
+            ))
+            .await?;
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stack.send(packet(45679)).await?;
+        let (reused, reused_src, _) = timeout(Duration::from_secs(3), listener.next())
+            .await?
+            .context("closed socket did not return admission slot")?;
+        assert_eq!(reused_src.port(), 45679);
+        drop(reused);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tun_tcp_admission_preserves_slot_on_retransmission() -> Result<()> {
+        use std::time::Duration;
+
+        let (mut stack, runner, _, listener) = StackBuilder::default()
+            .enable_tcp(true)
+            .tcp_socket_limit(2)
+            .mtu(MTU)
+            .build()?;
+        let mut listener = listener.context("missing TCP listener")?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(runner.context("missing TCP runner")?);
+        // A retransmitted handshake and one independent connection use two
+        // slots, and the listener must yield each flow exactly once.
+        for port in [45680, 45680, 45681] {
+            stack
+                .send(segment(
+                    [10, 77, 0, 2],
+                    [192, 0, 2, 1],
+                    port,
+                    443,
+                    1000,
+                    0,
+                    0x02,
+                    65535,
+                    true,
+                    &[],
+                ))
+                .await?;
+        }
+        let first = timeout(Duration::from_secs(3), listener.next())
+            .await?
+            .context("first connection")?;
+        let second = timeout(Duration::from_secs(3), listener.next())
+            .await?
+            .context("independent connection")?;
+        assert_eq!([first.1.port(), second.1.port()], [45680, 45681]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tun_tcp_admission_keeps_builder_unlimited_by_default() -> Result<()> {
+        use std::time::Duration;
+
+        let (mut stack, runner, _, listener) =
+            StackBuilder::default().enable_tcp(true).mtu(MTU).build()?;
+        let mut listener = listener.context("missing TCP listener")?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(runner.context("missing TCP runner")?);
+        for port in [45680, 45681] {
+            stack
+                .send(segment(
+                    [10, 77, 0, 2],
+                    [192, 0, 2, 1],
+                    port,
+                    443,
+                    1000,
+                    0,
+                    0x02,
+                    65535,
+                    true,
+                    &[],
+                ))
+                .await?;
+        }
+        let first = timeout(Duration::from_secs(3), listener.next()).await?;
+        let second = timeout(Duration::from_secs(3), listener.next()).await?;
+        assert!(first.is_some() && second.is_some());
+        Ok(())
     }
 
     async fn run_download(workers_threads_label: &str) -> Result<f64> {

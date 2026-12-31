@@ -597,6 +597,7 @@ fn owned_chain(line: &str) -> Option<String> {
         .then(|| word.to_owned())
     })
 }
+
 fn remove_legacy(j: &Journal) -> Result<()> {
     let mut failed = false;
     for six in families(j.v6) {
@@ -859,6 +860,26 @@ mod tests {
         )
         .unwrap();
         assert!(!legacy.valid());
+    }
+
+    #[test]
+    fn pre_0322_journals_are_read_for_cleanup_but_not_reused() {
+        let legacy_tproxy: Journal = serde_json::from_str(
+            r#"{"uid":10101,"tag":5,"boot":"test","mark":536870912,"table":28400,"priority":9060,"v4":8088,"v6":9099,"include":[],"exclude":[],"lan":true,"downstream":[],"bpf":false,"capture_root_dns":false,"redirect_tcp":true,"root_tun":false}"#,
+        )
+        .unwrap();
+        assert!(legacy_tproxy.sane());
+        assert!(!legacy_tproxy.plan().valid());
+        assert_eq!(legacy_tproxy.out_chain(), "LYR_O00000005");
+        assert!(legacy_tproxy.redirect_tcp);
+
+        let legacy_tun: Journal = serde_json::from_str(
+            r#"{"uid":10101,"tag":9,"boot":"test","mark":536870912,"table":28401,"priority":9061,"v4":0,"v6":0,"include":[],"exclude":[],"lan":false,"downstream":[],"bpf":false,"capture_root_dns":false,"redirect_tcp":false,"root_tun":true}"#,
+        )
+        .unwrap();
+        assert!(legacy_tun.sane());
+        assert_eq!(legacy_tun.tun_name(), "lyr00000009");
+        assert!(legacy_tun.root_tun);
     }
 
     #[test]

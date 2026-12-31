@@ -163,8 +163,82 @@ struct Service {
     next: Option<Peer>,
     dns: Dns,
     accounts: HashMap<String, Arc<Account>>,
-    flows: Arc<Semaphore>,
+    tcp_flows: Arc<Semaphore>,
+    udp_flows: Arc<Semaphore>,
 }
+
+#[tokio::test]
+async fn full_udp_budget_does_not_block_tcp() -> Result<()> {
+    let cfg: Server = serde_json::from_value(serde_json::json!({
+        "listen": "127.0.0.1:4433", "ca": "", "cert": "", "key": "",
+        "users": "", "max_connections": 1, "allow_private": true,
+    }))?;
+    let service = Service {
+        index: Bytes::new(),
+        settings: Settings::new(&cfg.preset, None)?,
+        dns: Dns::new(cfg.dns.clone())?,
+        cfg,
+        next: None,
+        accounts: HashMap::new(),
+        tcp_flows: Arc::new(Semaphore::new(1)),
+        udp_flows: Arc::new(Semaphore::new(1)),
+    };
+    let account = Arc::new(Account {
+        name: "test".into(),
+        stats: Stats::new(),
+        budget: Arc::new(Budget {
+            rate: 0,
+            next: Mutex::new(Instant::now()),
+        }),
+        tcp_slots: Arc::new(Semaphore::new(1)),
+        udp_slots: Arc::new(Semaphore::new(1)),
+    });
+    // Model an association held by a different account: only the global UDP
+    // pool is exhausted for the requesting account.
+    let _busy = service.udp_flows.try_acquire()?;
+    let (mut client, stream) = io::duplex(4096);
+    wire::send(&mut client, &Request::Dns { hops: 0 }).await?;
+    service
+        .process(Box::new(stream), None, account.clone())
+        .await?;
+    assert_eq!(wire::get::<Reply>(&mut client).await?.code, 2);
+
+    let target = TcpListener::bind("127.0.0.1:0").await?;
+    let dst = Target::parse(&target.local_addr()?.to_string())?;
+    let (mut client, stream) = io::duplex(4096);
+    wire::send(
+        &mut client,
+        &Request::Tcp {
+            target: dst,
+            hops: 0,
+        },
+    )
+    .await?;
+    let echo = async {
+        let (mut sock, _) = target.accept().await?;
+        sock.write_all(b"ok").await?;
+        sock.shutdown().await?;
+        Result::<()>::Ok(())
+    };
+    let check = async {
+        assert_eq!(wire::get::<Reply>(&mut client).await?.code, 0);
+        client.shutdown().await?;
+        let mut bytes = [0; 2];
+        client.read_exact(&mut bytes).await?;
+        assert_eq!(&bytes, b"ok");
+        Result::<()>::Ok(())
+    };
+    timeout(SETUP, async {
+        tokio::try_join!(
+            service.process(Box::new(stream), None, account),
+            echo,
+            check
+        )
+    })
+    .await??;
+    Ok(())
+}
+
 impl Service {
     fn load(cfg: Server) -> Result<Self> {
         ensure!((1..=65536).contains(&cfg.max_connections), "invalid limit");
@@ -222,7 +296,8 @@ impl Service {
         );
         let dns = Dns::new(cfg.dns.clone())?;
         Ok(Self {
-            flows: Arc::new(Semaphore::new(cfg.max_connections)),
+            tcp_flows: Arc::new(Semaphore::new(cfg.max_connections)),
+            udp_flows: Arc::new(Semaphore::new(cfg.max_connections)),
             index: cfg
                 .web
                 .as_ref()
@@ -288,13 +363,23 @@ impl Service {
             code: 0,
             datagram: mux.is_some(),
         };
-        // UDP NAT associations must not consume TCP stream slots. Refuse
-        // explicitly when a budget is full instead of silently dropping.
-        let user_semaphore = match req {
-            Request::Tcp { .. } => account.tcp_slots.clone(),
-            _ => account.udp_slots.clone(),
+        // A shared global slot pool would undo the isolation of the per-user
+        // pools when UDP associations saturate it. Refuse explicitly on either
+        // limit instead of silently dropping.
+        let tcp_request = matches!(
+            &req,
+            Request::Tcp { .. }
+                | Request::Hello {
+                    datagram: false,
+                    ..
+                }
+        );
+        let (user_semaphore, flow_semaphore) = if tcp_request {
+            (&account.tcp_slots, &self.tcp_flows)
+        } else {
+            (&account.udp_slots, &self.udp_flows)
         };
-        let Ok(_user) = user_semaphore.try_acquire_owned() else {
+        let Ok(_user) = user_semaphore.clone().try_acquire_owned() else {
             wire::send(
                 &mut s,
                 &Reply {
@@ -305,7 +390,7 @@ impl Service {
             .await?;
             return Ok(());
         };
-        let Ok(_limit) = self.flows.clone().try_acquire_owned() else {
+        let Ok(_limit) = flow_semaphore.clone().try_acquire_owned() else {
             wire::send(
                 &mut s,
                 &Reply {
@@ -553,7 +638,8 @@ pub async fn run(file: &str) -> Result<()> {
             let next=(|| -> Result<_> {
                 let mut s=Service::load(config::read(file)?)?;
                 ensure!(s.cfg.web.is_some()==svc.cfg.web.is_some() && s.cfg.listen==svc.cfg.listen && s.cfg.max_connections==svc.cfg.max_connections, "restart required");
-                s.flows=svc.flows.clone();
+                s.tcp_flows=svc.tcp_flows.clone();
+                s.udp_flows=svc.udp_flows.clone();
                 for (key,user) in &mut s.accounts{
                     if let Some(old)=svc.accounts.get(key) {
                         let fresh=Arc::get_mut(user).context("account already shared")?;

@@ -341,7 +341,15 @@ fn config(
     })
 }
 
-fn pick_bridge_port(socks_port: u16) -> Result<u16> {
+struct BridgePortReservation {
+    port: u16,
+    _tcp4: std::net::TcpListener,
+    _udp4: std::net::UdpSocket,
+    _tcp6: socket2::Socket,
+    _udp6: socket2::Socket,
+}
+
+fn pick_bridge_port(socks_port: u16) -> Result<BridgePortReservation> {
     use socket2::{Domain, Socket, Type};
     for _ in 0..16 {
         let tcp4 = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
@@ -372,7 +380,13 @@ fn pick_bridge_port(socks_port: u16) -> Result<u16> {
         {
             continue;
         }
-        return Ok(port);
+        return Ok(BridgePortReservation {
+            port,
+            _tcp4: tcp4,
+            _udp4,
+            _tcp6: tcp6,
+            _udp6: udp6,
+        });
     }
     bail!("no free bridge port")
 }
@@ -386,11 +400,15 @@ pub(super) async fn start(
     daemon::stage(b'B')?;
     let files = Files::new(opt.uid, tag);
     let probe = files.command("--probe", Some(opt.uid))?;
+    // Reserve one port for both families and protocols while config files are
+    // staged and the helper performs its BPF probe. The previous code dropped
+    // these sockets before a multi-second --probe, allowing another local
+    // service to steal the candidate and make Root startup fail nondeterministically.
     let bridge = pick_bridge_port(port)?;
     fs::DirBuilder::new().mode(0o700).create(&files.pins)?;
     crate::identity::private(
         &files.config,
-        &config(opt.uid, opt.lan, port, bridge, token, &files),
+        &config(opt.uid, opt.lan, port, bridge.port, token, &files),
     )?;
     ensure!(
         timeout(
@@ -406,8 +424,11 @@ pub(super) async fn start(
     daemon::stage(b'D')?;
     // Probe is read-only. Only a launch attempt requires a matching --stop.
     crate::identity::private(&files.pid.with_extension("armed"), &tag)?;
-    let mut child =
-        tokio::process::Command::from(files.command("--start", Some(opt.uid))?).spawn()?;
+    let mut start = tokio::process::Command::from(files.command("--start", Some(opt.uid))?);
+    // bpf2socks owns bind/listen and does not accept inherited descriptors;
+    // prepare the command while reserved, then release immediately before exec.
+    drop(bridge);
+    let mut child = start.spawn()?;
     let pid = child.id().context("no bridge pid")?.to_string();
     timeout(Duration::from_secs(5), async {
         loop {
@@ -661,15 +682,17 @@ mod tests {
                 let origin: Origin = wire::get(&mut s).await?;
                 if origin.udp {
                     assert_eq!(origin.dest, "8.8.8.8:53".parse::<SocketAddr>()?);
-                    let q = wire::read(&mut s, 65507).await?;
-                    assert_eq!(&q, b"dns-query");
-                    wire::write(&mut s, b"dns-reply").await?;
+                    for i in 0..32u8 {
+                        let q = wire::read(&mut s, 65507).await?;
+                        assert_eq!(q, vec![i; 1100]);
+                        wire::write(&mut s, &q).await?;
+                    }
                 } else {
                     assert_eq!(origin.dest, "198.51.100.7:443".parse::<SocketAddr>()?);
-                    let mut buf = [0u8; 5];
+                    let mut buf = vec![0u8; 2 * 1024 * 1024];
                     s.read_exact(&mut buf).await?;
-                    assert_eq!(&buf, b"hello");
-                    s.write_all(b"world").await?;
+                    ensure!(buf.iter().all(|b| *b == 0x5a), "TCP payload corruption");
+                    s.write_all(&buf).await?;
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -703,18 +726,19 @@ mod tests {
         let mut client_tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
         let (srv_tcp, _) = tcp_listener.accept().await?;
         let tcp_task = tokio::spawn(tcp_session(srv_tcp, opt.clone(), token_arr.clone()));
-        let mut req = encode_test_header(
+        let req = encode_test_header(
             "127.0.0.1:40001".parse()?,
             "198.51.100.7:443".parse()?,
             false,
             10200,
             token.as_bytes(),
         );
-        req.extend_from_slice(b"hello");
         client_tcp.write_all(&req).await?;
-        let mut resp = [0u8; 5];
-        client_tcp.read_exact(&mut resp).await?;
-        assert_eq!(&resp, b"world");
+        let body = vec![0x5a; 2 * 1024 * 1024];
+        client_tcp.write_all(&body).await?;
+        let mut resp = vec![0u8; body.len()];
+        timeout(Duration::from_secs(5), client_tcp.read_exact(&mut resp)).await??;
+        assert_eq!(resp, body);
         drop(client_tcp);
         tcp_task.await??;
 
@@ -722,15 +746,17 @@ mod tests {
         let udp_cli = UdpSocket::bind("127.0.0.1:0").await?;
         let client_src: SocketAddr = "127.0.0.1:51234".parse()?;
         let dns_dst: SocketAddr = "8.8.8.8:53".parse()?;
-        let mut pkt = encode_test_header(client_src, dns_dst, true, 0, token.as_bytes());
-        pkt.extend_from_slice(b"dns-query");
-        udp_cli.send_to(&pkt, (Ipv4Addr::LOCALHOST, port)).await?;
-        let mut reply = [0u8; 256];
-        let n = timeout(Duration::from_secs(3), udp_cli.recv(&mut reply)).await??;
-        let (rhdr, rlen) = decode_flow_header(&reply[..n], true, token.as_bytes())?;
-        assert_eq!(rhdr.src, dns_dst);
-        assert_eq!(rhdr.dst, client_src);
-        assert_eq!(&reply[rlen..n], b"dns-reply");
+        let mut reply = [0u8; 2048];
+        for i in 0..32u8 {
+            let mut pkt = encode_test_header(client_src, dns_dst, true, 0, token.as_bytes());
+            pkt.extend_from_slice(&vec![i; 1100]);
+            udp_cli.send_to(&pkt, (Ipv4Addr::LOCALHOST, port)).await?;
+            let n = timeout(Duration::from_secs(3), udp_cli.recv(&mut reply)).await??;
+            let (rhdr, rlen) = decode_flow_header(&reply[..n], true, token.as_bytes())?;
+            assert_eq!(rhdr.src, dns_dst);
+            assert_eq!(rhdr.dst, client_src);
+            assert_eq!(&reply[rlen..n], vec![i; 1100]);
+        }
 
         udp_srv.abort();
         ipc_task.await??;
@@ -754,6 +780,31 @@ mod tests {
         // TCP/UDP connection because 127.128/9 is not 127.0.0.1.
         assert_eq!(config["bridgeListenAddress"], "0.0.0.0");
         assert_eq!(config["socksHost"], "127.0.0.1");
+    }
+
+    #[test]
+    fn reserved_bridge_port_stays_owned_across_probe_staging() -> Result<()> {
+        let reservation = pick_bridge_port(0)?;
+        let port = reservation.port;
+        assert!(std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, reservation.port)).is_err());
+        assert!(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, reservation.port)).is_err());
+        let tcp6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+        tcp6.set_only_v6(true)?;
+        assert!(
+            tcp6.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, reservation.port)).into())
+                .is_err()
+        );
+        let udp6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?;
+        udp6.set_only_v6(true)?;
+        assert!(
+            udp6.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, reservation.port)).into())
+                .is_err()
+        );
+        drop(reservation);
+        let tcp4 = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
+        let udp4 = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
+        drop((tcp4, udp4));
+        Ok(())
     }
 
     #[test]

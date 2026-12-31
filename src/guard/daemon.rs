@@ -329,9 +329,8 @@ pub async fn daemon(opt: Options) -> Result<()> {
     }
 }
 
-// Passive kernel multicast only. No network polling timer and no profile data
-// on this channel. Some ROMs restrict netlink; the control network command
-// remains usable without this optional source of handoff notifications.
+// Passive kernel multicast during normal operation. Some ROMs restrict
+// netlink; the control network command remains available independently.
 fn route_events() -> io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     // SAFETY: a successful socket is owned immediately, sockaddr_nl is
@@ -366,10 +365,12 @@ fn route_events() -> io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> 
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct NetworkEvent {
     check_link: bool,
     link_reset: bool,
+    link_indices: Vec<u32>,
+    uncertain: bool,
     touched: bool,
 }
 
@@ -383,9 +384,16 @@ fn parse_message(buf: &[u8], ignore_table: u32) -> NetworkEvent {
         16 | 17 if body.len() >= 16 => {
             let change = u32::from_ne_bytes(body[12..16].try_into().unwrap());
             const UP_OR_RUNNING: u32 = 0x1 | 0x40 | 0x10000;
+            let link_reset = kind == 17 || change & UP_OR_RUNNING != 0;
             NetworkEvent {
                 check_link: true,
-                link_reset: kind == 17 || change & UP_OR_RUNNING != 0,
+                link_reset,
+                link_indices: if link_reset {
+                    vec![u32::from_ne_bytes(body[4..8].try_into().unwrap())]
+                } else {
+                    Vec::new()
+                },
+                uncertain: false,
                 touched: true,
             }
         }
@@ -424,10 +432,7 @@ fn merge_events(buf: &[u8], ignore_table: u32) -> Option<NetworkEvent> {
         if len < 16 || pos + len > buf.len() {
             break;
         }
-        let item = parse_message(&buf[pos..pos + len], ignore_table);
-        out.check_link |= item.check_link;
-        out.link_reset |= item.link_reset;
-        out.touched |= item.touched;
+        merge_network_event(&mut out, parse_message(&buf[pos..pos + len], ignore_table));
         pos += (len + 3) & !3;
     }
     out.touched.then_some(out)
@@ -475,6 +480,57 @@ fn default_egress_signature() -> String {
     parts.join("|")
 }
 
+fn default_egress_ifindices() -> std::collections::HashSet<u32> {
+    let mut names = std::collections::HashSet::<String>::new();
+    if let Ok(table) = std::fs::read_to_string("/proc/net/route") {
+        for line in table.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 8 && fields[1] == "00000000" && fields[7] == "00000000" {
+                names.insert(fields[0].to_owned());
+            }
+        }
+    }
+    if let Ok(table) = std::fs::read_to_string("/proc/net/ipv6_route") {
+        for line in table.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 10
+                && fields[0] == "00000000000000000000000000000000"
+                && fields[1] == "00"
+            {
+                names.insert(fields[9].to_owned());
+            }
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let name = std::ffi::CString::new(name).ok()?;
+            // SAFETY: the interface name is NUL-terminated and borrowed for
+            // this call only; if_nametoindex does not retain the pointer.
+            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+            (index != 0).then_some(index)
+        })
+        .collect()
+}
+
+fn touches_default_egress(
+    batch: &NetworkEvent,
+    default_links: &std::collections::HashSet<u32>,
+) -> bool {
+    batch
+        .link_indices
+        .iter()
+        .any(|index| default_links.contains(index))
+}
+
+fn merge_network_event(batch: &mut NetworkEvent, next: NetworkEvent) {
+    batch.check_link |= next.check_link;
+    batch.link_reset |= next.link_reset;
+    batch.link_indices.extend(next.link_indices);
+    batch.uncertain |= next.uncertain;
+    batch.touched |= next.touched;
+}
+
 fn event(
     fd: &std::os::fd::OwnedFd,
     buf: &mut [u8],
@@ -499,6 +555,8 @@ fn event(
                 return Ok(Some(NetworkEvent {
                     check_link: true,
                     link_reset: true,
+                    link_indices: vec![],
+                    uncertain: true,
                     touched: true,
                 }));
             }
@@ -509,6 +567,8 @@ fn event(
             return Ok(Some(NetworkEvent {
                 check_link: true,
                 link_reset: false,
+                link_indices: vec![],
+                uncertain: true,
                 touched: true,
             }));
         }
@@ -527,44 +587,86 @@ pub(super) async fn network_events(
     if env::var_os(SESSION).is_none() {
         return std::future::pending().await;
     }
-    let Ok(events) = route_events() else {
-        return std::future::pending().await;
-    };
     let mut scratch = vec![0u8; 65536];
     let mut last_signature = default_egress_signature();
-    loop {
-        let mut batch = match events
-            .async_io(Interest::READABLE, |fd| {
-                event(fd, &mut scratch, lease.table())
-            })
-            .await
-        {
-            Ok(Some(event)) => event,
-            Ok(None) => continue,
-            Err(_) => return std::future::pending().await,
-        };
-        // Coalesce the address/route burst of a single network switch.
-        tokio::time::sleep(Duration::from_millis(450)).await;
-        for _ in 0..64 {
-            match event(events.get_ref(), &mut scratch, lease.table()) {
-                Ok(Some(v)) => {
-                    batch.check_link |= v.check_link;
-                    batch.link_reset |= v.link_reset;
-                    batch.touched |= v.touched;
+    let mut retry = Duration::from_secs(1);
+    let mut recovering = false;
+    'subscribe: loop {
+        let events = match route_events() {
+            Ok(events) => events,
+            Err(error) => {
+                if !recovering {
+                    tracing::debug!(%error, "Root route-event monitor unavailable");
                 }
-                Ok(None) => break,
-                Err(_) => break,
+                recovering = true;
+                tokio::time::sleep(retry).await;
+                retry = (retry * 2).min(Duration::from_secs(15));
+                let signature = default_egress_signature();
+                if signature != last_signature {
+                    health.write_u8(4).await?;
+                    last_signature = signature;
+                }
+                continue;
             }
-        }
-        if batch.check_link {
+        };
+        if recovering {
+            // Sample after subscribing too; changes during bind/reopen have
+            // no event on the old descriptor and must not be missed.
             super::rules::check_tunnel()?;
         }
         let signature = default_egress_signature();
-        let egress_changed = signature != last_signature;
-        let signature_empty = signature.is_empty();
-        last_signature = signature;
-        if batch.touched && (egress_changed || (batch.link_reset && signature_empty)) {
+        if signature != last_signature {
             health.write_u8(4).await?;
+            last_signature = signature;
+        }
+        loop {
+            let mut batch = match events
+                .async_io(Interest::READABLE, |fd| {
+                    event(fd, &mut scratch, lease.table())
+                })
+                .await
+            {
+                Ok(Some(event)) => event,
+                Ok(None) => continue,
+                Err(error) => {
+                    if !recovering {
+                        tracing::debug!(%error, "Root route-event monitor failed; reopening");
+                    }
+                    recovering = true;
+                    drop(events);
+                    tokio::time::sleep(retry).await;
+                    retry = (retry * 2).min(Duration::from_secs(15));
+                    continue 'subscribe;
+                }
+            };
+            recovering = false;
+            retry = Duration::from_secs(1);
+            // Coalesce the address/route burst of a single network switch.
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            for _ in 0..64 {
+                match event(events.get_ref(), &mut scratch, lease.table()) {
+                    Ok(Some(v)) => merge_network_event(&mut batch, v),
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            if batch.check_link {
+                super::rules::check_tunnel()?;
+            }
+            let signature = default_egress_signature();
+            let egress_changed = signature != last_signature;
+            let signature_empty = signature.is_empty();
+            let default_links = default_egress_ifindices();
+            let default_link_reset = touches_default_egress(&batch, &default_links);
+            last_signature = signature;
+            if batch.touched
+                && (egress_changed
+                    || batch.uncertain
+                    || default_link_reset
+                    || (batch.link_reset && signature_empty && default_links.is_empty()))
+            {
+                health.write_u8(4).await?;
+            }
         }
     }
 }
@@ -575,11 +677,14 @@ fn netlink_batches_parse_all_messages_and_ignore_own_routes() {
     link[0..4].copy_from_slice(&32u32.to_ne_bytes());
     link[4..6].copy_from_slice(&16u16.to_ne_bytes());
     link[28..32].copy_from_slice(&1u32.to_ne_bytes());
+    link[20..24].copy_from_slice(&7u32.to_ne_bytes());
     assert_eq!(
         merge_events(&link, 1234),
         Some(NetworkEvent {
             check_link: true,
             link_reset: true,
+            link_indices: vec![7],
+            uncertain: false,
             touched: true,
         })
     );
@@ -600,6 +705,8 @@ fn netlink_batches_parse_all_messages_and_ignore_own_routes() {
         Some(NetworkEvent {
             check_link: true,
             link_reset: true,
+            link_indices: vec![7],
+            uncertain: false,
             touched: true,
         })
     );
@@ -609,6 +716,8 @@ fn netlink_batches_parse_all_messages_and_ignore_own_routes() {
         Some(NetworkEvent {
             check_link: false,
             link_reset: false,
+            link_indices: vec![],
+            uncertain: false,
             touched: true,
         })
     );
@@ -622,4 +731,46 @@ fn netlink_batches_parse_all_messages_and_ignore_own_routes() {
     big_table[28..32].copy_from_slice(&[8, 0, 15, 0]);
     big_table[32..36].copy_from_slice(&777u32.to_ne_bytes());
     assert_eq!(merge_events(&big_table, 777), None);
+}
+
+#[test]
+fn link_flaps_reset_only_the_current_default_egress() {
+    let batch = NetworkEvent {
+        check_link: true,
+        link_reset: true,
+        link_indices: vec![7],
+        uncertain: false,
+        touched: true,
+    };
+    let defaults = [7, 9].into_iter().collect();
+    assert!(touches_default_egress(&batch, &defaults));
+    let unrelated = [3, 9].into_iter().collect();
+    assert!(!touches_default_egress(&batch, &unrelated));
+    let no_index = NetworkEvent {
+        link_reset: true,
+        touched: true,
+        ..Default::default()
+    };
+    assert!(!touches_default_egress(&no_index, &defaults));
+}
+
+#[test]
+fn drain_coalescing_preserves_default_link_flap() {
+    let mut first = NetworkEvent {
+        check_link: true,
+        touched: true,
+        ..Default::default()
+    };
+    let drained = NetworkEvent {
+        check_link: true,
+        link_reset: true,
+        link_indices: vec![7],
+        touched: true,
+        ..Default::default()
+    };
+    merge_network_event(&mut first, drained);
+    assert!(touches_default_egress(
+        &first,
+        &[7, 9].into_iter().collect()
+    ));
 }
