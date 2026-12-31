@@ -1,3 +1,10 @@
+# 0.3.12 验证记录
+
+- v0.3.11 在本地 TCP DNS 监听和隔离 TUN 上均复现首条上游请求挂起后，第二条本地请求等待 1 秒超时。v0.3.12 发布构建通过 tests/dns_pipeline.py 和三轮 LYRIS_VPN_DNS_PIPELINE=1 真实 TUN 测试。校验按事务 ID 回包、分段读取和半关闭后应答。空闲 DNS 占用连接名额的回归测试通过。
+- IPv4 TPROXY 经真实接管、Unix 套接字和 DNS 处理，第二条查询先完成，第一条随后返回。内核缺少 IPv6 mangle 表，IPv6 仅验证套接字、路由策略及原始目标。
+- Linux x86_64 隔离 TUN，零附加 RTT，单轮 TCP 隧道的 TCP 回显为 566.00 Mbit/s，IPv4 和 IPv6 UDP 分别为 68.17、60.36 Mbit/s。QUIC 隧道依次为 342.38、43.11、49.70 Mbit/s。没有证据表明持续吞吐提升。
+- Rust 72 项测试、Clippy、端到端、Web 隧道、模拟设备检查通过。Cloudflare 采样逻辑以本地模拟 204 应答覆盖 1 至 3 个样本。未验证公网 Cloudflare 或 Android 实机。
+
 # 0.3.11 验证记录
 
 - 真实 TUN，LYRIS_VPN_DNS_PRESSURE=1 和 LYRIS_VPN_IDLE_DNS=1。连接上限为 1 时保持已收到应答的 DNS TCP 会话。0.3.10 业务回显超时，0.3.11 发布构建连续三次通过业务回显和并发期间的 TCP、UDP DNS 验证。

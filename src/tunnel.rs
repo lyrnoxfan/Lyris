@@ -861,7 +861,7 @@ impl Peer {
         }
         Ok(s)
     }
-    pub async fn cloudflare_probe(&self) -> Result<(Duration, Duration)> {
+    pub async fn cloudflare_probe(&self) -> Result<(ProbeSamples, Duration)> {
         let started = std::time::Instant::now();
         const HOST: &str = "cp.cloudflare.com";
         let deadline = tokio::time::Instant::now() + SETUP + Duration::from_secs(3);
@@ -911,11 +911,18 @@ impl Peer {
         wire::read(&mut s, 65535).await
     }
 }
+pub struct ProbeSamples {
+    pub median: Duration,
+    pub count: usize,
+    pub min: Duration,
+    pub max: Duration,
+}
+
 async fn measure_204(
     mut stream: impl tokio::io::AsyncWrite + tokio::io::AsyncRead + Unpin,
     host: &str,
     deadline: tokio::time::Instant,
-) -> Result<Duration> {
+) -> Result<ProbeSamples> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let request =
         format!("GET /generate_204 HTTP/1.1\r\nHost: {host}\r\nCache-Control: no-cache\r\n\r\n");
@@ -982,10 +989,16 @@ async fn measure_204(
         }
     }
     samples.sort_unstable();
-    Ok(if samples.len() == 2 {
+    let median = if samples.len() == 2 {
         (samples[0] + samples[1]) / 2
     } else {
         samples[samples.len() / 2]
+    };
+    Ok(ProbeSamples {
+        median,
+        count: samples.len(),
+        min: samples[0],
+        max: samples[samples.len() - 1],
     })
 }
 
@@ -1014,7 +1027,9 @@ async fn probe_reuses_connection_and_rejects_truncation() {
         measure_204(client, "test", tokio::time::Instant::now() + SETUP),
         response
     );
-    result.unwrap();
+    let samples = result.unwrap();
+    assert_eq!(samples.count, 3);
+    assert!(samples.min <= samples.median && samples.median <= samples.max);
     let (client, mut server) = tokio::io::duplex(512);
     server
         .write_all(b"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 302 Found\r\n\r\n")
@@ -1052,7 +1067,9 @@ async fn optional_probe_can_finish_after_first_deadline() {
             .unwrap();
     };
     let (result, ()) = tokio::join!(measure_204(client, "test", deadline), response);
-    assert!(result.unwrap() >= Duration::from_millis(25));
+    let samples = result.unwrap();
+    assert_eq!(samples.count, 2);
+    assert!(samples.median >= Duration::from_millis(25));
 }
 
 #[tokio::test]
@@ -1075,6 +1092,10 @@ async fn probe_requires_204() {
             response
         );
         assert_eq!(result.is_ok(), status == 204);
+        if let Ok(sample) = result {
+            assert_eq!(sample.count, 1);
+            assert_eq!(sample.min, sample.max);
+        }
     }
 }
 

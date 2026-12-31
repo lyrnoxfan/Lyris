@@ -260,15 +260,57 @@ impl App {
         }
         bail!("no UDP route")
     }
-    pub async fn dns_tcp(&self, mut conn: Stream) -> Result<()> {
-        loop {
-            let n = timeout(IDLE, conn.read_u16()).await??;
-            let mut packet = vec![0; n as usize];
-            timeout(SETUP, conn.read_exact(&mut packet)).await??;
-            let answer = timeout(SETUP * 2, self.dns.query(&packet)).await??;
-            conn.write_u16(answer.len().try_into()?).await?;
-            conn.write_all(&answer).await?;
+    pub async fn dns_tcp(&self, conn: Stream) -> Result<()> {
+        use futures::{StreamExt, stream::FuturesUnordered};
+        async fn read_question(
+            reader: &mut tokio::io::ReadHalf<Stream>,
+        ) -> Result<Option<Vec<u8>>> {
+            let mut len = [0u8; 2];
+            if timeout(IDLE, reader.read(&mut len[..1])).await?? == 0 {
+                return Ok(None);
+            }
+            timeout(SETUP, async {
+                len[1] = reader.read_u8().await?;
+                let n = u16::from_be_bytes(len);
+                ensure!((12..=4096).contains(&n), "invalid DNS query size");
+                let mut packet = vec![0; usize::from(n)];
+                reader.read_exact(&mut packet).await?;
+                Ok(Some(packet))
+            })
+            .await?
         }
+        async fn send_answer(
+            writer: &mut tokio::io::WriteHalf<Stream>,
+            answer: Vec<u8>,
+        ) -> Result<()> {
+            let mut frame = Vec::with_capacity(2 + answer.len());
+            frame.extend_from_slice(&u16::try_from(answer.len())?.to_be_bytes());
+            frame.extend_from_slice(&answer);
+            timeout(SETUP, writer.write_all(&frame)).await??;
+            Ok(())
+        }
+        let (mut reader, mut writer) = tokio::io::split(conn);
+        // RFC 7766 identifies out-of-order responses by transaction ID.
+        // Never cancel a partial read when another query finishes.
+        let mut pending = FuturesUnordered::new();
+        loop {
+            let read = read_question(&mut reader);
+            tokio::pin!(read);
+            let packet = loop {
+                tokio::select! {
+                    question = &mut read, if pending.len() < 8 => break question?,
+                    Some(answer) = pending.next(), if !pending.is_empty() => {
+                        send_answer(&mut writer,answer?).await?;
+                    }
+                }
+            };
+            let Some(packet) = packet else { break };
+            pending.push(async move { timeout(SETUP * 2, self.dns.query(&packet)).await? });
+        }
+        while let Some(answer) = pending.next().await {
+            send_answer(&mut writer, answer?).await?;
+        }
+        Ok(())
     }
 }
 pub type State = watch::Receiver<Arc<App>>;

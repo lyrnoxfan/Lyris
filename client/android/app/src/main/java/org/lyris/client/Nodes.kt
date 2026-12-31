@@ -168,7 +168,8 @@ private const val CHAINS = "\u0000"
             }
             Spacer(Modifier.height(2.dp))
             if (timing != null && timing.setupMs >= 0) {
-                Text(t("建连", "Setup") + " ${timing.setupMs} ms · HTTPS ${timing.rttMs} ms",
+                val spread = if (timing.samples > 1) " · ${timing.minMs}–${timing.maxMs} ms" else ""
+                Text(t("建连", "Setup") + " ${timing.setupMs} ms · HTTPS ×${timing.samples}$spread",
                     color = colors.onSurfaceVariant, fontSize = 12.sp)
             }
             Text(secondary, color = colors.onSurfaceVariant, fontSize = 13.5.sp, lineHeight = 19.sp,

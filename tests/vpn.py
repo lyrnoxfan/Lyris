@@ -14,6 +14,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from client_chain import bind, node_fixture
+from dns_pipeline import check_pipeline
 from e2e import (
     IP,
     fixture,
@@ -182,6 +183,13 @@ def run(tmp, stack):
         front = delayed_link(stack, int(node["addr"].split(":")[-1]), delay)
         node["addr"] = f"{IP}:{front}"
     pressure = os.getenv("LYRIS_VPN_DNS_PRESSURE") == "1"
+    dns_config = {"fake_ip": {}}
+    pipeline = os.getenv("LYRIS_VPN_DNS_PIPELINE") == "1"
+    if pipeline:
+        resolver, dns_port = bind(stack)
+        resolver.settimeout(3)
+        dns_config.update(rules=[{"suffix": "slow.test", "fake_ip": False}],
+                          servers=[{"tag": "up", "address": f"udp://{IP}:{dns_port}"}])
     mixed = port()
     save(
         tmp / "client.json",
@@ -190,7 +198,7 @@ def run(tmp, stack):
             "nodes": [node],
             **({"max_connections": 1} if pressure else {}),
             "mode": "rules",
-            "dns": {"fake_ip": {}},
+            "dns": dns_config,
         },
     )
     bad = launch(tmp, "vpn", "client.json")
@@ -202,6 +210,9 @@ def run(tmp, stack):
     attach(tmp, proc, fd)
     with socket.socket() as check:
         assert check.connect_ex((IP, mixed)) != 0
+    if pipeline:
+        check_pipeline("10.77.0.1", 53, resolver)
+        return
     for host in ("10.77.0.1", "fd77:1975::1"):
         fake = resolve(host, False)
         assert fake.startswith("2001:2:" if ":" in host else ("198.18.", "198.19."))

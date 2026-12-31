@@ -129,7 +129,10 @@ object Engine {
 
 private fun shellWord(value: String) = "'" + value.replace("'", "'\\''") + "'"
 
-data class ProbeTiming(val rttMs: Long, val setupMs: Long)
+data class ProbeTiming(
+    val rttMs: Long, val setupMs: Long, val samples: Int = 0,
+    val minMs: Long = 0, val maxMs: Long = 0,
+)
 
 class Native(private val ctx: Context, private val dir: File = ctx.noBackupFilesDir) {
     val binary get() = File(ctx.applicationInfo.nativeLibraryDir, "liblyris.so")
@@ -212,7 +215,8 @@ class Native(private val ctx: Context, private val dir: File = ctx.noBackupFiles
         if (profile.preset == "custom") payload.put("custom", JSONObject(profile.custom))
         val args = listOf("probe", "-", "--cloudflare", "--with-settings")
         val result = JSONObject(invoke(args, payload.toString(), seconds = 20))
-        return ProbeTiming(result.getLong("rtt_ms"), result.getLong("setup_ms"))
+        return ProbeTiming(result.getLong("rtt_ms"), result.getLong("setup_ms"),
+            result.getInt("samples"), result.getLong("min_ms"), result.getLong("max_ms"))
     }
 
     suspend fun route(profile: Profile, host: String, port: Int, network: String): JSONObject =

@@ -257,7 +257,8 @@ async fn main() -> Result<()> {
                 let (elapsed, setup) = p.cloudflare_probe().await?;
                 println!(
                     "{}",
-                    json!({"rtt_ms":elapsed.as_millis(), "setup_ms":setup.as_millis()})
+                    json!({"rtt_ms":elapsed.median.as_millis(), "setup_ms":setup.as_millis(),
+                    "samples":elapsed.count, "min_ms":elapsed.min.as_millis(), "max_ms":elapsed.max.as_millis()})
                 );
             } else {
                 timeout(tunnel::SETUP, p.probe()).await??;

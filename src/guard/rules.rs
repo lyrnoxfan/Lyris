@@ -1069,8 +1069,12 @@ mod tests {
             use std::sync::Arc;
             use tokio::sync::Semaphore;
             let ipc = root().join("bridge.sock");
-            let cfg: crate::config::Client =
-                serde_json::from_str(r#"{"mode":"direct","dns":{"fake_ip":{}}}"#)?;
+            let resolver = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let cfg: crate::config::Client = serde_json::from_value(serde_json::json!({
+                "mode":"direct","dns":{"fake_ip":{},
+                "servers":[{"tag":"up","address":format!("udp://{}", resolver.local_addr()?)}],
+                "rules":[{"suffix":"slow.test","fake_ip":false}]}
+            }))?;
             let app = crate::client::App::new(cfg, crate::stats::Stats::new())?;
             let (_sender, state) = tokio::sync::watch::channel(app.clone());
             let path_str = ipc.to_str().unwrap().to_owned();
@@ -1101,6 +1105,14 @@ mod tests {
             tcp.bind("192.0.2.1:0".parse()?)?;
             socket2::SockRef::from(&tcp).set_mark(mark)?;
             let mut stream = tcp.connect(dns).await?;
+            // A slow upstream must not stall a local answer on the same socket.
+            let mut slow = *query;
+            slow[1] = 9;
+            slow[13..17].copy_from_slice(b"slow");
+            stream.write_u16(slow.len() as u16).await?;
+            stream.write_all(&slow).await?;
+            let mut upstream = [0; 512];
+            let (size, source) = resolver.recv_from(&mut upstream).await?;
             stream.write_u16(query.len() as u16).await?;
             stream.write_all(query).await?;
             let mut answer = vec![0; stream.read_u16().await? as usize];
@@ -1108,6 +1120,11 @@ mod tests {
             assert_eq!(&answer[..2], &query[..2]);
             assert_eq!(answer[7], 1);
             assert_eq!(answer[answer.len() - 4], 198);
+            upstream[2] |= 0x80;
+            resolver.send_to(&upstream[..size], source).await?;
+            let mut last = vec![0; stream.read_u16().await? as usize];
+            stream.read_exact(&mut last).await?;
+            assert_eq!(&last[..2], &slow[..2]);
             let mut buffer = [0; 512];
             out.send_to(b"bad DNS question", dns).await?;
             for _ in 0..3 {
