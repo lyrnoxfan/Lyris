@@ -12,5 +12,18 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page
 test -x "$CC_aarch64_linux_android"
 ./scripts/build-bridge.sh
 cargo build --manifest-path ../../Cargo.toml --locked --release --target aarch64-linux-android
-./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+# Surface failed tests and compiler locations in the Actions checks view.
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+if ! ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug 2>&1 | tee "$log"; then
+    if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+        awk '/^e: file:| FAILED$|Exception at .*kt:|Error: |AssertionError at |^Execution failed for task/ {
+            gsub(/%/, "%25")
+            gsub(/\r/, "%0D")
+            print "::error::" substr($0, 1, 240)
+            if (++n == 12) exit
+        }' "$log"
+    fi
+    exit 1
+fi
 ./scripts/verify-apk.sh
