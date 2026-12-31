@@ -283,6 +283,7 @@ fn http1_host_matches(raw_headers: &[u8], domain: &str) -> bool {
 pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
     let max_tasks = state.borrow().cfg.max_connections.clamp(1, 65536) as u32;
     crate::tunnel::tune_tcp_stream(&sock)?;
+    crate::tunnel::tune_tcp_buffers(&sock);
     let mut io = timeout(SETUP, tokio_rustls::TlsAcceptor::from(tls).accept(sock)).await??;
     if io.get_ref().1.alpn_protocol() != Some(b"h2") {
         // Small static HTTP/1.1 site. No proxy operations on this path.

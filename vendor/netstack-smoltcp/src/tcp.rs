@@ -58,7 +58,9 @@ impl TcpSocketControl {
     /// window stays large), while per-SYN duplicate allocations and resident
     /// memory drop by up to 4x and naturally cap per-poll copying at 256 KiB.
     fn ring_capacity(configured: u32) -> usize {
-        (configured as usize).min(256 * 1024).max(64 * 1024)
+        // Keep enough headroom for high-BDP local TUN flows while the
+        // smoltcp socket buffers themselves still enforce the TCP window.
+        (configured as usize).min(1024 * 1024).max(64 * 1024)
     }
 }
 
@@ -712,12 +714,12 @@ mod tests {
     }
 
     #[test]
-    fn ring_capacity_is_clamped_between_64k_and_256k() {
+    fn ring_capacity_is_clamped_between_64k_and_1m() {
         assert_eq!(TcpSocketControl::ring_capacity(1), 64 * 1024);
         assert_eq!(TcpSocketControl::ring_capacity(32 * 1024), 64 * 1024);
         assert_eq!(TcpSocketControl::ring_capacity(128 * 1024), 128 * 1024);
-        assert_eq!(TcpSocketControl::ring_capacity(1 << 20), 256 * 1024);
-        assert_eq!(TcpSocketControl::ring_capacity(u32::MAX), 256 * 1024);
+        assert_eq!(TcpSocketControl::ring_capacity(1 << 20), 1 << 20);
+        assert_eq!(TcpSocketControl::ring_capacity(u32::MAX), 1 << 20);
     }
 
     #[test]

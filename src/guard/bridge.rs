@@ -313,7 +313,9 @@ fn config(
         "socksHost": "127.0.0.1",
         "socksPort": port,
         "flowMetadataToken": token,
-        "bridgeListenAddress": "127.0.0.1",
+        // App traffic is rewritten into tokenIpv4Prefix (127.128.0.0/9).
+        // Binding only 127.0.0.1 would reject every token-addressed socket.
+        "bridgeListenAddress": "0.0.0.0",
         "bridgePort": bridge,
         "tokenIpv4Prefix": "127.128.0.0/9",
         "tokenIpv6Prefix": "fd7a:7374:6572:6973::/64",
@@ -722,5 +724,23 @@ mod tests {
         ipc_task.await??;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn bpf_listener_must_accept_token_addresses() {
+        let files = Files::new(10101, 1);
+        let config = config(
+            10101,
+            true,
+            8088,
+            12345,
+            "00112233445566778899aabbccddeeff",
+            &files,
+        );
+        assert_eq!(config["tokenIpv4Prefix"], "127.128.0.0/9");
+        // Binding 127.0.0.1 alone would silently drop every token-addressed
+        // TCP/UDP connection because 127.128/9 is not 127.0.0.1.
+        assert_eq!(config["bridgeListenAddress"], "0.0.0.0");
+        assert_eq!(config["socksHost"], "127.0.0.1");
     }
 }

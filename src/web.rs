@@ -226,7 +226,7 @@ impl tokio::io::AsyncWrite for H2Body {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         }
         let want = buf.len().min(256 * 1024);
-        if self.tx.capacity() == 0 {
+        if self.tx.capacity() < want {
             self.tx.reserve_capacity(256 * 1024);
         }
         let cap = if self.tx.capacity() > 0 {
@@ -508,6 +508,7 @@ async fn h2_connect(addr: &str, host: &str) -> Result<Session> {
     let addrs = tunnel::resolve_endpoint(addr).await?;
     let tcp = crate::tunnel::connect_tcp(&addrs).await?;
     tcp.set_nodelay(true)?;
+    crate::tunnel::tune_tcp_buffers(&tcp);
     let tls = tokio_rustls::TlsConnector::from(Arc::new(public_tls(false)?))
         .connect(ServerName::try_from(host.to_owned())?, tcp)
         .await?;

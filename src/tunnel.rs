@@ -378,6 +378,18 @@ pub(crate) fn tune_tcp_stream(stream: &TcpStream) -> std::io::Result<()> {
     }
     Ok(())
 }
+// Enlarge outer HTTP/2 TCP socket buffers so one high-RTT connection is not
+// limited by the kernel's modest autotuned window. Best effort only.
+pub(crate) fn tune_tcp_buffers(stream: &TcpStream) {
+    const GOAL: usize = 4 * 1024 * 1024;
+    let sock = socket2::SockRef::from(stream);
+    if sock.recv_buffer_size().is_ok_and(|n| n < GOAL) {
+        let _ = sock.set_recv_buffer_size(GOAL);
+    }
+    if sock.send_buffer_size().is_ok_and(|n| n < GOAL) {
+        let _ = sock.set_send_buffer_size(GOAL);
+    }
+}
 struct DatagramWriter {
     encoder: Encoder,
     scratch: Vec<u8>,
