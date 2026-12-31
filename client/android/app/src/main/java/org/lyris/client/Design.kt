@@ -93,6 +93,7 @@ private val LocalChinese = staticCompositionLocalOf { false }
     "guard_tunnel" -> t("检测到活动的 VPN 或隧道接口", "An active tunnel or VPN was detected")
     "guard_journal" -> t("Root 无法保存恢复记录，请检查目录权限", "Cannot save the Root recovery journal")
     "guard_share" -> t("无法确认下游接口，请先开启系统网络共享或取消共享选择", "No matching downstream found. Start system tethering or clear sharing")
+    "guard_tun" -> t("Root TUN 创建或交接失败。请检查 /dev/tun 和 Root 授权，关闭按应用规则。", "Could not create or transfer the Root TUN. Check /dev/tun, Root access and per-app rules.")
     "guard_bpf" -> t("bpf2socks 检测失败，请检查 cgroup、BPF 文件系统和权限", "bpf2socks probe failed. Check cgroups, bpffs and permissions")
     "guard_bridge" -> t("bpf2socks 桥接进程启动失败", "bpf2socks bridge failed to start")
     "guard_link" -> t("无法获取网络接口列表", "Cannot read network interfaces")

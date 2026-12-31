@@ -20,7 +20,7 @@ internal fun rootFailure(stage: String): String = when (stage) {
     "guard_tunnel",
     "guard_journal",
     "guard_share",
-    "guard_bpf",
+    "guard_tun", "guard_bpf",
     "guard_bridge",
     "guard_link",
     "guard_check", "recover" -> stage

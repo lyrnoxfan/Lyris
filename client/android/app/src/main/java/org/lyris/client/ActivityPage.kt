@@ -219,7 +219,7 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
             Hint("$type · MTU ${link?.mtu?.takeIf { it > 0 } ?: dash}")
             Hint(t("系统私人 DNS", "Private DNS") + " · " +
                 if (link?.isPrivateDnsActive == true) t("开启", "Active") else t("未激活", "Inactive"))
-            if (p.root) Hint("Root · ${p.rootDriver} · " + if (stat.transparent) t("运行中", "Active") else t("未验证", "Unverified"))
+            if (p.root) Hint("${p.rootLabel} · " + if (stat.transparent) t("运行中", "Active") else t("未验证", "Unverified"))
             if (p.root && stat.rootSessions != null) {
                 Hint(t("累计接管会话", "Intercepted sessions") + " · " + stat.rootSessions)
                 Hint(t("UDP DNS 查询 / 失败", "UDP DNS queries / failures") +

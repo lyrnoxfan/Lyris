@@ -265,7 +265,7 @@ private fun duration(s: Long) =
                     ) {
                         StatusDot(dotColor, active = running || state.problem.isNotBlank(), size = 7.dp)
                         Spacer(Modifier.width(5.dp))
-                        Text(if (p.root) "Root · ${p.rootDriver}" else if (p.vpn) "VPN" else t("本地代理", "Local proxy"),
+                        Text(if (p.root) p.rootLabel else if (p.vpn) "VPN" else t("本地代理", "Local proxy"),
                             fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
                     }
                     Spacer(Modifier.weight(1f))

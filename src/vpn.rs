@@ -29,10 +29,10 @@ use tokio::{
 
 // The TUN terminates TCP locally. Larger internal segments amortize TUN
 // syscalls. The outbound TCP and QUIC stacks still enforce path MTU.
-const MTU: usize = 16384;
+pub(crate) const MTU: usize = 16384;
 type Pair = (SocketAddr, SocketAddr);
 
-fn receive(socket: &UnixStream) -> io::Result<OwnedFd> {
+pub(crate) fn receive(socket: &UnixStream) -> io::Result<OwnedFd> {
     let mut tag = [0u8; 1];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
@@ -67,13 +67,24 @@ pub async fn serve(state: State) -> Result<()> {
             "foreign VPN controller"
         );
         let tun = s.async_io(Interest::READABLE, || receive(&s)).await?;
-        let flags = rustix::fs::fcntl_getfl(&tun)?;
-        ensure!(flags.contains(rustix::fs::OFlags::NONBLOCK), "blocking TUN");
-        // SAFETY: the received OwnedFd stays exclusively owned, open and unchanged until AsyncFd drops.
-        Ok::<_, anyhow::Error>((s, Arc::new(unsafe { AsyncFd::register(tun) }?)))
+        Ok::<_, anyhow::Error>((s, tun))
     })
     .await??;
     drop(listener);
+    let mut workers = start(state, fd, false)?;
+    socket.write_u8(1).await?;
+    drop(socket);
+    workers.join_next().await.context("missing VPN worker")??
+}
+
+// Root TUN and VpnService share the packet stack but never share a listener
+// or permissions. The owner of this JoinSet also owns the interface lifetime.
+pub(crate) fn start(state: State, tun: OwnedFd, root: bool) -> Result<JoinSet<Result<()>>> {
+    let flags = rustix::fs::fcntl_getfl(&tun)?;
+    ensure!(flags.contains(rustix::fs::OFlags::NONBLOCK), "blocking TUN");
+    // SAFETY: the exclusively owned, nonblocking TUN FD lives until AsyncFd drops.
+    let fd = Arc::new(unsafe { AsyncFd::register(tun) }?);
+    let inbound = if root { "root-tun" } else { "vpn" };
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
@@ -88,9 +99,6 @@ pub async fn serve(state: State) -> Result<()> {
     let mut tcp = tcp.context("missing TCP stack")?;
     let (mut udp_in, mut udp_out) = udp.context("missing UDP stack")?.split();
     let (tx, mut rx) = mpsc::channel::<UdpMsg>(512);
-    socket.write_u8(1).await?;
-    drop(socket);
-
     // Run smoltcp, TUN reader, TUN writer, UDP writer, and flow dispatch in
     // parallel tasks so bulk upload/download packets never serialize each other.
     let mut workers: JoinSet<Result<()>> = JoinSet::new();
@@ -125,6 +133,7 @@ pub async fn serve(state: State) -> Result<()> {
         }
     });
     let fd_out = fd.clone();
+    let counts = root.then(|| state.borrow().stats.clone());
     workers.spawn(async move {
         while let Some(packet) = stack_out.next().await {
             let mut packet = packet?;
@@ -150,6 +159,11 @@ pub async fn serve(state: State) -> Result<()> {
                         }
                         Err(e) => return Err(io::Error::from(e).into()),
                     }
+                }
+                if let Some(stats) = &counts
+                    && is_dns_reply(&packet)
+                {
+                    stats.root_dns_sent.fetch_add(1, Relaxed);
                 }
                 if index == 63 {
                     break;
@@ -188,9 +202,15 @@ pub async fn serve(state: State) -> Result<()> {
                     tasks.spawn(async move{
                         let _slot=slot;
                         let forward=async{
+                            if root { app.stats.root_sessions.fetch_add(1,Relaxed); }
                             if dest.port()==53{return app.dns_tcp(Box::new(stream)).await}
                             let t=Target::new(dest.ip().to_string(),dest.port())?;
-                            let (up,live)=timeout(SETUP*2,app.tcp(t,"vpn",None)).await??;
+                            let opened=timeout(SETUP*2,app.tcp(t,inbound,None)).await;
+                            if root {
+                                let count=if matches!(opened,Ok(Ok(_))){&app.stats.root_tcp_opened}else{&app.stats.root_tcp_failures};
+                                count.fetch_add(1,Relaxed);
+                            }
+                            let (up,live)=opened??;
                             server::transfer(Box::new(stream),up,&live).await
                         };
                         if forward.await.is_err(){tracing::debug!("VPN TCP ended");}
@@ -206,10 +226,16 @@ pub async fn serve(state: State) -> Result<()> {
                         let tx=tx.clone();
                         tasks.spawn(async move{
                             let _slot=slot;
+                            if root {
+                                app.stats.root_sessions.fetch_add(1,Relaxed);
+                                app.stats.root_dns_queries.fetch_add(1,Relaxed);
+                            }
                             if let Ok(Ok(body))=timeout(SETUP*2,app.dns.query_udp(&data)).await
                                 && body.len()<=payload_limit(dest) {
-                                let _=tx.send((body,dest,source)).await;
-                            }
+                                let bad = body.len()<12 || !matches!(body[3] & 15,0|3);
+                                let queued = tx.send((body,dest,source)).await.is_ok();
+                                if root && (bad || !queued) {app.stats.root_dns_failures.fetch_add(1,Relaxed);}
+                            } else if root {app.stats.root_dns_failures.fetch_add(1,Relaxed);}
                             None
                         });
                         continue
@@ -225,7 +251,8 @@ pub async fn serve(state: State) -> Result<()> {
                             let (app,tx,state)=(app.clone(),tx.clone(),state.clone());
                             tasks.spawn(async move{
                                 let _slot=slot;
-                                if forward_udp(app,state,pair,receiver,tx).await.is_err(){tracing::debug!("VPN UDP ended");}
+                                if root {app.stats.root_sessions.fetch_add(1,Relaxed);}
+                                if forward_udp(app,state,pair,receiver,tx,inbound).await.is_err(){tracing::debug!("VPN UDP ended");}
                                 Some(pair)
                             });
                             entry.insert_entry(sender).into_mut()
@@ -238,7 +265,17 @@ pub async fn serve(state: State) -> Result<()> {
             }
         }
     });
-    workers.join_next().await.context("missing VPN worker")??
+    Ok(workers)
+}
+
+// Only called for complete outgoing packets produced by this stack.
+fn is_dns_reply(packet: &[u8]) -> bool {
+    let offset = match packet.first().map(|v| v >> 4) {
+        Some(4) if packet.get(9) == Some(&17) => (packet[0] & 15) as usize * 4,
+        Some(6) if packet.get(6) == Some(&17) => 40,
+        _ => return false,
+    };
+    packet.get(offset..offset + 2) == Some(&[0, 53])
 }
 
 // Reject truncated headers, fragmentation and unsupported extensions before
@@ -280,9 +317,10 @@ async fn forward_udp(
     (source, dest): Pair,
     mut rx: mpsc::Receiver<Queued>,
     tx: mpsc::Sender<UdpMsg>,
+    inbound: &'static str,
 ) -> Result<()> {
     let target = Target::new(dest.ip().to_string(), dest.port())?;
-    let mut flow = crate::client::UdpFlow::open(&app, target, "vpn", None).await?;
+    let mut flow = crate::client::UdpFlow::open(&app, target, inbound, None).await?;
     let mut buf = Vec::new();
     loop {
         tokio::select! {

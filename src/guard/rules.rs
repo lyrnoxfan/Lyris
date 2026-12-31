@@ -36,12 +36,85 @@ struct Plan {
     // Only new journals may own an IPv4 nat OUTPUT rule.
     #[serde(default)]
     redirect_tcp: bool,
+    #[serde(default)]
+    root_tun: bool,
 }
 pub(super) struct Lease {
     _lock: File,
     plan: Plan,
 }
 impl Lease {
+    // Only the privileged supervisor creates the interface. The unprivileged
+    // core receives a single non-persistent FD on its private health channel.
+    pub(super) async fn attach_tun(&self, session: &mut tokio::net::UnixStream) -> Result<()> {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        use std::{
+            io::IoSlice,
+            mem::MaybeUninit,
+            os::fd::{AsFd, AsRawFd},
+        };
+        use tokio::io::{AsyncReadExt, Interest};
+        ensure!(self.plan.root_tun && self.plan.valid(), "invalid TUN plan");
+        let name = self.plan.tun_name();
+        let path = if cfg!(target_os = "android") {
+            "/dev/tun"
+        } else {
+            "/dev/net/tun"
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)?;
+        // SAFETY: ifreq is zero-valid. The fixed-length ASCII name leaves a
+        // trailing NUL, and TUN_EXCL forbids attaching to a preexisting device.
+        unsafe {
+            let mut req: libc::ifreq = std::mem::zeroed();
+            for (out, b) in req.ifr_name.iter_mut().zip(name.bytes()) {
+                *out = b as libc::c_char;
+            }
+            req.ifr_ifru.ifru_flags =
+                (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as libc::c_short;
+            if libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut req) < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        tool(
+            "ip",
+            &format!("link set dev {name} mtu {} up", crate::vpn::MTU),
+        )?;
+        // Strict reverse-path filtering would discard replies whose source
+        // normally routes over the uplink. Only change this temporary device.
+        let rp = format!("/proc/sys/net/ipv4/conf/{name}/rp_filter");
+        if [&rp[..], "/proc/sys/net/ipv4/conf/all/rp_filter"]
+            .into_iter()
+            .any(|path| fs::read_to_string(path).is_ok_and(|v| v.trim() == "1"))
+        {
+            fs::write(&rp, "2")?;
+        }
+        let n = session
+            .async_io(Interest::WRITABLE, || {
+                let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                let fds = [file.as_fd()];
+                let mut control = SendAncillaryBuffer::new(&mut space);
+                if !control.push(SendAncillaryMessage::ScmRights(&fds)) {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                sendmsg(
+                    &*session,
+                    &[IoSlice::new(&[1])],
+                    &mut control,
+                    SendFlags::NOSIGNAL,
+                )
+                .map_err(Into::into)
+            })
+            .await?;
+        ensure!(
+            n == 1 && session.read_u8().await? == 1,
+            "TUN handoff failed"
+        );
+        Ok(())
+    }
     pub(super) fn sharing(&self) -> bool {
         !self.plan.downstream.is_empty()
     }
@@ -470,7 +543,9 @@ pub(super) fn prepare(opt: &Options, v4: u16, v6: Option<u16>) -> Result<Lease> 
         exclude: opt.exclude.clone(),
         lan: opt.lan,
         bpf: opt.bpf2socks,
-        redirect_tcp: !opt.bpf2socks
+        root_tun: opt.root_tun,
+        redirect_tcp: !opt.root_tun
+            && !opt.bpf2socks
             && downstream.is_empty()
             && opt.include.is_empty()
             && opt.exclude.is_empty()
@@ -503,8 +578,17 @@ impl Plan {
             && self.downstream.iter().all(|d| kind(d).is_some())
             && (self.downstream.is_empty()
                 || (!self.bpf && self.include.is_empty() && self.exclude.is_empty()))
-            && self.v4 > 0
-            && self.v6 != Some(0)
+            && (if self.root_tun {
+                !self.bpf
+                    && !self.redirect_tcp
+                    && self.downstream.is_empty()
+                    && self.include.is_empty()
+                    && self.exclude.is_empty()
+                    && self.v4 == 0
+                    && self.v6.unwrap_or_default() == 0
+            } else {
+                self.v4 > 0 && self.v6 != Some(0)
+            })
             && self.include.len() + self.exclude.len() <= 512
             && (self.include.is_empty() || self.exclude.is_empty())
     }
@@ -522,10 +606,23 @@ impl Plan {
         })
     }
 
+    fn tun_name(&self) -> String {
+        format!("lyr{:08x}", self.tag)
+    }
     fn route_present(&self, routes: &str) -> bool {
         let table = self.table.to_string();
         routes.lines().any(|line| {
             let fields: Vec<_> = line.split_ascii_whitespace().collect();
+            if self.root_tun {
+                let dest = match fields.first() {
+                    Some(&"1" | &"unicast") => 1,
+                    _ => 0,
+                };
+                return matches!(fields.get(dest), Some(&"default" | &"0.0.0.0/0" | &"::/0"))
+                    && fields.windows(2).any(|v| v == ["dev", &self.tun_name()])
+                    && fields.windows(2).any(|v| v == ["table", &table])
+                    && fields.windows(2).any(|v| v == ["proto", "242"]);
+            }
             // RTN_LOCAL is printed as 2 with ip -N. Some builds still print "local".
             matches!(
                 &*fields,
@@ -598,11 +695,13 @@ impl Plan {
     fn route(&self, six: bool, op: &str) -> [String; 2] {
         let family = if six { "-6" } else { "-4" };
         let mark = self.mark;
+        let via = if self.root_tun {
+            format!("default dev {}", self.tun_name())
+        } else {
+            "local default dev lo".to_owned()
+        };
         [
-            format!(
-                "{family} route {op} local default dev lo proto 242 table {}",
-                self.table
-            ),
+            format!("{family} route {op} {via} proto 242 table {}", self.table),
             format!(
                 "{family} rule {op} priority {} fwmark {mark:#x}/{mark:#x} lookup {}",
                 self.priority, self.table
@@ -621,6 +720,9 @@ impl Plan {
     }
     fn hooks(&self) -> Vec<String> {
         let (out, pre) = self.chains();
+        if self.root_tun {
+            return vec![format!("OUTPUT -j {out}")];
+        }
         let mut hooks = vec![format!("PREROUTING -i lo -j {pre}")];
         for dev in &self.downstream {
             hooks.push(format!("PREROUTING -i {dev} -j LYR_S{:08x}", self.tag));
@@ -634,11 +736,11 @@ impl Plan {
         // The original egress device is known before MARK reroutes a packet.
         // Exempt all local destinations, including the phone's own Wi-Fi/
         // cellular addresses, without depending on an extra xt_addrtype module.
-        let mut rules = vec![
-            format!("-N {out}"),
-            format!("-N {pre}"),
-            format!("-A {out} -o lo -j RETURN"),
-        ];
+        let mut rules = vec![format!("-N {out}")];
+        if !self.root_tun {
+            rules.push(format!("-N {pre}"));
+        }
+        rules.push(format!("-A {out} -o lo -j RETURN"));
         let skip: &[&str] = if six {
             &["::/128", "::1/128", "fe80::/10", "ff00::/8"]
         } else {
@@ -703,6 +805,9 @@ impl Plan {
                         "-A {out} -p {proto} -m owner --uid-owner {uid} {set}"
                     ));
                 }
+            }
+            if self.root_tun {
+                continue;
             }
             rules.push(format!("-A {pre} -p {proto} -m mark --mark {m:#x}/{m:#x} -j TPROXY --on-ip {address} --on-port {port} --tproxy-mark {m:#x}/{m:#x}"));
         }
@@ -921,6 +1026,79 @@ pub fn watch(uid: u32, tag: u32) -> Result<()> {
 mod tests {
     use super::*;
 
+    // Single-UID, offline namespace fixture driven by tests/vpn.py. The
+    // only routable non-loopback interface is the disconnected veth pair.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires isolated namespace; run scripts/test-root-tun.sh"]
+    async fn root_tun_peer() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        ensure!(
+            std::env::var_os("LYRIS_TEST_STATE").is_some()
+                && std::path::Path::new(&std::env::var("LYRIS_PARENT_NET")?)
+                    != fs::read_link("/proc/self/ns/net")?
+                && fs::read_to_string("/proc/self/uid_map")?
+                    .split_whitespace()
+                    .last()
+                    == Some("1"),
+            "private single-UID namespace required"
+        );
+        let opts = Options {
+            uid: 10123,
+            path: root(),
+            include: vec![],
+            exclude: vec![],
+            lan: true,
+            share: vec![],
+            bpf2socks: false,
+            root_tun: true,
+            ipv4_only: true,
+        };
+        let initial = tool(xt(false), "-w 2 -t mangle -S")?;
+        let mut lease = prepare(&opts, 0, None)?;
+        // The namespace maps only uid 0, so use it for both roles. All
+        // upstreams are loopback, which is exempt before owner checks.
+        lease.plan.uid = 0;
+        crate::identity::private(&path(0), &lease.plan)?;
+        let mut health = tokio::net::UnixStream::connect("guard.sock").await?;
+        health.write_u8(5).await?;
+        assert_eq!(health.read_u8().await?, 1);
+        lease.attach_tun(&mut health).await?;
+        apply(&lease)?;
+        let bypass = format!("{} -m owner --uid-owner 0 -j RETURN", lease.plan.chains().0);
+        for _ in 0..2 {
+            tool(xt(false), &format!("-w 2 -t mangle -D {bypass}"))?;
+        }
+        // The test kernel can lack ip6table_mangle. Exercise IPv6 policy
+        // and actual packet I/O separately using only premarked IPv6 sockets.
+        for route in lease.plan.route(true, "add") {
+            tool("ip", &route)?;
+        }
+        assert!(
+            lease
+                .plan
+                .route_present(&tool("ip", "-6 -N route show table all")?)
+        );
+        health.write_u8(3).await?;
+        fs::write("attached", lease.plan.mark.to_string())?;
+        let _ = tokio::time::timeout(Duration::from_secs(30), health.read_u8()).await?;
+        for _ in 0..2 {
+            tool(xt(false), &format!("-w 2 -t mangle -A {bypass}"))?;
+        }
+        tool("ip", &lease.plan.route(true, "del")[1])?;
+        cleanup(&lease)?;
+        assert_eq!(initial, tool(xt(false), "-w 2 -t mangle -S")?);
+        assert!(!lease.plan.policy_present(&tool("ip", "-4 -N rule show")?));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tool("ip", "link show")?.contains(&lease.plan.tun_name()) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
     #[test]
     fn android_inventory() {
         assert_eq!(
@@ -1055,6 +1233,7 @@ mod tests {
             ipv4_only: true,
             share: vec![],
             bpf2socks: false,
+            root_tun: false,
         };
         let (listener, udp) = sockets::listen(false)?;
         let port = listener.local_addr()?.port();
@@ -1308,6 +1487,7 @@ mod tests {
             bpf: false,
             capture_root_dns: false,
             redirect_tcp: false,
+            root_tun: false,
         };
         assert!(plan.valid());
         assert!(plan.policy_present("9060: from all fwmark 0x2000000/0x2000000 lookup 28400"));

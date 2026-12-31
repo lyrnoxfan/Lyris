@@ -99,7 +99,7 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                     }
                 }
                 Hint(when {
-                    p.root -> t("Root · ${p.rootDriver}，退出应用后独立运行", "Root · ${p.rootDriver} stays active after closing the app")
+                    p.root -> t("${p.rootLabel}，退出应用后独立运行", "${p.rootLabel} stays active after closing the app")
                     p.vpn -> t("启动时请求 VPN 权限，关闭其他 VPN 后使用", "Requests VPN permission on start. Disconnect other VPNs first.")
                     else -> t("本地代理不会修改系统网络", "Local mode leaves system networking unchanged")
                 })
@@ -107,7 +107,7 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
             if (p.root) {
                 InsetDivider(start = 15.dp)
                 Option(Icons.Rounded.Tune, t("Root 接管方式", "Root driver"), p.rootDriver, inCard = true) { show("driver") }
-                if (!p.bpf) {
+                if (!p.bpf && !p.rootTun) {
                     InsetDivider()
                     Option(Icons.Rounded.Lan, t("网络共享", "Tethering"),
                         if (p.sharing.isEmpty()) t("关闭", "Off") else t("已选 ${p.sharing.size} 项", "${p.sharing.size} selected"),
@@ -306,24 +306,30 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
 }
 
 @Composable internal fun RootOptions(sheet: String, p: Profile, model: AppModel, state: EngineState, dismiss: () -> Unit) {
-    var bpf by remember(p.bpf) { mutableStateOf(p.bpf) }
+    var selected by remember(p.rootDriver) { mutableStateOf(p.rootDriver) }
     var sharing by remember(p.sharing) { mutableStateOf(p.sharing) }
     val driver = sheet == "driver"
     val editable = p.root && !state.running && !state.busy
     Panel(if (driver) t("Root 接管方式", "Root driver") else t("网络共享", "Tethering"), dismiss,
         enabled = editable, onApply = {
             model.save(completed = dismiss) {
-                it.copy(bpf = bpf, sharing = if (bpf) emptySet() else sharing)
+                it.copy(bpf = selected == "bpf2socks", rootTun = selected == "Root TUN",
+                    sharing = if (selected == "TPROXY") sharing else emptySet())
             }
         }) {
         if (!editable) Hint(t("请先停止代理再更改接管设置。", "Stop the proxy before changing interception."), true)
         if (driver) {
-            Choices(listOf("TPROXY", "bpf2socks"), if (bpf) "bpf2socks" else "TPROXY", caption = { it }) {
-                bpf = it == "bpf2socks"
+            Choices(listOf("Root TUN", "TPROXY", "bpf2socks"), selected, caption = { it }) {
+                selected = it
             }
-            Hint(if (bpf) t("实验性。需要系统允许 eBPF 和 cgroup 挂载。保存后关闭网络共享，检测失败时不会自动切换模式。",
-                "Experimental. Requires eBPF and cgroups. Saving disables tethering. A failed probe stops setup.")
-            else t("通过策略路由接管本机 TCP 和 UDP，也可为共享设备代理。", "Use policy routing for local and tethered TCP and UDP."))
+            Hint(when (selected) {
+                "Root TUN" -> t("由 Root 创建虚拟网卡，接管本机 TCP、UDP 和 DNS。无需 VPN 授权。保存后会关闭共享，不支持按应用分流。",
+                    "Use a Root virtual interface for device TCP, UDP and DNS without VPN consent. Saving disables tethering. No per-app rules.")
+                "bpf2socks" -> t("实验性。需要系统允许 eBPF 和 cgroup 挂载。保存后关闭网络共享，检测失败时不会自动切换模式。",
+                    "Experimental. Requires eBPF and cgroups. Saving disables tethering. A failed probe stops setup.")
+                else -> t("支持本机和共享设备。若能测出延迟但无法联网，请尝试 Root TUN。",
+                    "Supports this device and tethering. If probes work but apps are offline, try Root TUN.")
+            })
         } else {
             Hint(t("请先打开系统共享，再启动代理。只接管已识别的下游接口。共享设备会使用你的节点流量。",
                 "Enable system tethering before starting. Only confirmed downstream interfaces use your data plan."))

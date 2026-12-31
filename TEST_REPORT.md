@@ -1,3 +1,10 @@
+# 0.3.20 验证记录
+
+- 新增 `bash scripts/test-root-tun.sh`。通过独立用户及网络命名空间内的 veth、TUN、HTTP/2、HTTP/3 和自动模式，验证普通 IPv4 应用套接字、mangle OUTPUT、独立路由表、TCP/UDP DNS、FakeIP、域名节点、出口解析及 TCP/UDP 回包。客户端和服务端只连接隔离环境，测试域名使用本地证书。测试内仅映射 UID 0，在测试命名空间临时移除两个针对该 UID 的豁免，靠回环豁免保护上游，不能验证手机多 UID 行为。
+- IPv6 使用 SO_MARK 验证策略路由、AAAA、真实 TUN 和 TCP/UDP 回包。环境缺少 IPv6 mangle 表，未验证 IPv6 自动打标。Android 仍要求双栈接管。测试中在 TCP 连接活跃时退出状态命令，原连接可以继续通信。验证正常停止和核心被杀后网卡、IPv4 规则与策略清理。
+- 原 TPROXY、REDIRECT、普通 VPN 的 HTTP/2 和 HTTP/3 隔离回归通过。Rust 常规测试通过 76 项，跳过 4 项，另单独运行上述命名空间测试。格式与 Clippy 通过。
+- 未连接 Android 实机。未验证目标手机的 KernelSU、SELinux、系统 UID 防火墙、后台冻结或实际公网吞吐。升级不会自动切换原驱动。
+
 # 0.3.19 验证记录
 
 - 以 GitHub main 的 0.3.18 为基线。在独立网络命名空间分别运行 `bash scripts/test-tproxy.sh` 和 `LYRIS_TEST_TPROXY_ONLY=1 bash scripts/test-tproxy.sh`，验证 IPv4 REDIRECT 与纯 TPROXY、原始目标恢复、UDP DNS 发包确认、同一连接跨一秒空闲期、端口重用、清理和重复清理。测试用 SO_MARK 模拟被选中的应用。环境无 IPv6 mangle 表，仅测 IPv6 套接字、策略路由和原始目标。

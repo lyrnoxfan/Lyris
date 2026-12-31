@@ -1,6 +1,10 @@
 # Lyris Android
 
-## 0.3.19
+## 0.3.20
+
+旧配置保留原驱动。若节点测速正常但应用不通，停止代理，选择「设置 → Root → Root 接管方式 → Root TUN」，保存后启动。首次使用请保留恢复脚本。Root TUN 不使用 Android VPN 授权、透明套接字或 eBPF，不支持共享和按应用规则。要共享热点请改回 TPROXY。Root 权限或内核不支持时会报告失败，不会悄悄改用其他模式。
+
+Existing profiles keep their driver. Stop the proxy and choose Settings → Root → Root driver → Root TUN, save, then start. Root TUN requires a working kernel TUN device and dual-stack policy routing. Use TPROXY for tethering or per-UID rules.
 
 [查看 Root 设置](../../docs/screens/main/settings-root.png)。首次安装默认 VPN，升级沿用已保存的模式。HTTPS 入口使用 [专用链接与 H2/H3 选择](../../docs/https.md)。Root 模式在设置里选择驱动。TPROXY 可单独开启 Wi-Fi、USB、蓝牙或以太网共享，默认全部关闭。先在系统里开启共享，再启动 Lyris。只接受系统报告为正在共享的下游，选择后若没有可用接口则启动失败。共享设备可能使用你的节点，请仅限可信网络。下游变化后检查状态，必要时重新启动。手机本地服务、DHCP 和链路本地地址不接管。
 

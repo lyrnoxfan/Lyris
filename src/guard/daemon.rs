@@ -181,6 +181,7 @@ fn spawn_session() -> Result<()> {
             b'L' => "guard_lock",
             b'C' => "guard_core",
             b'S' => "guard_socket",
+            b'U' => "guard_tun",
             b'P' => "guard_policy",
             b'A' => "guard_rules",
             b'F' => "recover",

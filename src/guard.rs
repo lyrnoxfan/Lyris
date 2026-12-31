@@ -47,6 +47,9 @@ pub struct Options {
     pub share: Vec<String>,
     #[arg(long, conflicts_with_all=["include","exclude","ipv4_only"])]
     pub bpf2socks: bool,
+    /// Root-owned TUN, no VpnService or transparent sockets.
+    #[arg(long, conflicts_with_all=["include","exclude","share","bpf2socks"])]
+    pub root_tun: bool,
     /// Explicitly for isolated IPv4-only test networks.
     #[arg(long)]
     pub ipv4_only: bool,
@@ -98,29 +101,43 @@ pub async fn run(opt: Options) -> Result<()> {
 }
 async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     let opt = Arc::new(opt);
-    session.write_u8(1).await?;
+    session.write_u8(if opt.root_tun { 5 } else { 1 }).await?;
     let response = timeout(SETUP, session.read_u8()).await??;
     ensure!((1..=2).contains(&response), "guard handshake failed");
     let verify_uid = response == 2 || !opt.include.is_empty() || !opt.exclude.is_empty();
     daemon::stage(b'S')?;
-    let (tcp4, udp4, bpf_token) = if opt.bpf2socks {
+    let (four, bpf_token) = if opt.root_tun {
+        ensure!(
+            !verify_uid && opt.share.is_empty() && !opt.bpf2socks,
+            "Root TUN requires device-wide capture"
+        );
+        (None, None)
+    } else if opt.bpf2socks {
         ensure!(!verify_uid, "BPF driver has no user routing metadata");
-        let (t, u) = bridge::bind_loopback_pair()?;
-        (t, Some(u), Some(bridge::generate_token()))
+        (
+            Some(bridge::bind_loopback_pair()?),
+            Some(bridge::generate_token()),
+        )
     } else {
-        let (t, u) = sockets::listen(false)?;
-        (t, Some(u), None)
+        (Some(sockets::listen(false)?), None)
     };
-    let port4 = tcp4.local_addr()?.port();
-    let six = if opt.ipv4_only || opt.bpf2socks {
+    let port4 = four
+        .as_ref()
+        .map(|(t, _)| t.local_addr().map(|a| a.port()))
+        .transpose()?
+        .unwrap_or(0);
+    let six = if opt.ipv4_only || opt.bpf2socks || opt.root_tun {
         None
     } else {
         Some(sockets::listen(true)?)
     };
-    let port6 = six
-        .as_ref()
-        .map(|p| p.0.local_addr().map(|a| a.port()))
-        .transpose()?;
+    let port6 = if opt.root_tun && !opt.ipv4_only {
+        Some(0)
+    } else {
+        six.as_ref()
+            .map(|(t, _)| t.local_addr().map(|a| a.port()))
+            .transpose()?
+    };
     daemon::stage(b'P')?;
     let lock = rules::prepare(&opt, port4, port6)?;
     let mut watchdog = Command::new(std::env::current_exe()?)
@@ -130,6 +147,11 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
         .spawn()?;
     let result = async {
         daemon::stage(b'A')?;
+        if opt.root_tun {
+            daemon::stage(b'U')?;
+            timeout(SETUP, lock.attach_tun(&mut session)).await??;
+            daemon::stage(b'A')?;
+        }
         let helper = if opt.bpf2socks {
             let token = bpf_token.as_deref().context("missing bridge token")?;
             rules::apply_bpf(&lock)?;
@@ -143,8 +165,8 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
         let (mut health, network) = session.into_split();
         let limit = Arc::new(Semaphore::new(256));
         let v4 = async {
-            let Some(udp) = udp4 else {
-                bail!("missing socket")
+            let Some((tcp4, udp)) = four else {
+                return std::future::pending::<Result<()>>().await;
             };
             if let Some(child) = helper {
                 let token = bpf_token.context("missing bridge token")?;
@@ -271,10 +293,25 @@ pub async fn serve(path: &str, state: State) -> Result<()> {
 
 async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: State) -> Result<()> {
     match timeout(SETUP, local.read_u8()).await?? {
-        1 => {
+        kind @ (1 | 5) => {
             local
                 .write_u8(if app.router.requires_uid() { 2 } else { 1 })
                 .await?;
+            let mut tun = if kind == 5 {
+                ensure!(!app.router.requires_uid(), "TUN lacks UID metadata");
+                let fd = timeout(
+                    SETUP * 2,
+                    local.async_io(tokio::io::Interest::READABLE, || {
+                        crate::vpn::receive(&local)
+                    }),
+                )
+                .await??;
+                let tasks = crate::vpn::start(state.clone(), fd, true)?;
+                local.write_u8(1).await?;
+                tasks
+            } else {
+                tokio::task::JoinSet::new()
+            };
             ensure!(local.read_u8().await? == 3, "missing guard readiness");
             ensure!(
                 !app.stats.transparent.swap(true, Relaxed),
@@ -296,7 +333,7 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
                     current.refresh_peers().await;
                 }
             };
-            tokio::select! { _=incoming=>{}, _=refresh=>{} }
+            tokio::select! { _=incoming=>{}, _=refresh=>{}, _=tun.join_next(), if !tun.is_empty()=>{} }
 
             stats.transparent.store(false, Relaxed);
             return Ok(());

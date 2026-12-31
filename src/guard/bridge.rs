@@ -620,6 +620,7 @@ mod tests {
             lan: true,
             share: vec![],
             bpf2socks: true,
+            root_tun: false,
             ipv4_only: false,
         });
 

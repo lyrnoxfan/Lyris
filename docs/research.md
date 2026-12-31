@@ -1,3 +1,7 @@
+# Root TUN 参考记录 · 0.3.20
+
+查阅 [AsteriskNG 的 Root 模式说明](https://github.com/Asterisk4Magisk/AsteriskNG/blob/22947ba223e85df6f4db92ebde79dd354fed3c0b/README_zh_CN.md) 及对应 [asteriskd 的 TUN 策略路由](https://github.com/Asterisk4Magisk/asteriskd/blob/e139a941056cff3f6d8e566c426a84b2c5471d57/rules/rules_tun.c) 和 [核心进程](https://github.com/Asterisk4Magisk/asteriskd/blob/e139a941056cff3f6d8e566c426a84b2c5471d57/process/core.c)。参考其分离内核路由与守护进程的思路。Lyris 自行创建 TUN，复用已有 Rust 包处理栈，保持进程降权，不引入 Xray 或 hev-socks5-tunnel。
+
 # 技术调研与来源 · Technical research and sources
 
 下表固定了本次核查的提交，并链接到实际源码与授权条款。研究方法为静态阅读、对照协议文档、比对 Git 树以及查阅维护者讨论。Lyris 没有引入任何完整代理内核。Quinn 和 quinn-proto 是使用的基础传输依赖。第三方说明或问题报告不能替代对 Lyris 的测量。

@@ -236,10 +236,12 @@ data class Profile(
     val chains: List<NodeChain> = emptyList(),
     val activeChain: String? = null,
     val bpf: Boolean = false,
+    val rootTun: Boolean = false,
     val sharing: Set<String> = emptySet(),
 ) {
     init {
         require(!(root && vpn))
+        require(!rootTun || (!bpf && sharing.isEmpty()))
         require(sharing.all { it in sharingKinds } && (!bpf || sharing.isEmpty()))
         require(mode in MODES && preset in PRESETS)
         require(nodes.size <= 128 && nodes.distinctBy { it.name }.size == nodes.size)
@@ -262,11 +264,14 @@ data class Profile(
         JSONObject(boundedJson(upstreams))
     }
 
-    val rootDriver get() = if (bpf) "bpf2socks" else "TPROXY"
+    val rootDriver get() = if (rootTun) "Root TUN" else if (bpf) "bpf2socks" else "TPROXY"
+
+    val rootLabel get() = if (rootTun) rootDriver else "Root · $rootDriver"
 
     internal fun guardArgs(): List<String> = buildList {
         require(root && !vpn && !reviewRequired)
         if (lan) add("--lan")
+        if (rootTun) add("--root-tun")
         if (bpf) add("--bpf2socks")
         if (sharing.isNotEmpty()) {
             add("--share")
@@ -334,7 +339,7 @@ data class Profile(
     }
 
     internal fun canApplyToRoot(next: Profile) = root && next.root && !next.reviewRequired &&
-        bpf == next.bpf && sharing == next.sharing && lan == next.lan && limits == next.limits && localPort == next.localPort && dnsPort == next.dnsPort
+        rootTun == next.rootTun && bpf == next.bpf && sharing == next.sharing && lan == next.lan && limits == next.limits && localPort == next.localPort && dnsPort == next.dnsPort
 
     // Give intercepted apps short-lived synthetic answers. The exit resolves
     // the original hostname when a connection is opened. Never replace a
@@ -365,7 +370,7 @@ data class Profile(
     fun serialize(): ByteArray = JSONObject()
         .put("v", 1).put("mode", mode).put("preset", preset).put("root", root).put("vpn", vpn)
         .put("lan", lan).put("reviewRequired", reviewRequired)
-        .put("bpf", bpf).put("sharing", JSONArray(sharing.toList()))
+        .put("bpf", bpf).put("rootTun", rootTun).put("sharing", JSONArray(sharing.toList()))
         .put("rules", rules).put("dns", dns).put("custom", custom).put("upstreams", upstreams)
         .put("theme", theme).put("accent", accent).put("language", language)
         .put("startOnBoot", startOnBoot).put("subscription", subscription)
@@ -399,6 +404,7 @@ data class Profile(
                 mode = j.getString("mode"), preset = j.getString("preset"), root = !restricted && j.getBoolean("root"), vpn = !restricted && j.optBoolean("vpn", false),
                 lan = j.getBoolean("lan"), reviewRequired = restricted,
                 bpf = !restricted && j.optBoolean("bpf"),
+                rootTun = !restricted && j.optBoolean("rootTun"),
                 sharing = if (restricted || !j.has("sharing")) emptySet() else j.getJSONArray("sharing").let { a ->
                     require(a.length() <= sharingKinds.size)
                     List(a.length()) { a.getString(it) }.toSet()
@@ -486,6 +492,6 @@ object Vault {
         require(raw.size in 49..MAX_CONFIG + 48 && raw.copyOf(4).contentEquals("LYR1".toByteArray()))
         val profile = open(derive(password, raw.copyOfRange(4, 20)), raw.copyOfRange(20, raw.size))
         // A restored file never opts the receiving phone into privilege or persistence.
-        return profile.copy(root = false, vpn = false, startOnBoot = false, bpf = false, sharing = emptySet())
+        return profile.copy(root = false, vpn = false, startOnBoot = false, bpf = false, rootTun = false, sharing = emptySet())
     }
 }

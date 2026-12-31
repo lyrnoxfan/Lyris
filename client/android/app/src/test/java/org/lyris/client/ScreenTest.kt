@@ -145,6 +145,7 @@ class ScreenTest {
             ViewModelProvider(ui.activity)[AppModel::class.java].config.value = Profile(root = true, language = "zh")
         }
         ui.onNodeWithText("Root 接管方式").performClick()
+        ui.onNodeWithText("Root TUN").performClick()
         ui.onNodeWithText("bpf2socks").performClick()
         ui.onNodeWithText("取消").performClick()
         ui.onNodeWithText("网络共享").performClick()

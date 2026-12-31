@@ -1,8 +1,8 @@
 # Lyris
 
-A self-hosted proxy tuned for mainland China network conditions. The server runs as a single binary with TLS 1.3 mutual authentication and HTTPS V2 (443 co-hosted static site + HTTP/2 & HTTP/3), paired with a single Android APK supporting rootless VPN as well as Root TPROXY and bpf2socks.
+A self-hosted proxy tuned for mainland China network conditions. The server runs as a single binary with TLS 1.3 mutual authentication and HTTPS V2 (443 co-hosted static site + HTTP/2 & HTTP/3), paired with a single Android APK supporting rootless VPN as well as Root TUN, TPROXY and bpf2socks.
 
-[Download Android APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.19/Lyris-v0.3.19-arm64-v8a.apk) · [Offline Linux Installer](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh) · [Release Notes](https://github.com/lyrnoxfan/Lyris/releases/latest) · [中文](README.md)
+[Download Android APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.20/Lyris-v0.3.20-arm64-v8a.apk) · [Offline Linux Installer](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh) · [Release Notes](https://github.com/lyrnoxfan/Lyris/releases/latest) · [中文](README.md)
 
 ---
 
@@ -11,7 +11,7 @@ A self-hosted proxy tuned for mainland China network conditions. The server runs
 - **Strong Encryption & Probe Resistance**: End-to-end TLS 1.3. HTTPS V2 serves a real static site alongside HTTP/2 and HTTP/3 proxy traffic on port 443, enforcing strict SNI verification (bare-IP and mismatched-SNI probes fail handshake without exposing the server certificate), strict `Host` validation, constant-time RFC 9266 channel binding, and zero credential logging.
 - **Flexible Transports & Multi-Hop Chains**: Classic mode (TCP / QUIC) and HTTPS V2 (HTTP/2 / HTTP/3) with automatic fallback, plus native 2–4 hop proxy chains in the Android client.
 - **Mainland China Routing & Encrypted DNS**: Built-in offline **Mainland China** direct ruleset with DoH, DoT, and proxied DNS support to prevent DNS leaks and unnecessary proxying.
-- **Versatile Android Interception**: Rootless Android 10+ VPN out of the box, or Root dual-stack TPROXY and standalone `bpf2socks` for persistent background interception.
+- **Versatile Android Interception**: Rootless Android 10+ VPN out of the box, or Root TUN, dual-stack TPROXY and standalone `bpf2socks` for persistent background interception.
 
 <p align="center">
   <img src="docs/screens/main/nodes.png" width="31%" alt="Node list and connection switch">
@@ -58,7 +58,7 @@ bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/ly
 
 ### Step 2: Connect from Android
 
-1. **Install the app**: Download and install the [Android APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.19/Lyris-v0.3.19-arm64-v8a.apk) (Android 10+, ARM64).
+1. **Install the app**: Download and install the [Android APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.3.20/Lyris-v0.3.20-arm64-v8a.apk) (Android 10+, ARM64).
 2. **Import the node**: Copy the link, open **Nodes → ＋ → Import from clipboard**, and confirm the server address.
 3. **Connect**: Select the node, tap the power button, and approve the Android VPN prompt (fresh installs default to rootless **VPN** mode).
 4. **Customize**:
@@ -75,6 +75,7 @@ Switch modes anytime in **Settings → Network mode**:
 | Mode | Requirement | Persistent Daemon | Notes |
 | :--- | :--- | :---: | :--- |
 | **VPN** (default) | Rootless | Foreground service | Best compatibility; requires no system changes |
+| **Root TUN** | Root | Yes | Device TCP, UDP and DNS via a temporary virtual interface without VPN consent |
 | **Root · TPROXY** | Root | Yes | Dual-stack transparent proxy with tethering support |
 | **Root · bpf2socks** | Root (eBPF) | Yes | Standalone GPLv3 `bpf2socks` cgroup bridge (experimental) |
 | **Local** | None | Foreground service | Exposes local SOCKS5 / HTTP ports without altering system routing |
@@ -123,7 +124,7 @@ Official releases upgrade in place. Because `android-latest` uses a different si
 | :--- | :--- |
 | [HTTPS V2 Guide](docs/https.en.md) | Port 443 deployment, auto/manual renewal, strict SNI & probe resistance |
 | [Server & Docker](docs/deploy.en.md) | Custom hosts/ports, device management, Docker & systemd |
-| [Android Manual](client/android/README.md) | VPN / Root TPROXY / bpf2socks, tethering & recovery |
+| [Android Manual](client/android/README.md) | VPN / Root TUN / Root TPROXY / bpf2socks, tethering & recovery |
 | [Protocol](docs/protocol.en.md) | Lyris wire protocol, authentication & security boundaries |
 | [Operations](docs/operations.md) | Troubleshooting, diagnostics & logs |
 | [Development](docs/development.md) | Building the Rust core and Android APK locally |

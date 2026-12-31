@@ -417,7 +417,7 @@ class ProxyService : VpnService() {
                     networks.register()
                     watcher.startWatching()
                     getSystemService(NotificationManager::class.java)
-                        .notify(70, notification("Root · ${profile.rootDriver}"))
+                        .notify(70, notification(profile.rootLabel))
                     var miss = 0
                     problem = "recover"
                     while (currentCoroutineContext().isActive && Engine.state.value.detached) {

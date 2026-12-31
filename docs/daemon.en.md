@@ -2,6 +2,12 @@
 
 [中文](daemon.md) · [Android](../client/android/README.md) · [Configuration](config.en.md) · [Device checks](operations.md)
 
+## Root TUN
+
+Select Root TUN explicitly. The daemon option `--root-tun` requires dual-stack OUTPUT marking, policy routing and /dev/tun. It excludes tethering, per-UID rules and bpf2socks. The supervisor creates an exclusive, nonpersistent TUN. If strict IPv4 reverse-path filtering is active, only this new device uses loose filtering.
+
+The authenticated guard socket uses opcode 5. The core replies with 1 for device-wide capture or 2 if UID metadata is required. The supervisor passes one nonblocking descriptor with SCM_RIGHTS and byte 1. The app-UID core starts the packet stack and acknowledges with 1. The supervisor then installs policy routes and OUTPUT rules and sends byte 3. Byte 4 still signals network changes. Closing the UI leaves this channel intact. A packet worker failure or channel loss ends the session. The last descriptor close removes the device. This path needs no Android VPN consent. System force-stop or reboot can still end the proxy.
+
 ## Start and stop
 
 Before testing on an authorized device, save the [recovery script](../client/android/scripts/recover-android.sh) and keep a USB recovery channel available. Stop other VPNs, verify the node locally, choose Root in the app and grant KernelSU access. Android requires interception for both address families. Startup checks the sockets, tools, mangle tables, policy routing, supervisor lock and likely tunnel conflicts. A failed setup is rejected or rolled back.
