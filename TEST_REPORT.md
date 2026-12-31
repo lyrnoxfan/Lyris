@@ -1,6 +1,8 @@
 # main（0.3.21 之后，VPN 限速与 Root 数据面修复）验证记录
 
-- 0.3.26 UDP batching: `udp_writer` 首包立即进入 sink，再排空最多 63 个现有队列项后 flush；128 个已排队 UDP 数据报顺序/字节内容逐个对账，测试验证 flush count ≤2。该模型仅证实本地无损及 flush amortization，不等于 Android 公网吞吐数值。
+- 0.3.27 IPv4-only Root: config disables IPv6/DNS-hijack v6 listeners when family capability is absent; rule plan skips IPv6 token route add/verify/remove. Journal test confirms upgrade recovery preserves this choice. Host-independent tests exercise selection/config; device-level bpf2socks/Android socket capability remains pending.
+
+- 0.3.26 UDP batching: `udp_writer` 首包立即进入 sink，再排空最多 63 个现有队列项后 flush；128 个已排队 UDP 数据报顺序/字节内容逐个对账；计数型 Sink 直接统计 `poll_flush`，确认实际恰为 2 次 flush。该模型仅证实本地无损及 flush amortization，不等于 Android 公网吞吐数值。
 
 - 本机 socketpair 的窗口调整实验没有测出稳定收益。TUN TCP 和 VPS 隧道是两段不同的连接，计算 TUN 的带宽时延积时使用 VPS 的 RTT 并不能解释手机约 150 Mbps 的现象。保留原默认窗口，后续分别测 TUN、外层传输与真实端到端吞吐。
 - 回归覆盖全局 UDP 配额耗尽时的 TCP 数据转发、bridge 预留期间的双栈 TCP/UDP 绑定，以及默认出口短暂断开时的事件合并。TUN 容量用本地栈验证：单槽位下，第一条尚未完成握手的连接占用名额，第二条不再分配协议栈 TCP socket；同 tuple SYN 重传不会创建第二个 stream，RST/Closed 后新 tuple 可以复用名额。设备 Root/eBPF 数据面未在本机验证。

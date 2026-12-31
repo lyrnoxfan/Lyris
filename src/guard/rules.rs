@@ -25,10 +25,18 @@ struct Plan {
     table: u32,
     priority: u32,
     v4: u16,
+    // 0.3.25 and earlier always installed IPv6 token routing. Old journals
+    // omit this field and therefore retain that cleanup behavior.
+    #[serde(default = "ipv6_enabled")]
+    ipv6: bool,
     // Old journals may omit `bpf` (legacy TPROXY/TUN plans). They remain
     // readable for diagnostics, but this version only applies bpf2socks plans.
     #[serde(default)]
     bpf: bool,
+}
+
+fn ipv6_enabled() -> bool {
+    true
 }
 pub(super) struct Lease {
     _lock: File,
@@ -286,7 +294,7 @@ fn used_priorities(inventory: &str) -> std::collections::HashSet<u32> {
     out
 }
 
-pub(super) fn prepare(opt: &Options, v4: u16) -> Result<Lease> {
+pub(super) fn prepare(opt: &Options, v4: u16, ipv6: bool) -> Result<Lease> {
     use super::daemon::stage;
     stage(b'L')?;
     let file = lock(opt.uid)?;
@@ -304,14 +312,16 @@ pub(super) fn prepare(opt: &Options, v4: u16) -> Result<Lease> {
     stage(b'V')?;
     ensure!(!links.lines().any(tunnel_conflict), "active VPN or tunnel");
     stage(b'I')?;
-    let ip_rules = tool("ip", "-6 -N rule show")?;
+    let primary_family = if ipv6 { "-6" } else { "-4" };
+    let secondary_family = if ipv6 { "-4" } else { "-6" };
+    let ip_rules = tool("ip", &format!("{primary_family} -N rule show"))?;
     stage(b'T')?;
-    let route_rules = tool("ip", "-6 -N route show table all")?;
+    let route_rules = tool("ip", &format!("{primary_family} -N route show table all"))?;
     stage(b'M')?;
     let mut mark_inventory = ip_rules;
     // Existing IPv6 policy rules may carry unrelated marks. Keep both views
     // so picking a mark/table never collides with another proxy or OEM rule.
-    if let Ok(extra) = tool("ip", "-4 -N rule show") {
+    if let Ok(extra) = tool("ip", &format!("{secondary_family} -N rule show")) {
         mark_inventory.push_str(&extra);
     }
     let occupied = occupied_marks(&mark_inventory);
@@ -322,7 +332,7 @@ pub(super) fn prepare(opt: &Options, v4: u16) -> Result<Lease> {
         .context("no unclaimed fwmark bit")?;
     stage(b'T')?;
     let mut route_inventory = route_rules;
-    if let Ok(extra) = tool("ip", "-4 -N route show table all") {
+    if let Ok(extra) = tool("ip", &format!("{secondary_family} -N route show table all")) {
         route_inventory.push_str(&extra);
     }
     let tables = used_tables(&route_inventory);
@@ -342,6 +352,7 @@ pub(super) fn prepare(opt: &Options, v4: u16) -> Result<Lease> {
         table,
         priority,
         v4,
+        ipv6,
         bpf: true,
     };
     let temp = root().join(format!("{}.tmp", p.tag));
@@ -374,6 +385,9 @@ impl Plan {
     const BPF_TOKEN_V6: &str = "fd7a:7374:6572:6973::/64";
 
     fn bpf_policy_present(&self, rules: &str) -> bool {
+        if !self.ipv6 {
+            return true;
+        }
         let priority = format!("{}:", self.priority);
         let table = self.table.to_string();
         rules.lines().any(|line| {
@@ -390,6 +404,9 @@ impl Plan {
     }
 
     fn bpf_route_present(&self, routes: &str) -> bool {
+        if !self.ipv6 {
+            return true;
+        }
         let table = self.table.to_string();
         routes.lines().any(|line| {
             let fields: Vec<_> = line.split_ascii_whitespace().collect();
@@ -401,8 +418,11 @@ impl Plan {
         })
     }
 
-    fn bpf_route(&self, op: &str) -> [String; 2] {
-        [
+    fn bpf_route(&self, op: &str) -> Vec<String> {
+        if !self.ipv6 {
+            return Vec::new();
+        }
+        vec![
             format!(
                 "-6 route {op} local {} dev lo proto 242 table {}",
                 Self::BPF_TOKEN_V6,
@@ -425,11 +445,13 @@ pub(super) fn apply_bpf(l: &Lease) -> Result<()> {
         tool("ip", &route)?;
     }
     super::daemon::stage(b'Y')?;
-    ensure!(
-        p.bpf_policy_present(&tool("ip", "-6 -N rule show")?)
-            && p.bpf_route_present(&tool("ip", "-6 -N route show table all")?),
-        "bpf IPv6 token routing verification failed"
-    );
+    if p.ipv6 {
+        ensure!(
+            p.bpf_policy_present(&tool("ip", "-6 -N rule show")?)
+                && p.bpf_route_present(&tool("ip", "-6 -N route show table all")?),
+            "bpf IPv6 token routing verification failed"
+        );
+    }
     super::daemon::stage(b'A')?;
     Ok(())
 }
@@ -449,6 +471,8 @@ struct Journal {
     table: u32,
     priority: u32,
     v4: u16,
+    #[serde(default = "ipv6_enabled")]
+    ipv6: bool,
     #[serde(default)]
     v6: Option<u16>,
     #[serde(default)]
@@ -486,6 +510,7 @@ impl Journal {
             table: self.table,
             priority: self.priority,
             v4: self.v4,
+            ipv6: self.ipv6,
             bpf: self.bpf,
         }
     }
@@ -721,18 +746,22 @@ fn sweep_orphans() -> Result<()> {
 fn remove_bpf(p: &Plan) -> Result<()> {
     ensure!(p.valid(), "invalid bridge plan");
     super::bridge::cleanup(p.uid, p.tag)?;
-    let rules = || tool("ip", "-6 -N rule show");
-    let routes = || tool("ip", "-6 -N route show table all");
-    let [route, rule] = p.bpf_route("del");
-    if rules().is_ok_and(|s| p.bpf_policy_present(&s)) {
-        let _ = tool("ip", &rule);
+    if p.ipv6 {
+        let rules = || tool("ip", "-6 -N rule show");
+        let routes = || tool("ip", "-6 -N route show table all");
+        let route = p.bpf_route("del");
+        for command in route.into_iter().rev() {
+            if command.contains(" rule del ") && rules().is_ok_and(|s| p.bpf_policy_present(&s))
+                || command.contains(" route del ")
+                    && routes().is_ok_and(|s| p.bpf_route_present(&s))
+            {
+                let _ = tool("ip", &command);
+            }
+        }
+        let failed = rules().map_or(true, |s| p.bpf_policy_present(&s))
+            || routes().map_or(true, |s| p.bpf_route_present(&s));
+        ensure!(!failed, "bpf route cleanup incomplete, journal retained");
     }
-    if routes().is_ok_and(|s| p.bpf_route_present(&s)) {
-        let _ = tool("ip", &route);
-    }
-    let failed = rules().map_or(true, |s| p.bpf_policy_present(&s))
-        || routes().map_or(true, |s| p.bpf_route_present(&s));
-    ensure!(!failed, "bpf route cleanup incomplete, journal retained");
     Ok(())
 }
 fn remove(uid: u32) -> Result<()> {
@@ -835,6 +864,7 @@ mod tests {
             mark: 1 << 29,
             table: 28400,
             v4: 8088,
+            ipv6: true,
             bpf: true,
         };
         assert!(plan.valid());
@@ -851,14 +881,23 @@ mod tests {
             "2 fd7a:7374:6572:6973::/64 dev lo table 28400 proto 241 metric 1024 pref medium"
         ));
         assert_eq!(
-            plan.bpf_route("add").map(|a| a.replace(" add ", " del ")),
+            plan.bpf_route("add")
+                .iter()
+                .map(|a| a.replace(" add ", " del "))
+                .collect::<Vec<_>>(),
             plan.bpf_route("del")
         );
+        let mut v4_only = plan.clone();
+        v4_only.ipv6 = false;
+        assert!(v4_only.bpf_route("add").is_empty());
+        assert!(v4_only.bpf_policy_present(""));
+        assert!(v4_only.bpf_route_present(""));
         // Legacy TPROXY/TUN journals remain parseable but are never applied.
         let legacy: Plan = serde_json::from_str(
             r#"{"uid":10101,"tag":5,"boot":"test","mark":33554432,"table":28400,"priority":9060,"v4":8088,"v6":9099,"include":[],"exclude":[],"lan":true,"bpf":false,"root_tun":true,"redirect_tcp":false,"capture_root_dns":false}"#,
         )
         .unwrap();
+        assert!(legacy.ipv6);
         assert!(!legacy.valid());
     }
 
@@ -880,6 +919,17 @@ mod tests {
         assert!(legacy_tun.sane());
         assert_eq!(legacy_tun.tun_name(), "lyr00000009");
         assert!(legacy_tun.root_tun);
+    }
+
+    #[test]
+    fn ipv4_only_bpf_journal_does_not_restore_ipv6_cleanup() {
+        let journal: Journal = serde_json::from_str(
+            r#"{"uid":10101,"tag":11,"boot":"test","mark":536870912,"table":28402,"priority":9062,"v4":8088,"ipv6":false,"bpf":true}"#,
+        )
+        .unwrap();
+        assert!(journal.sane());
+        assert!(!journal.plan().ipv6);
+        assert!(journal.plan().bpf_route("del").is_empty());
     }
 
     #[test]

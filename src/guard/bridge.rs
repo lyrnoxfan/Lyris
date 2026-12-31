@@ -293,6 +293,7 @@ pub(super) fn cleanup(uid: u32, tag: u32) -> Result<()> {
 fn config(
     uid: u32,
     lan: bool,
+    ipv6: bool,
     port: u16,
     bridge: u16,
     token: &str,
@@ -329,8 +330,10 @@ fn config(
         "tokenIpv6Prefix": "fd7a:7374:6572:6973::/64",
         "pinnedObjectDir": files.pins,
         "cgroupPath": "/sys/fs/cgroup",
-        "enableIpv6": true,
-        "enableDnsHijack": true,
+        "enableIpv6": ipv6,
+        // DNS hijack requires the helper's IPv6 listeners too. On an IPv4-only
+        // kernel, ordinary DNS still follows the same UID proxy policy.
+        "enableDnsHijack": ipv6,
         "maxTcpSessions": 2048,
         "maxUdpSessions": 2048,
         "maxUdpBindings": 4096,
@@ -343,13 +346,14 @@ fn config(
 
 struct BridgePortReservation {
     port: u16,
+    ipv6: bool,
     _tcp4: std::net::TcpListener,
     _udp4: std::net::UdpSocket,
-    _tcp6: socket2::Socket,
-    _udp6: socket2::Socket,
+    _tcp6: Option<socket2::Socket>,
+    _udp6: Option<socket2::Socket>,
 }
 
-fn pick_bridge_port(socks_port: u16) -> Result<BridgePortReservation> {
+fn pick_bridge_port(socks_port: u16, ipv6: bool) -> Result<BridgePortReservation> {
     use socket2::{Domain, Socket, Type};
     for _ in 0..16 {
         let tcp4 = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
@@ -360,28 +364,34 @@ fn pick_bridge_port(socks_port: u16) -> Result<BridgePortReservation> {
         let Ok(_udp4) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)) else {
             continue;
         };
-        let Ok(tcp6) = Socket::new(Domain::IPV6, Type::STREAM, None) else {
-            continue;
+        let (tcp6, udp6) = if ipv6 {
+            let Ok(tcp6) = Socket::new(Domain::IPV6, Type::STREAM, None) else {
+                continue;
+            };
+            if tcp6.set_only_v6(true).is_err()
+                || tcp6
+                    .bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())
+                    .is_err()
+            {
+                continue;
+            }
+            let Ok(udp6) = Socket::new(Domain::IPV6, Type::DGRAM, None) else {
+                continue;
+            };
+            if udp6.set_only_v6(true).is_err()
+                || udp6
+                    .bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())
+                    .is_err()
+            {
+                continue;
+            }
+            (Some(tcp6), Some(udp6))
+        } else {
+            (None, None)
         };
-        if tcp6.set_only_v6(true).is_err()
-            || tcp6
-                .bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())
-                .is_err()
-        {
-            continue;
-        }
-        let Ok(udp6) = Socket::new(Domain::IPV6, Type::DGRAM, None) else {
-            continue;
-        };
-        if udp6.set_only_v6(true).is_err()
-            || udp6
-                .bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())
-                .is_err()
-        {
-            continue;
-        }
         return Ok(BridgePortReservation {
             port,
+            ipv6,
             _tcp4: tcp4,
             _udp4,
             _tcp6: tcp6,
@@ -391,11 +401,42 @@ fn pick_bridge_port(socks_port: u16) -> Result<BridgePortReservation> {
     bail!("no free bridge port")
 }
 
+pub(super) fn ipv6_listeners_supported() -> Result<bool> {
+    use socket2::{Domain, Socket, Type};
+    fn unsupported(error: &std::io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::EADDRNOTAVAIL)
+        )
+    }
+    for ty in [Type::STREAM, Type::DGRAM] {
+        let socket = match Socket::new(Domain::IPV6, ty, None) {
+            Ok(socket) => socket,
+            Err(error) if unsupported(&error) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if let Err(error) = socket.set_only_v6(true) {
+            if unsupported(&error) {
+                return Ok(false);
+            }
+            return Err(error.into());
+        }
+        if let Err(error) = socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into()) {
+            if unsupported(&error) {
+                return Ok(false);
+            }
+            return Err(error.into());
+        }
+    }
+    Ok(true)
+}
+
 pub(super) async fn start(
     opt: &Options,
     tag: u32,
     port: u16,
     token: &str,
+    ipv6: bool,
 ) -> Result<tokio::process::Child> {
     daemon::stage(b'B')?;
     let files = Files::new(opt.uid, tag);
@@ -404,11 +445,19 @@ pub(super) async fn start(
     // staged and the helper performs its BPF probe. The previous code dropped
     // these sockets before a multi-second --probe, allowing another local
     // service to steal the candidate and make Root startup fail nondeterministically.
-    let bridge = pick_bridge_port(port)?;
+    let bridge = pick_bridge_port(port, ipv6)?;
     fs::DirBuilder::new().mode(0o700).create(&files.pins)?;
     crate::identity::private(
         &files.config,
-        &config(opt.uid, opt.lan, port, bridge.port, token, &files),
+        &config(
+            opt.uid,
+            opt.lan,
+            bridge.ipv6,
+            port,
+            bridge.port,
+            token,
+            &files,
+        ),
     )?;
     ensure!(
         timeout(
@@ -770,6 +819,7 @@ mod tests {
         let config = config(
             10101,
             true,
+            true,
             8088,
             12345,
             "00112233445566778899aabbccddeeff",
@@ -784,7 +834,7 @@ mod tests {
 
     #[test]
     fn reserved_bridge_port_stays_owned_across_probe_staging() -> Result<()> {
-        let reservation = pick_bridge_port(0)?;
+        let reservation = pick_bridge_port(0, true)?;
         let port = reservation.port;
         assert!(std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, reservation.port)).is_err());
         assert!(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, reservation.port)).is_err());
@@ -804,6 +854,27 @@ mod tests {
         let tcp4 = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
         let udp4 = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
         drop((tcp4, udp4));
+        Ok(())
+    }
+
+    #[test]
+    fn ipv4_only_bridge_does_not_require_ipv6_sockets() -> Result<()> {
+        let files = Files::new(10101, 2);
+        let config = config(
+            10101,
+            false,
+            false,
+            8088,
+            12345,
+            "00112233445566778899aabbccddeeff",
+            &files,
+        );
+        assert_eq!(config["enableIpv6"], false);
+        assert_eq!(config["enableDnsHijack"], false);
+        let reservation = pick_bridge_port(0, false)?;
+        assert!(!reservation.ipv6);
+        assert!(reservation._tcp6.is_none() && reservation._udp6.is_none());
+        assert!(std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, reservation.port)).is_err());
         Ok(())
     }
 

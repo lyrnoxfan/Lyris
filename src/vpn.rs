@@ -350,7 +350,7 @@ async fn forward_udp(
 #[cfg(test)]
 mod tun_throughput_bench {
     use super::*;
-    use std::os::fd::FromRawFd;
+    use std::{os::fd::FromRawFd, pin::Pin};
     use tokio::io::AsyncWriteExt;
 
     fn checksum(mut data: &[u8]) -> u16 {
@@ -585,6 +585,73 @@ mod tun_throughput_bench {
             assert_eq!(&packet[28..32], &index.to_be_bytes());
         }
         assert!(stack.next().await.is_none());
+        Ok(())
+    }
+
+    struct CountingSink {
+        packets: Arc<std::sync::atomic::AtomicUsize>,
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Sink<UdpMsg> for CountingSink {
+        type Error = io::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: UdpMsg) -> Result<(), Self::Error> {
+            self.packets
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.flushes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn vpn_udp_writer_amortizes_sink_flush_calls() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        let packets = Arc::new(AtomicUsize::new(0));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let sink = CountingSink {
+            packets: packets.clone(),
+            flushes: flushes.clone(),
+        };
+        let (tx, rx) = mpsc::channel(256);
+        let writer = tokio::spawn(udp_writer(rx, sink));
+        let src: SocketAddr = "10.77.0.2:40000".parse()?;
+        let dst: SocketAddr = "198.51.100.1:443".parse()?;
+        for index in 0..128u32 {
+            tx.try_send((index.to_be_bytes().to_vec(), src, dst))?;
+        }
+        drop(tx);
+        let (sent, outer_flushes) = writer.await??;
+        assert_eq!(sent, 128);
+        assert_eq!(packets.load(std::sync::atomic::Ordering::Relaxed), 128);
+        assert_eq!(
+            flushes.load(std::sync::atomic::Ordering::Relaxed),
+            outer_flushes
+        );
+        assert_eq!(flushes.load(std::sync::atomic::Ordering::Relaxed), 2);
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 # 开发状态 · Working state
 
-- 0.3.26 准备中：VPN TUN UDP writer 合并最多 64 个已排队 datagram 的 flush；稀疏流量立即发出。网络/Root 稳定性与 TCP socket admission 继承 0.3.25。
+- 0.3.27 准备中：Root 侦测 IPv6 listener 能力；没有 IPv6 socket/协议栈时只安装 IPv4 bpf2socks bridge，跳过 IPv6 token route。VPN UDP batching 已于 0.3.26 发布。
+- 0.3.26：已发布，TUN UDP writer 对已排队数据报批量 flush；128 包无损且计数 Sink 实测 2 次 flush。VPN TUN UDP writer 合并最多 64 个已排队 datagram 的 flush；稀疏流量立即发出。网络/Root 稳定性与 TCP socket admission 继承 0.3.25。
 - 0.3.25：已发布，增加 TUN TCP socket 上限与 SYN 4-tuple 去重、Root netlink egress flap 修复、bridge port reservation、TCP/UDP 独立服务端配额。分离服务端 TCP 与 UDP/DNS 全局流配额；缩短 bpf2socks 预检与绑定之间的竞争窗口，恢复失效的 netlink 监听。窗口扩大实验未显示稳定收益，保留原 TUN 默认值并在缓冲分配前约束 128 个驻留 TCP socket。已验证半开 SYN 占用名额、同 tuple 重传去重、RST 后名额回收；仍需以短连接 churn 压测确认长期 RSS。KernelSU 与 Android 公网测速仍待真机核验。
 - 0.3.24：Root 热修复：恢复旧 TPROXY/Root TUN journal 的精确迁移清理，补充无 journal 的 Lyris 孤儿规则扫描；修复 UID 0 DNS 被 bpf2socks 自环保护误丢弃；固定 token 监听地址回归测试；恢复经本机基准验证更快的 512 KiB TUN 窗口与 256 KiB relay ring。Rust、Android 单测、Lint、verify.sh 已通过，真机 KernelSU 与公网吞吐仍待复测。
 - 0.3.23：修复 0.3.22 bpf2socks `bridgeListenAddress` 误绑 `127.0.0.1` 导致 Root 完全不可用；恢复 `0.0.0.0` 并加回归测试。提升 TUN TCP 窗口至 4 MiB、内部环至 1 MiB，外层 H2 TCP 申请 4 MiB 缓冲并恢复发送容量预留，继续改善 VPN 高延迟吞吐。需客户端与 VPS 同时升级。

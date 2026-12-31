@@ -70,10 +70,11 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     ensure!((1..=2).contains(&response), "guard handshake failed");
     daemon::stage(b'S')?;
     let token = bridge::generate_token();
+    let ipv6 = bridge::ipv6_listeners_supported()?;
     let (tcp4, udp) = bridge::bind_loopback_pair()?;
     let port4 = tcp4.local_addr()?.port();
     daemon::stage(b'P')?;
-    let lock = rules::prepare(&opt, port4)?;
+    let lock = rules::prepare(&opt, port4, ipv6)?;
     let mut watchdog = Command::new(std::env::current_exe()?)
         .args(["watch", &opt.uid.to_string(), &lock.tag().to_string()])
         .stdin(Stdio::piped())
@@ -82,7 +83,7 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
     let result = async {
         daemon::stage(b'A')?;
         rules::apply_bpf(&lock)?;
-        let child = bridge::start(&opt, lock.tag(), port4, &token).await?;
+        let child = bridge::start(&opt, lock.tag(), port4, &token, ipv6).await?;
         session.write_u8(3).await?;
         daemon::stage(b'R')?;
         let (mut health, network) = session.into_split();

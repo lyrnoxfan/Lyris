@@ -1,3 +1,9 @@
+# 0.3.27
+
+- Root/bpf2socks 在 Android 没有可用 IPv6 listener/路由族时，退到纯 IPv4 bridge 配置；同时跳过 IPv6-only token policy route，仍由全局 UID policy 接管 IPv4/DNS。恢复 journal 也记住是否安装了 IPv6 route，避免 IPv4-only 设备在恢复时尝试删除 IPv6 资源。IPv4+IPv6 两种配置均有回归覆盖。
+- 保持 Root 唯一 bpf2socks 数据面、token bridge 地址、端口预留、legacy cleanup、netlink egress flap恢复；VPN TUN UDP 保持 0.3.26 的每批最多 64 datagram 合并 flush。
+- 本轮针对 IPv4-only 环境的失败条件补测；Android IPv4-only 真机仍需设备验证。
+
 # 0.3.26
 
 - VPN TUN UDP writer 从逐包 `send+flush` 改为直接写首包、排空最多 63 个已排队数据报后合并 flush；空闲/sparse traffic 不等待额外批次。128 包回归测试验证顺序、完整 payload 且最多两次 flush。
