@@ -1,3 +1,10 @@
+# 0.3.13 验证记录
+
+- 隔离 TUN 上启用 LYRIS_VPN_HANDOFF=1 和 LYRIS_VPN_TRANSPORT=tcp，保持应用 UDP 地址和目标不变。向核心发送切网通知后，0.3.12 仍使用旧的出口会话。0.3.13 发布构建连续三次验证切网前复用、切网后首包使用新会话并收到正确回包。模拟网络变更通知，未实际切换手机无线网络。
+- Root Unix 套接字转发测试验证直连 UDP 切网后的首包。独立 IPv4 TPROXY 接管、DNS、FakeIP 测试通过。IPv6 缺少 mangle 表，仅覆盖套接字、策略路由和原始目标。QUIC 双向端口变化及 250 ms 丢包迁移测试通过。
+- Linux x86_64 零附加 RTT 的真实 TUN 单轮测试，TCP 隧道 TCP 回显 875.50 Mbit/s，IPv4、IPv6 UDP 分别 163.45、103.72 Mbit/s。QUIC 隧道依次为 741.29、70.07、104.96 Mbit/s。回环速度不能推断 Android 公网吞吐。
+- Rust 73 项测试、Clippy、端到端、Web、设备模拟检查和多地址 QUIC 回归通过。未验证手机 Root 联网和公网 Cloudflare 时延。
+
 # 0.3.12 验证记录
 
 - v0.3.11 在本地 TCP DNS 监听和隔离 TUN 上均复现首条上游请求挂起后，第二条本地请求等待 1 秒超时。v0.3.12 发布构建通过 tests/dns_pipeline.py 和三轮 LYRIS_VPN_DNS_PIPELINE=1 真实 TUN 测试。校验按事务 ID 回包、分段读取和半关闭后应答。空闲 DNS 占用连接名额的回归测试通过。

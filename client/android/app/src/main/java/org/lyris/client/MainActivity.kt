@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.LinkProperties
 import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
@@ -86,20 +87,25 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     val probes = MutableStateFlow<Map<String, ProbeTiming>>(emptyMap())
 
     private val connectivity = app.getSystemService(ConnectivityManager::class.java)
-    private var probeNetwork = connectivity?.activeNetwork
+    private val probePath = connectivity?.activeNetwork.let { network ->
+        Handoff(network?.networkHandle, network?.let { connectivity?.getLinkProperties(it)?.signature() })
+    }
     var probeGeneration = 0L
         private set
 
     private val probeCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = switchNetwork(network)
+        override fun onAvailable(network: Network) {
+            if (probePath.available(network.networkHandle)) invalidateProbes()
+        }
         override fun onLost(network: Network) {
-            if (probeNetwork == network) switchNetwork(null)
+            if (probePath.lost(network.networkHandle)) invalidateProbes()
+        }
+        override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) {
+            if (probePath.properties(network.networkHandle, link.signature())) invalidateProbes()
         }
     }
 
-    private fun switchNetwork(network: Network?) {
-        if (network == probeNetwork) return
-        probeNetwork = network
+    private fun invalidateProbes() {
         probeGeneration++
         probes.value = emptyMap()
     }
@@ -165,7 +171,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
         val previousNodes = previous.nodes
         if (previous.preset != profile.preset || previous.custom != profile.custom) {
-            probes.value = emptyMap()
+            invalidateProbes()
         } else if (previousNodes != profile.nodes) {
             probes.value = retainProbes(previousNodes, profile.nodes, probes.value)
         }

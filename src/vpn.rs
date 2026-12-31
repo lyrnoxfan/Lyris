@@ -205,10 +205,10 @@ pub async fn serve(state: State) -> Result<()> {
                         entry => {
                             let Ok(slot)=app.limit.clone().try_acquire_owned() else {continue};
                             let (sender,receiver)=mpsc::channel(64);
-                            let (app,tx)=(app.clone(),tx.clone());
+                            let (app,tx,state)=(app.clone(),tx.clone(),state.clone());
                             tasks.spawn(async move{
                                 let _slot=slot;
-                                if forward_udp(app,pair,receiver,tx).await.is_err(){tracing::debug!("VPN UDP ended");}
+                                if forward_udp(app,state,pair,receiver,tx).await.is_err(){tracing::debug!("VPN UDP ended");}
                                 Some(pair)
                             });
                             entry.insert_entry(sender).into_mut()
@@ -262,22 +262,23 @@ fn payload_limit(dest: SocketAddr) -> usize {
 }
 async fn forward_udp(
     app: Arc<App>,
+    state: State,
     (source, dest): Pair,
     mut rx: mpsc::Receiver<Queued>,
     tx: mpsc::Sender<UdpMsg>,
 ) -> Result<()> {
     let target = Target::new(dest.ip().to_string(), dest.port())?;
-    let (mut packet, live) = timeout(SETUP * 2, app.udp(target, "vpn", None)).await??;
+    let mut flow = crate::client::UdpFlow::open(&app, target, "vpn", None).await?;
     let mut buf = Vec::new();
     loop {
         tokio::select! {
-            Some(bytes)=rx.recv()=>{packet.send(&bytes).await?;live.sent(bytes.len());}
-            body=packet.recv_owned(&mut buf,MTU)=>{
+            Some(bytes)=rx.recv()=>{flow.send(&state,&bytes).await?;}
+            body=flow.packet.recv_owned(&mut buf,MTU)=>{
                 let body=body?;
                 let n=body.len();
                 if n>payload_limit(dest){app.stats.queue_drops.fetch_add(1,Relaxed);continue}
                 tx.send((body,dest,source)).await?;
-                live.received(n);
+                flow.live.received(n);
             }
             _=tokio::time::sleep(IDLE)=>return Ok(())
         }

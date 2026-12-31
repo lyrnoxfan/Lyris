@@ -154,7 +154,9 @@ def run(tmp, stack):
     https.listen()
     thread(fixture, https, context)
     packets, packet = bind(stack)
-    thread(udp_fixture, packets, [], False)
+    handoff = os.getenv("LYRIS_VPN_HANDOFF") == "1"
+    if not handoff:
+        thread(udp_fixture, packets, [], False)
     node, logs, server = node_fixture(tmp, stack, "vpn")
     if mode := os.environ.get("LYRIS_VPN_TRANSPORT"):
         assert mode in ("tcp", "quic", "auto", "h2", "h3", "https")
@@ -210,6 +212,28 @@ def run(tmp, stack):
     attach(tmp, proc, fd)
     with socket.socket() as check:
         assert check.connect_ex((IP, mixed)) != 0
+    if handoff:
+        # Keep the application socket and target fixed. Only the exit's
+        # external association should change when a TCP tunnel is reset.
+        assert node["transport"] == "tcp"
+        fake = resolve("10.77.0.1", False)
+        packets.settimeout(5)
+        with socket.socket(type=socket.SOCK_DGRAM) as app:
+            app.settimeout(5)
+            sources = []
+            for payload in (b"before", b"steady", b"after"):
+                if payload == b"after":
+                    cli("network", "control.sock", cwd=tmp)
+                app.sendto(payload, (fake, packet))
+                body, src = packets.recvfrom(2048)
+                assert body == payload
+                sources.append(src)
+                packets.sendto(body, src)
+                assert app.recvfrom(2048) == (payload, (fake, packet))
+            assert sources[0] == sources[1]
+            assert sources[2] != sources[1], "reused the old TCP-backed UDP association"
+            print("PASS refresh on first datagram after handoff")
+        return
     if pipeline:
         check_pipeline("10.77.0.1", 53, resolver)
         return

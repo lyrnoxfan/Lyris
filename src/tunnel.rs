@@ -519,6 +519,7 @@ pub enum Packet {
     Socks {
         socket: UdpSocket,
         prefix: Vec<u8>,
+        scratch: Vec<u8>,
         control: TcpStream,
     },
 }
@@ -575,10 +576,17 @@ impl Packet {
             }
             Self::Quic(a) => a.mux.send(a.id, b).await?,
             Self::Framed { out, scratch, .. } => wire::write_packet(out, b, scratch).await?,
-            Self::Socks { socket, prefix, .. } => {
-                let mut d = prefix.clone();
-                d.extend(b);
-                socket.send(&d).await?;
+            Self::Socks {
+                socket,
+                prefix,
+                scratch,
+                ..
+            } => {
+                scratch.clear();
+                scratch.reserve(prefix.len() + b.len());
+                scratch.extend_from_slice(prefix);
+                scratch.extend_from_slice(b);
+                socket.send(scratch).await?;
             }
         }
         Ok(())
@@ -752,7 +760,6 @@ impl Peer {
         Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "QUIC path unavailable").into())
     }
     pub async fn changed(&self) {
-        clear_endpoint_cache();
         self.web.clear().await;
         let mut lock = self.conn.lock().await;
         *self.retry_after.lock().unwrap() = None;

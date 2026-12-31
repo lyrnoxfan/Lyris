@@ -9,6 +9,7 @@ use std::{
 };
 #[derive(Default)]
 pub struct Stats {
+    pub network_epoch: AtomicU64,
     pub tx: AtomicU64,
     pub rx: AtomicU64,
     pub rtt_ms: AtomicU64,

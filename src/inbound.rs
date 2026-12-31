@@ -269,6 +269,7 @@ pub async fn upstream_udp(up: &str, t: &Target) -> Result<Packet> {
     Ok(Packet::Socks {
         socket,
         prefix,
+        scratch: Vec::new(),
         control,
     })
 }

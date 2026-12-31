@@ -88,6 +88,55 @@ impl DnsRelay for Pool {
         bail!("no DNS route")
     }
 }
+// A connected UDP socket or stream tunnel cannot migrate to a new
+// interface. Reopen lazily, keeping the application socket and first packet.
+pub struct UdpFlow {
+    pub packet: Packet,
+    pub live: Live,
+    epoch: u64,
+    target: Target,
+    inbound: &'static str,
+    uid: Option<u32>,
+    stats: Arc<Stats>,
+}
+
+impl UdpFlow {
+    pub async fn open(
+        app: &App,
+        target: Target,
+        inbound: &'static str,
+        uid: Option<u32>,
+    ) -> Result<Self> {
+        let epoch = app.stats.network_epoch.load(Relaxed);
+        let (packet, live) = timeout(SETUP * 2, app.udp(target.clone(), inbound, uid)).await??;
+        Ok(Self {
+            packet,
+            live,
+            epoch,
+            target,
+            inbound,
+            uid,
+            stats: app.stats.clone(),
+        })
+    }
+
+    pub async fn send(&mut self, state: &State, bytes: &[u8]) -> Result<()> {
+        let epoch = self.stats.network_epoch.load(Relaxed);
+        if self.epoch != epoch {
+            if matches!(self.packet, Packet::Quic(_)) {
+                // Peer::changed rebinds and verifies the existing QUIC path.
+                self.epoch = epoch;
+            } else {
+                let app = state.borrow().clone();
+                *self = Self::open(&app, self.target.clone(), self.inbound, self.uid).await?;
+            }
+        }
+        self.packet.send(bytes).await?;
+        self.live.sent(bytes.len());
+        Ok(())
+    }
+}
+
 pub struct App {
     pub cfg: Client,
     pub dns: Dns,
@@ -161,8 +210,13 @@ impl App {
             limit,
         }))
     }
-    pub async fn changed(&self) {
+    pub fn invalidate_network(&self) {
         self.dns.network_changed();
+        crate::tunnel::clear_endpoint_cache();
+        self.stats.network_epoch.fetch_add(1, Relaxed);
+    }
+
+    pub async fn refresh_peers(&self) {
         // An unreachable peer must not postpone probes of all healthy paths.
         futures::future::join_all(self.pool.nodes.iter().map(|p| p.changed())).await;
     }
@@ -496,7 +550,7 @@ pub async fn run(file: &str, vpn: bool) -> Result<()> {
         "stop"=>serde_json::json!({"ok":true}),
         "apply" if applied=>serde_json::json!({"ok":true}),
         "reload" if reload().is_ok()=>serde_json::json!({"ok":true}),
-        "network"=>{let a=state.borrow().clone();tokio::spawn(async move{a.changed().await;});serde_json::json!({"ok":true})},
+        "network"=>{let a=state.borrow().clone();a.invalidate_network();tokio::spawn(async move{a.refresh_peers().await;});serde_json::json!({"ok":true})},
         _=>serde_json::json!({"error":"rejected"})
         };
         let _=timeout(Duration::from_millis(500),sock.write_all(format!("{response}\n").as_bytes())).await;

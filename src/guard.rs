@@ -275,6 +275,7 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
             let changes = tokio::sync::Notify::new();
             let incoming = async {
                 while matches!(local.read_u8().await, Ok(4)) {
+                    state.borrow().invalidate_network();
                     changes.notify_one();
                 }
             };
@@ -282,7 +283,7 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
                 loop {
                     changes.notified().await;
                     let current = state.borrow().clone();
-                    current.changed().await;
+                    current.refresh_peers().await;
                 }
             };
             tokio::select! { _=incoming=>{}, _=refresh=>{} }
@@ -309,20 +310,19 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
             server::transfer(Box::new(local), up, &live).await
         }
         (true, _) => {
-            let (mut up, live) = timeout(SETUP * 2, app.udp(t, "tproxy", origin.uid)).await??;
+            let mut flow = crate::client::UdpFlow::open(&app, t, "tproxy", origin.uid).await?;
             let mut down = Packet::framed(Box::new(local));
             let (mut a, mut b) = (vec![0; 65535], vec![0; 65535]);
             loop {
                 tokio::select! {
-                    n=up.recv(&mut a) => {
+                    n=flow.packet.recv(&mut a) => {
                         let n=n?;
                         down.send(&a[..n]).await?;
-                        live.received(n);
+                        flow.live.received(n);
                     },
                     n=down.recv(&mut b) => {
                         let n=n?;
-                        up.send(&b[..n]).await?;
-                        live.sent(n);
+                        flow.send(&state, &b[..n]).await?;
                     },
                     _=tokio::time::sleep(IDLE) => return Ok(()),
                 }
@@ -401,4 +401,47 @@ async fn slow_dns_does_not_block_next_question() -> Result<()> {
     assert_eq!(stats.root_dns_queries.load(Relaxed), 2);
     assert_eq!(stats.root_dns_failures.load(Relaxed), 1);
     Ok(())
+}
+
+#[tokio::test]
+async fn udp_handoff_reopens_path_without_losing_first_packet() -> Result<()> {
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let app = crate::client::App::new(
+        serde_json::from_str(r#"{"mode":"direct"}"#)?,
+        crate::stats::Stats::new(),
+    )?;
+    let (_tx, state) = tokio::sync::watch::channel(app.clone());
+    let (mut client, guard) = UnixStream::pair()?;
+    let task = tokio::spawn(handle(guard, app.clone(), state));
+    let result = timeout(Duration::from_secs(3), async {
+        client.write_u8(2).await?;
+        wire::send(
+            &mut client,
+            &Origin {
+                dest: echo.local_addr()?,
+                uid: Some(10001),
+                udp: true,
+            },
+        )
+        .await?;
+        let mut sources = vec![];
+        for n in 0..3u8 {
+            if n == 2 {
+                app.invalidate_network();
+            }
+            wire::write(&mut client, &[n]).await?;
+            let mut buf = [0; 8];
+            let (size, src) = echo.recv_from(&mut buf).await?;
+            assert_eq!(&buf[..size], &[n]);
+            sources.push(src);
+            echo.send_to(&[n], src).await?;
+            assert_eq!(wire::read(&mut client, 8).await?, vec![n]);
+        }
+        assert_eq!(sources[0], sources[1]);
+        assert_ne!(sources[1], sources[2]);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    task.abort();
+    result?
 }

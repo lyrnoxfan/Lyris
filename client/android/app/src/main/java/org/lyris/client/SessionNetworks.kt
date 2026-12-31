@@ -26,7 +26,7 @@ internal fun vpnConflictRequest(): NetworkRequest {
     return request.addTransportType(NetworkCapabilities.TRANSPORT_VPN).build()
 }
 
-private fun LinkProperties.signature() = LinkSignature(
+internal fun LinkProperties.signature() = LinkSignature(
     interfaceName, mtu, linkAddresses.map { it.toString() }.toSet(),
     dnsServers.mapNotNull { it.hostAddress }, isPrivateDnsActive, privateDnsServerName,
 )
