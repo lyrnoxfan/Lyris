@@ -41,7 +41,7 @@ private val LocalChinese = staticCompositionLocalOf { false }
     "local_mode" -> t("本地代理", "Local")
     "root_mode" -> "Root"
     "vpn_mode" -> "VPN"
-    "mainland" -> t("大陆直连", "Mainland China")
+    "mainland" -> t("规则分流", "Rule split")
     "vpn" -> t("检测到其他 VPN，已停止接管", "Stopped interception after detecting a VPN")
     "export" -> t("日志导出", "Report export")
     "suffix" -> t("域名后缀", "Suffix")
@@ -63,9 +63,7 @@ private val LocalChinese = staticCompositionLocalOf { false }
     "dynamic" -> t("动态取色", "Dynamic")
     "zh" -> "简体中文"
     "en" -> "English"
-    "proxy" -> t("全局代理", "Proxy")
-    "direct" -> t("全局直连", "Direct")
-    "rules" -> t("规则分流", "Rules")
+    "proxy" -> t("全局分流", "Global proxy")
     "block" -> t("拦截", "Block")
     "auto", "dns_auto" -> t("自动", "Auto")
     "balanced" -> t("均衡", "Balanced")

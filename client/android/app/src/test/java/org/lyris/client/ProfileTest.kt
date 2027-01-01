@@ -9,21 +9,31 @@ import java.security.SecureRandom
 import java.util.Base64
 
 class ProfileTest {
-    @Test fun automaticRootDomainDnsPreservesExplicitAndSplitPolicies() {
+    @Test fun interceptedModesUseDomainDnsForSplitRouting() {
         val p = Profile(nodes = listOf(node("entry")), root = true)
         fun config(profile: Profile) = JSONObject(profile.runtime(File("/private")))
-        assertEquals(5, config(p).getJSONObject("dns").getJSONObject("fake_ip").getInt("ttl"))
-        assertEquals("ipv4_only", config(p).getJSONObject("dns").getString("strategy"))
-        assertFalse(config(p.copy(root = false, vpn = true)).has("dns"))
-        for (mode in listOf("rules", "mainland")) {
-            val dns = config(p.copy(mode = mode)).getJSONObject("dns")
+        // Root and VPN interception both need FakeIP answers so the router can
+        // match the original hostname against the China domain list.
+        for (profile in listOf(
+            p, p.copy(mode = "mainland"),
+            p.copy(root = false, vpn = true), p.copy(root = false, vpn = true, mode = "mainland"),
+        )) {
+            val dns = config(profile).getJSONObject("dns")
+            assertEquals(5, dns.getJSONObject("fake_ip").getInt("ttl"))
             assertEquals("ipv4_only", dns.getString("strategy"))
-            assertFalse(dns.has("fake_ip"))
         }
-        assertFalse(config(p.copy(mode = "direct")).has("dns"))
+        // Local listeners carry hostnames themselves and keep real DNS answers.
+        assertFalse(config(p.copy(root = false, vpn = false)).has("dns"))
         val custom = p.copy(dns = """{"strategy":"ipv4_only"}""")
         assertFalse(config(custom).getJSONObject("dns").has("fake_ip"))
         assertEquals("ipv4_only", config(custom).getJSONObject("dns").getString("strategy"))
+        // Removed modes fold into rule split when an older profile is loaded.
+        for (legacy in listOf("rules", "direct")) {
+            val raw = JSONObject(Profile(nodes = listOf(node("entry"))).serialize().decodeToString())
+                .put("mode", legacy).toString().toByteArray()
+            assertEquals("mainland", Profile.deserialize(raw).mode)
+        }
+        assertEquals(listOf("proxy", "mainland"), MODES)
     }
 
     @Test fun rootAlwaysUsesBpf2socksWithoutDriverChoices() {
@@ -148,7 +158,7 @@ class ProfileTest {
         assertTrue(saved.needsRestart(active))
         assertTrue(active.needsRestart(saved))
         assertTrue(p.needsRestart(p.selected(exit)))
-        val switched = active.copy(mode = "direct").useSingleNode(exit)
+        val switched = active.useSingleNode(exit)
         assertNull(switched.chain)
         assertEquals("proxy", switched.mode)
         assertSame(exit, switched.nodes.first())
@@ -256,7 +266,7 @@ class ProfileTest {
         val paris = node("Paris").edited("Paris", "entry.example:443", "quic", "Lab")
         val berlin = node("Berlin").edited("Berlin", "relay.example:443", "tcp", "Lab")
         val oslo = node("Oslo").edited("Oslo", "exit.example:443", "quic", "Lab")
-        val initial = Profile(nodes = listOf(paris, berlin, oslo), mode = "direct")
+        val initial = Profile(nodes = listOf(paris, berlin, oslo))
         val hops = NodeChain("North", listOf("Paris", "Berlin", "Oslo"))
         val saved = initial.saveChain(null, hops, false)
         assertNull(saved.chain)

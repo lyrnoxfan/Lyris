@@ -1,15 +1,15 @@
 # 中国大陆路由数据 / Mainland routing data
 
-本目录是可独立使用的离线数据包。来源为 [Loyalsoldier/v2ray-rules-dat 202612300323](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/202612300323)。[构建流程](https://github.com/Loyalsoldier/v2ray-rules-dat/blob/752be7fe6bb03fb565970f68b8d8d11e652d65f0/.github/workflows/run.yml)合并域名表并转发独立 GeoIP 项目的文件。Lyris 仅提取两个域名分类和一个 IP 分类。原文件和输出的 SHA-256 均记录于 [pins.json](pins.json)。下载端依据 GitHub Release API 发布的摘要核对源文件，不自动接受 latest。
+本目录是可独立使用的离线数据包。来源为 [Loyalsoldier/v2ray-rules-dat 202612312203](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/202612312203)。[构建流程](https://github.com/Loyalsoldier/v2ray-rules-dat/blob/752be7fe6bb03fb565970f68b8d8d11e652d65f0/.github/workflows/run.yml)合并域名表并转发独立 GeoIP 项目的文件。Lyris 仅提取两个域名分类和一个 IP 分类。原文件和输出的 SHA-256 均记录于 [pins.json](pins.json)。下载端依据 GitHub Release API 发布的摘要核对源文件，不自动接受 latest。
 
-This is a standalone offline data package. It contains normalized extracts from the pinned [202612300323 release](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/202612300323). The [upstream workflow](https://github.com/Loyalsoldier/v2ray-rules-dat/blob/752be7fe6bb03fb565970f68b8d8d11e652d65f0/.github/workflows/run.yml) assembles domain lists and redistributes GeoIP artifacts. [pins.json](pins.json) records the GitHub release asset digests and both generated SHA-256 digests. There is no runtime update or DNS lookup in this matcher.
+This is a standalone offline data package. It contains normalized extracts from the pinned [202612312203 release](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/202612312203). The [upstream workflow](https://github.com/Loyalsoldier/v2ray-rules-dat/blob/752be7fe6bb03fb565970f68b8d8d11e652d65f0/.github/workflows/run.yml) assembles domain lists and redistributes GeoIP artifacts. [pins.json](pins.json) records the GitHub release asset digests and both generated SHA-256 digests. There is no runtime update or DNS lookup in this matcher.
 
 ## 许可、来源与改动 / Licensing, attribution and changes
 
-- `domains.idx` 取自 `geosite.dat`。由 Lyris 在 2026-12-30 转为排序文本，合并相同名称，保留 CN、GEOLOCATION-!CN 及排除属性的路由语义。依 [GPL v3](LICENSE-GPL-3.0.txt) 分发该派生数据及转换工具。源数据项目包括 Loyalsoldier、V2Ray、Felix Yan 与 GFWList 贡献者。
-- `networks.idx` 从 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) 的 `geoip.dat` 提取 CN 分类，由 Lyris 在 2026-12-30 转为排序 CIDR 文本。CN 段来自 Yifan Gao 的 [china-operator-ip](https://github.com/gaoyifan/china-operator-ip) 中已通过 BGP 宣告的前缀，保留其 MIT 声明。网络表依 [CC BY-SA 4.0](LICENSE-CC-BY-SA-4.0.txt) 分发。
-- `domains.idx` is a sorted textual rendition of the CN and GEOLOCATION-!CN categories from `geosite.dat`, with duplicate names combined. Lyris made these changes on 2026-12-30. The domain data and converter are distributed under GPL v3, with notices from Loyalsoldier, V2Ray, Felix Yan and GFWList contributors retained here.
-- `networks.idx` is a sorted CIDR transcription of the CN group in Loyalsoldier/geoip, derived from BGP announcements in Yifan Gao's china-operator-ip. Lyris made this conversion on 2026-12-30. The network data is distributed under CC BY-SA 4.0 with the original MIT notice preserved.
+- `domains.idx` 取自 `geosite.dat`。由 Lyris 在 2027-01-01 转为排序文本，合并相同名称，保留 CN、GEOLOCATION-!CN 及排除属性的路由语义。依 [GPL v3](LICENSE-GPL-3.0.txt) 分发该派生数据及转换工具。源数据项目包括 Loyalsoldier、V2Ray、Felix Yan 与 GFWList 贡献者。
+- `networks.idx` 从 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) 的 `geoip.dat` 提取 CN 分类，由 Lyris 在 2027-01-01 转为排序 CIDR 文本。CN 段来自 Yifan Gao 的 [china-operator-ip](https://github.com/gaoyifan/china-operator-ip) 中已通过 BGP 宣告的前缀，保留其 MIT 声明。网络表依 [CC BY-SA 4.0](LICENSE-CC-BY-SA-4.0.txt) 分发。
+- `domains.idx` is a sorted textual rendition of the CN and GEOLOCATION-!CN categories from `geosite.dat`, with duplicate names combined. Lyris made these changes on 2027-01-01. The domain data and converter are distributed under GPL v3, with notices from Loyalsoldier, V2Ray, Felix Yan and GFWList contributors retained here.
+- `networks.idx` is a sorted CIDR transcription of the CN group in Loyalsoldier/geoip, derived from BGP announcements in Yifan Gao's china-operator-ip. Lyris made this conversion on 2027-01-01. The network data is distributed under CC BY-SA 4.0 with the original MIT notice preserved.
 - 两份索引本身即完整可编辑 UTF-8 源文件。分发时保留整个目录。各数据许可独立于 Lyris 应用。没有上游背书、地域准确性或持续可用性保证。
 - Both indices are the complete editable UTF-8 sources of the supplied tables. Redistribute the whole directory with notices and converter. These data licenses are independent of the application. No upstream endorsement, geolocation accuracy or continued availability is implied.
 
@@ -25,7 +25,7 @@ These revisions were inspected for provenance and notices. Upstream builds use m
 | [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip/tree/18316e94e87170d4888258b87d1920e05ff2b721) | `18316e94e871` | [CC-BY-SA-4.0](LICENSE-CC-BY-SA-4.0.txt) |
 | [felixonmars/dnsmasq-china-list](https://github.com/felixonmars/dnsmasq-china-list/tree/cec9ce1eb38bc8feced1282cf494a82e4e8b1e5f) | `cec9ce1eb38b` | [WTFPL-2.0](LICENSE-WTFPL-2.0.txt) |
 | [gfwlist/gfwlist](https://github.com/gfwlist/gfwlist/tree/5655e711d6ee48678d03e12865d22b0d8c908e2f) | `5655e711d6ee` | [LGPL-2.1](LICENSE-LGPL-2.1.txt) |
-| [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat/tree/752be7fe6bb03fb565970f68b8d8d11e652d65f0) | `752be7fe6bb0` | [GPL-3.0](LICENSE-GPL-3.0.txt) |
+| [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/202612312203) | `202612312203` | [GPL-3.0](LICENSE-GPL-3.0.txt) |
 
 ## 文件格式 / File format
 

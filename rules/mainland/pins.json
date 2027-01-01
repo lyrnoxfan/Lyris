@@ -1,17 +1,17 @@
 {
   "counts": {
-    "CN": 108609,
-    "GEOLOCATION-!CN": 27252,
-    "ipv4": 4111,
-    "ipv6": 1293
+    "CN": 108656,
+    "GEOLOCATION-!CN": 27259,
+    "ipv4": 4102,
+    "ipv6": 1305
   },
   "inputs": {
-    "geoip.dat": "ee2eef2e340ee28729eb2a81929e20fc4662a98151f893f1a04bf4b275606ffc",
-    "geosite.dat": "24de91c4c32051e2f8425a6596b3575374b3afe5a1fd22379d394451d78c977e"
+    "geoip.dat": "3886f20a9b8bc0f3e0eddac56b400f6d2a8ea1b31a2537d59e9872ae7826070d",
+    "geosite.dat": "908330c5c5a0febb2049a21e38399638171241d2f8ddd8b8b71f42acad227243"
   },
   "outputs": {
-    "domains.idx": "efd4a70fac925b743301813eb9df606861760470280c5deb940ba5e76f7ca829",
-    "networks.idx": "94176ac1bee29f219139c7a942d266ce8c79c4c115ba2497e68fff09258cbb3d"
+    "domains.idx": "f4fbcd540c94d2cf7d73db2be3f33a88ca3560dcc351628cf5ccc424f007b67d",
+    "networks.idx": "d486003f99234eb1d2c6e1ac3d3f5c12d411de8b6eb289dc7773787ffe4f92ff"
   },
-  "tag": "202612300323"
+  "tag": "202612312203"
 }

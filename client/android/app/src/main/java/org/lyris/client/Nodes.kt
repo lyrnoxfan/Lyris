@@ -205,7 +205,6 @@ private const val CHAINS = "\u0000"
 
 @Composable private fun QuickControls(
     state: EngineState, busy: Boolean, checking: Boolean, canTest: Boolean, probe: () -> Unit, toggle: () -> Unit,
-    quality: () -> Unit,
 ) {
     val action = when {
         state.problem == "recover" -> t("紧急恢复", "Emergency recovery")
@@ -223,11 +222,6 @@ private const val CHAINS = "\u0000"
     ) {
         Row(Modifier.padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (state.running) {
-                IconButton(onClick = quality, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Rounded.MonitorHeart, t("连接质量", "Connection quality"), Modifier.size(22.dp), tint = colors.primary)
-                }
-            }
             IconButton(onClick = probe, enabled = !checking && canTest && !busy, modifier = Modifier.size(48.dp),
                 colors = IconButtonDefaults.iconButtonColors(contentColor = colors.primary)) {
                 if (checking) CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
@@ -251,14 +245,13 @@ private const val CHAINS = "\u0000"
 
 @Composable fun Nodes(
     p: Profile, model: AppModel, state: EngineState, busy: Boolean, toggle: () -> Unit,
-    status: () -> Unit, show: (String) -> Unit, buildChain: (List<String>) -> Unit,
+    show: (String) -> Unit, buildChain: (List<String>) -> Unit,
 ) {
     var edit by remember { mutableStateOf<Node?>(null) }
     var share by remember { mutableStateOf<Node?>(null) }
     var chainShare by remember { mutableStateOf<NodeChain?>(null) }
     var deleteChain by remember { mutableStateOf<NodeChain?>(null) }
     var switchTo by remember { mutableStateOf<Node?>(null) }
-    var resumeChain by remember { mutableStateOf<NodeChain?>(null) }
     var remove by remember { mutableStateOf(emptySet<String>()) }
     // Kotlin's plus/minus preserve insertion order. The chain editor starts
     // with the first node the user chose as entry, including across searches.
@@ -320,11 +313,11 @@ private const val CHAINS = "\u0000"
     }
     fun selectOne(n: Node) {
         if (check.isNotEmpty()) check = if (n.name in check) check - n.name else check + n.name
-        else if (p.chain != null || p.mode == "direct") switchTo = n
+        else if (p.chain != null) switchTo = n
         else if (p.nodes.firstOrNull() !== n) model.save { it.selected(n) }
     }
     BackHandler(enabled = check.isNotEmpty() && remove.isEmpty()) { check = emptySet() }
-    val empty = p.nodes.isEmpty() && p.mode != "direct" && !state.running && state.problem.isBlank()
+    val empty = p.nodes.isEmpty() && !state.running && state.problem.isBlank()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 520.dp
         val controlsVisible = !empty && check.isEmpty()
@@ -342,7 +335,7 @@ private const val CHAINS = "\u0000"
                         else -> colors.outline.copy(alpha = .55f)
                     }
                     Surface(
-                        modifier = Modifier.heightIn(min = 38.dp).clip(CircleShape).clickable(onClick = status),
+                        modifier = Modifier.heightIn(min = 38.dp).clip(CircleShape),
                         shape = CircleShape,
                         color = colors.surfaceContainerLow,
                         border = cardBorder(state.running),
@@ -352,13 +345,9 @@ private const val CHAINS = "\u0000"
                             StatusDot(dotColor, active = state.running || state.problem.isNotBlank(), size = 7.dp)
                             Spacer(Modifier.width(5.dp))
                             val mode = if (p.root) "Root" else if (p.vpn) "VPN" else label("local_mode")
-                            val route = if (p.mode == "direct") " · " + label("direct") else ""
-                            Text(label(state.phase.name) + " · " + mode + route, fontSize = 12.5.sp, fontWeight = FontWeight.Medium,
+                            Text(label(state.phase.name) + " · " + mode, fontSize = 12.5.sp, fontWeight = FontWeight.Medium,
                                 color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false))
-                            Spacer(Modifier.width(2.dp))
-                            Icon(Icons.Rounded.ChevronRight, t("查看状态", "View status"),
-                                Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                         }
                     }
                 }
@@ -477,19 +466,15 @@ private const val CHAINS = "\u0000"
                     }
                 }
                 items(chains, key = { "chain/" + it.name }) { chain ->
-                    val active = p.mode != "direct" && p.activeChain == chain.name
+                    val active = p.activeChain == chain.name
                     ProxyRow(chain.name, chain.path, "Chain", active, isChain = true,
                         click = {
-                            when {
-                                p.mode == "direct" -> resumeChain = chain
-                                active -> show("chains")
-                                else -> model.save { it.activate(chain.name) }
-                            }
+                            if (active) show("chains") else model.save { it.activate(chain.name) }
                         }, copy = { chainShare = chain }, edit = { show("chain_edit:" + p.chains.indexOf(chain)) },
                         delete = { deleteChain = chain })
                 }
                 items(shown, key = { "node/" + it.name }) { n ->
-                    val selected = p.mode != "direct" && p.chain == null && n === p.nodes.firstOrNull()
+                    val selected = p.chain == null && n === p.nodes.firstOrNull()
                     ProxyRow(n.name, n.address, if (n.transport == "quic") "UDP · QUIC" else label(n.transport), selected,
                         groupLabel = if (activeGroup == null && groups.size > 1) n.group else "",
                         timing = probes[n.name],
@@ -501,25 +486,14 @@ private const val CHAINS = "\u0000"
         }
         if (controlsVisible) Box(Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 7.dp)
             .testTag("node-controls")) {
-            QuickControls(state, busy, checking, shown.isNotEmpty(), ::probe, toggle) { show("diagnostics") }
-        }
-    }
-    resumeChain?.let { chain ->
-        Panel(t("切换到全局代理", "Switch to Proxy"), { resumeChain = null }, t("切换", "Switch"), {
-            model.save(completed = { resumeChain = null }) { it.activate(chain.name) }
-        }) {
-            Hint(t("退出全局直连并使用以下链路。", "Leave Direct mode and use this chain."))
-            Text(chain.path)
+            QuickControls(state, busy, checking, shown.isNotEmpty(), ::probe, toggle)
         }
     }
     switchTo?.let { n ->
-        val direct = p.mode == "direct"
-        val title = if (direct) t("切换到全局代理", "Switch to Proxy") else t("切换到单节点", "Use one node")
-        Panel(title, { switchTo = null }, t("切换", "Switch"), {
+        Panel(t("切换到单节点", "Use one node"), { switchTo = null }, t("切换", "Switch"), {
             model.save(completed = { switchTo = null }) { it.useSingleNode(n) }
         }) {
-            if (direct) Hint(t("退出全局直连，改用 ${n.name}。", "Leave Direct mode and use ${n.name}."))
-            else Hint(t("停用当前链路并首选 ${n.name}。", "Disable this chain and prefer ${n.name}."))
+            Hint(t("停用当前链路并首选 ${n.name}。", "Disable this chain and prefer ${n.name}."))
             Hint(t("若它不可用，将尝试其他单节点。", "Other individual nodes may be tried if it fails."))
         }
     }

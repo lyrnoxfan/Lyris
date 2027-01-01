@@ -12,21 +12,19 @@ import java.util.zip.ZipOutputStream
 
 class SessionPolicyTest {
     @Test fun samplingIsDrivenOnlyByVisibleConsumers() {
-        assertEquals(Page.STATUS, Page.CONNECTIONS.tab)
-        assertEquals(Page.STATUS, Page.CONNECTIONS.back)
-        assertEquals(Page.NODES, Page.STATUS.back)
+        assertEquals(listOf(Page.NODES, Page.ROUTING, Page.SETTINGS), Page.entries)
+        assertEquals(Page.NODES, Page.SETTINGS.back)
         var wakes = 0
         val demand = ScreenDemand { wakes++ }
         val one = Any()
         val two = Any()
         assertNull(demand.current.delayMs(false))
-        for (page in listOf(Page.NODES, Page.ROUTING, Page.SETTINGS)) assertEquals(Sampling.PAUSED, samplingFor(page, ""))
-        assertEquals(Sampling.PAUSED, samplingFor(Page.CONNECTIONS, "logs"))
-        assertEquals(Sampling.SUMMARY, samplingFor(Page.NODES, "diagnostics"))
-        demand.update(one, samplingFor(Page.STATUS, ""))
+        for (page in Page.entries) assertEquals(Sampling.PAUSED, samplingFor(page, ""))
+        assertEquals(Sampling.PAUSED, samplingFor(Page.NODES, "dns"))
+        demand.update(one, Sampling.SUMMARY)
         assertEquals(1000L, demand.current.delayMs(false))
         assertEquals(2000L, demand.current.delayMs(true))
-        demand.update(two, samplingFor(Page.CONNECTIONS, ""))
+        demand.update(two, Sampling.CONNECTIONS)
         assertEquals(Sampling.CONNECTIONS, demand.current)
         demand.update(one, Sampling.PAUSED)
         assertEquals(2, wakes)

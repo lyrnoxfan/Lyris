@@ -175,7 +175,6 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
     var text by remember {
         mutableStateOf(when (sheet) {
             "rules" -> JSONArray(p.rules).toString(2)
-            "upstreams" -> JSONObject(p.upstreams).toString(2)
             "preset" -> JSONObject(p.custom.ifBlank {
                 """{"mode":"adaptive","cc":"cubic","data_shards":8,"parity_shards":2,"max_extra_percent":30,"window_mib":8,"keepalive_secs":20,"datagram_buffer_kib":256}"""
             }).toString(2)
@@ -186,7 +185,6 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
         "preset" -> t("性能预设", "Performance")
         "appearance" -> t("外观与语言", "Appearance")
         "rules" -> t("规则编辑器", "Rule editor")
-        "upstreams" -> t("其他出站", "Other outbounds")
         else -> t("资源限制", "Resource limits")
     }
     val valid = remember(sheet, preset, customColor, port, dnsPort, limit, text) {
@@ -198,7 +196,6 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                 val arr = JSONArray(boundedJson(text))
                 arr.length() <= 1024 && (0 until arr.length()).all { arr.getJSONObject(it).getString("outbound").isNotBlank() }
             }.getOrDefault(false)
-            "upstreams" -> runCatching { JSONObject(boundedJson(text)) }.isSuccess
             else -> true
         }
     }
@@ -208,7 +205,6 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                 "appearance" -> it.copy(theme = theme, language = language, accent = customColor.ifBlank { accent })
                 "preset" -> it.copy(preset = preset, custom = if (preset == "custom") text else p.custom)
                 "rules" -> it.copy(rules = text)
-                "upstreams" -> it.copy(upstreams = text)
                 else -> it.copy(localPort = port.toInt(), dnsPort = dnsPort.toInt(), limits = limit.toInt())
             }
         }
@@ -277,12 +273,6 @@ internal fun isValidLimits(port: String, dnsPort: String, limit: String): Boolea
                 } else {
                     Hint(t("端口仅在本地模式监听。请选择两个不同的端口，范围 1024–65535。", "Ports apply only in local mode. Choose two different ports within 1024–65535."))
                 }
-            }
-            "upstreams" -> {
-                Hint(t("键是规则引用的出站名，值为 http://IP:端口 或 socks5://IP:端口。客户端多跳请在节点页选择已有节点。",
-                    "Map outbound names to http://IP:port or socks5://IP:port. Build a Lyris chain from existing nodes in Nodes."))
-                JsonField(text, { text = it }, "JSON")
-                if (!valid) Hint(t("请输入有效的 JSON 对象。", "Enter a valid JSON object."), true)
             }
             else -> {
                 Hint(rulePriority(p.mode))

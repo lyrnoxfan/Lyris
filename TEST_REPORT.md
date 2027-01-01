@@ -1,3 +1,9 @@
+# 0.4.15 验证记录
+
+- 规则数据更新到 Loyalsoldier/v2ray-rules-dat 202612312203，`rules/mainland/update.py --verify` 通过；`cargo test --locked --lib mainland` 4 项通过。
+- Android 单元测试 34 项全部通过（Robolectric SDK 37 + JDK 26，Gradle 9.7.1 离线，aapt2 包装器）。覆盖：VPN/Root（含规则分流）均生成 FakeIP DNS 配置、本地监听不启用 FakeIP、旧 `rules`/`direct` 归入 `mainland`、仅剩 proxy/mainland 两种模式、三页导航与精简后的路由界面。
+- 真机复测待发布 APK 安装后进行：VPN 与 Root 下国内域名直连、国外域名走代理及自定义规则优先级。
+
 # 0.4.14 验证记录
 
 - 真机：Android 17（SDK 37）、RMX8899、Wi‑Fi 6 链路 2161 Mbps、宽带 1000 Mbps、VPS 172.245.11.87:9443（加拿大，RTT 约 250–300 ms）。用 0.4.14 核心在手机本地代理模式（不经 VPN/root 接管）连接同一 H2 节点，Cloudflare 测速文件 10 秒采样：0.4.13（池 6）8/16 流 474/501 Mbps；0.4.14（池 64、预热 8）8/16/32 流 640/795/939 Mbps。单流约 50 Mbps，受单条 TCP 连接的拥塞窗口限制；同一节点 H3 池 3 时单流 202、16 流 674 Mbps。手机 CPU 非瓶颈（liblyris 约 10%）。

@@ -158,12 +158,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         if (previous == profile) return
         if (network) check(!Engine.state.value.busy)
         val restart = withContext(Dispatchers.IO) {
-            if (network) {
-                val check = when {
-                    profile.nodes.isEmpty() && profile.mode != "direct" -> profile.copy(mode = "direct")
-                    else -> profile
-                }
-                native.checkConfig(check)
+            if (network && profile.nodes.isNotEmpty()) {
+                native.checkConfig(profile)
             }
             val changed = network && previous.needsRestart(profile)
             Vault.save(ctx, profile)
@@ -177,7 +173,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
         config.value = profile
         if (restart && Engine.state.value.running) {
-            val stop = profile.mode != "direct" && profile.nodes.isEmpty()
+            val stop = profile.nodes.isEmpty()
             if (!stop && previous.canApplyToRoot(profile) && DetachedRoot.replace(ctx, profile)) return
             if (Engine.state.value.running) Engine.action(ctx, if (stop) "stop" else "restart")
         }

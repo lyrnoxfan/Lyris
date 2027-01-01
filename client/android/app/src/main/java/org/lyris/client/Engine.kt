@@ -32,6 +32,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
 
+internal const val SAMPLE_EXPIRY_MS = 5_000L
 enum class Phase { OFF, STARTING, RUNNING, STOPPING, ERROR }
 data class Link(
     val id: Long?, val target: String, val network: String, val outbound: String, val rule: Int?,
@@ -58,7 +59,6 @@ data class Reading(
     val rootUidRejected: Long? = null, val bridgeLoopRejections: Long? = null,
     val fakeipMisses: Long? = null,
     val rootDriver: String? = null,
-    val quality: ConnectionQuality? = null,
     val h3Fallbacks: Long? = null,
     val rootTcpDns: Long? = null, val rootTcpBlocked: Long? = null,
     val rootUdpRefused: Long? = null, val rootUdpTimeout: Long? = null,
@@ -115,7 +115,6 @@ data class Reading(
             j.counter("root_uid_rejected"), j.counter("bridge_loop_rejections"),
             j.counter("fakeip_misses"),
             j.valueOrNull("root_driver"),
-            ConnectionQuality.read(j, time, if (continuous && resets == networkResets) quality else null),
              j.counter("h3_fallbacks"), j.counter("root_tcp_dns"), j.counter("root_tcp_blocked"),
              j.counter("root_udp_refused"), j.counter("root_udp_timeout"),
              j.counter("root_tcp_exit_timeout"), j.counter("root_tcp_local_timeout"),
@@ -425,7 +424,7 @@ class ProxyService : VpnService() {
             zh = profile.isChinese()
             problem = "config"
             require(!profile.reviewRequired)
-            require(profile.mode == "direct" || profile.nodes.isNotEmpty())
+            require(profile.nodes.isNotEmpty())
             if (attachOnly && !profile.root) throw RecoveryNeeded()
             if (profile.root) {
                 problem = "guard"

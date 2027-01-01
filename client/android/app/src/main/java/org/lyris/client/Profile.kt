@@ -30,7 +30,7 @@ const val WEB_URI = "lyris://w/"
 const val SHORT_URI = "lyris://s/"
 fun isInvitation(text: String) = text.startsWith(INVITE_URI) || text.startsWith(SHORT_URI) || text.startsWith(WEB_URI)
 private const val KEY = "lyris.profiles.v1"
-val MODES = listOf("proxy", "rules", "mainland", "direct")
+val MODES = listOf("proxy", "mainland")
 val PRESETS = listOf("auto", "balanced", "performance", "latency", "weak", "power", "custom")
 private fun encode(bytes: ByteArray) = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 private fun decode(text: String): ByteArray = Base64.getUrlDecoder().decode(text).also {
@@ -272,12 +272,11 @@ data class Profile(
     fun saveChain(original: String?, item: NodeChain, activate: Boolean): Profile {
         require(original == null || chains.any { it.name == original })
         val updated = if (original == null) chains + item else chains.map { if (it.name == original) item else it }
-        return copy(chains = updated, mode = if (activate && mode == "direct") "proxy" else mode,
+        return copy(chains = updated,
             activeChain = if (activate || original != null && original == activeChain) item.name else activeChain)
     }
 
-    fun activate(name: String?) = copy(activeChain = name,
-        mode = if (name != null && mode == "direct") "proxy" else mode)
+    fun activate(name: String?) = copy(activeChain = name)
 
     fun edited(previous: String, item: Node): Profile {
         require(nodes.any { it.name == previous })
@@ -286,10 +285,10 @@ data class Profile(
         })
     }
 
-    // Used after explicit confirmation when leaving Direct or a saved chain.
+    // Used after explicit confirmation when leaving a saved chain.
     internal fun useSingleNode(node: Node): Profile {
         require(node in nodes)
-        return copy(activeChain = null, mode = if (mode == "direct") "proxy" else mode).selected(node)
+        return copy(activeChain = null).selected(node)
     }
 
     fun selected(node: Node): Profile {
@@ -317,7 +316,7 @@ data class Profile(
         if (this == next) return false
         if (chain?.hops != next.chain?.hops || nodes.size != next.nodes.size ||
             nodes.indices.any { !nodes[it].sameConfig(next.nodes[it]) }) return true
-        val global = mode == "direct" || mode == "proxy"
+        val global = mode == "proxy"
         return copy(
             nodes = next.nodes, chains = next.chains, activeChain = next.activeChain,
             rules = if (global) next.rules else rules,
@@ -329,16 +328,15 @@ data class Profile(
     internal fun canApplyToRoot(next: Profile) = root && next.root && !next.reviewRequired &&
         lan == next.lan && limits == next.limits && localPort == next.localPort && dnsPort == next.dnsPort
 
-    // Give intercepted apps short-lived synthetic answers. The exit resolves
-    // the original hostname when a connection is opened. Never replace a
-    // configured resolver or change direct, split, VPN or shared-device DNS.
-    internal val rootDomainDns get() = root && mode == "proxy" &&
-        nodes.isNotEmpty() && dns.isBlank()
+    // Give intercepted apps short-lived synthetic answers so the router can
+    // match the original hostname (China domain list) before the connection is
+    // dialed. Local listeners keep real addresses; they carry hostnames.
+    internal val domainDns get() = (root || vpn) && nodes.isNotEmpty() && dns.isBlank()
 
     fun runtime(dir: File): String {
         require(!reviewRequired)
         require(!hasRetiredConditions(JSONArray(rules)))
-        require(mode == "direct" || nodes.isNotEmpty())
+        require(nodes.isNotEmpty())
         return JSONObject()
             .put("listen", "127.0.0.1:$localPort")
             .put("dns_listen", "127.0.0.1:$dnsPort")
@@ -349,13 +347,12 @@ data class Profile(
             .put("rules", JSONArray(rules)).put("max_connections", limits)
             .put("upstreams", JSONObject(upstreams)).apply {
                 if (root) put("guard", File(dir, "guard.sock").absolutePath)
-                if (root && mode != "direct" && dns.isBlank()) {
-                    // Root interception must not depend on synthetic IPv6 routes.
-                    // Apps use the IPv4 synthetic/direct path while the exit
-                    // server still resolves and reaches IPv6-only destinations.
-                    put("dns", JSONObject().put("strategy", "ipv4_only").apply {
-                        if (rootDomainDns) put("fake_ip", JSONObject().put("ttl", 5))
-                    })
+                if (domainDns) {
+                    // Interception must not depend on synthetic IPv6 routes.
+                    // Apps use IPv4 synthetic answers; the exit still resolves
+                    // and reaches IPv6-only destinations when proxying.
+                    put("dns", JSONObject().put("strategy", "ipv4_only")
+                        .put("fake_ip", JSONObject().put("ttl", 5)))
                 } else if (dns.isNotBlank()) put("dns", JSONObject(dns))
                 if (preset == "custom") put("custom", JSONObject(custom))
             }.toString().also { require(it.toByteArray().size <= MAX_CONFIG) }
@@ -394,7 +391,8 @@ data class Profile(
                     val g = n.remove("group") as String
                     Node(n.toString(), g)
                 },
-                mode = j.getString("mode"), preset = j.getString("preset"), root = !restricted && j.getBoolean("root"), vpn = !restricted && j.optBoolean("vpn", false),
+                mode = j.getString("mode").let { if (it == "proxy") it else "mainland" },
+                preset = j.getString("preset"), root = !restricted && j.getBoolean("root"), vpn = !restricted && j.optBoolean("vpn", false),
                 lan = j.getBoolean("lan"), reviewRequired = restricted,
                 rules = j.getString("rules"), dns = j.getString("dns"), custom = j.getString("custom"),
                 upstreams = j.getString("upstreams"), theme = j.getString("theme"),

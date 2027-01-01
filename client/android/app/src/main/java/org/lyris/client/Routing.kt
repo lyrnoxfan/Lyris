@@ -41,7 +41,7 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
 @Composable private fun TrafficModes(current: String, choose: (String) -> Unit) {
     SectionCard {
         Column(Modifier.fillMaxWidth().selectableGroup()) {
-            for (mode in listOf("proxy", "mainland", "rules", "direct")) {
+            for (mode in listOf("proxy", "mainland")) {
                 val active = mode == current
                 if (mode != "proxy") InsetDivider()
                 Row(
@@ -52,19 +52,14 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Icon(when (mode) {
-                        "proxy" -> Ink.nodes
-                        "mainland" -> Ink.globe
-                        "rules" -> Ink.routes
-                        else -> Ink.direct
-                    }, null, Modifier.size(21.dp), if (active) colors.primary else colors.onSurfaceVariant)
+                    Icon(if (mode == "proxy") Ink.nodes else Ink.globe, null, Modifier.size(21.dp),
+                        if (active) colors.primary else colors.onSurfaceVariant)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(label(mode), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         Text(when (mode) {
-                            "proxy" -> t("所有接管的流量都走所选节点", "Send captured traffic through the selected proxy")
-                            "mainland" -> t("大陆网站直连，其他网站走代理", "Connect directly in mainland China and proxy other sites")
-                            "rules" -> t("按自定义规则分流，其余走代理", "Use your rules and proxy unmatched traffic")
-                            else -> t("不经过代理节点", "Connect without a proxy")
+                            "proxy" -> t("所有接管的流量都走所选节点", "Send all captured traffic through the selected proxy")
+                            else -> t("国内网站和 IP 直连，其他走代理；自定义规则优先",
+                                "China sites and IPs direct, others proxied. Custom rules come first.")
                         }, fontSize = 13.sp, lineHeight = 18.sp, color = colors.onSurfaceVariant)
                     }
                     RadioButton(selected = active, onClick = null)
@@ -76,13 +71,12 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
 
 @Composable fun Routes(p: Profile, model: AppModel, show: (String) -> Unit) {
     val rules = remember(p.rules) { JSONArray(p.rules) }
-    var advanced by rememberSaveable { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         Heading(t("路由", "Routing"))
-        Subhead(t("哪些流量走代理？", "Choose what to proxy"))
+        Subhead(t("分流方式", "Routing mode"))
         TrafficModes(p.mode) { mode -> model.save { it.copy(mode = mode) } }
-        if (p.mode == "mainland" || p.mode == "rules") {
+        if (p.mode == "mainland") {
             Spacer(Modifier.height(12.dp))
             SectionCard {
                 Option(Ink.routes, t("自定义规则", "Custom rules") + " · ${rules.length()}",
@@ -97,51 +91,27 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
         SectionCard {
             Option(Ink.globe, t("域名解析", "DNS"), when {
                 p.dns.isNotBlank() -> t("自定义 DNS", "Custom DNS")
-                p.rootDomainDns -> t("自动 · 节点解析域名", "Auto · Resolve at the exit")
-                p.mode == "direct" -> t("自动 · 系统 DNS", "Auto · System DNS")
+                p.domainDns -> t("自动 · 按域名分流", "Auto · Split by domain")
                 else -> t("自动 · 通过代理查询", "Auto · Via proxy")
             }, inCard = true) { show("dns") }
             InsetDivider()
             Option(Ink.search, t("连接诊断", "Connection diagnostics"),
                 t("检查域名解析和路由选择", "Check DNS and routing"), inCard = true) { show("route") }
-        }
-        Spacer(Modifier.height(12.dp))
-        SectionCard {
-            Option(Icons.Rounded.Tune, t("高级设置", "Advanced"), inCard = true, trailing = {
-                Icon(if (advanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    t("展开或收起高级设置", "Toggle advanced settings"))
-            }) { advanced = !advanced }
-            if (advanced) {
-                if (p.root) {
-                    InsetDivider()
-                    Toggle(Icons.Rounded.Lan, t("跳过局域网", "Bypass LAN"),
-                        t("直接访问路由器等本地设备", "Reach devices on your local network directly"), p.lan, inCard = true) { v ->
-                        model.save { it.copy(lan = v) }
-                    }
-                }
-                if (p.mode == "proxy" || p.mode == "direct") {
-                    InsetDivider()
-                    Option(Ink.routes, t("自定义规则", "Custom rules") + " · ${rules.length()}",
-                        rulePriority(p.mode), inCard = true, trailing = {
-                            Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                t("展开或收起规则", "Toggle rules"))
-                        }) { expanded = !expanded }
-                }
+            if (p.root) {
                 InsetDivider()
-                Option(Icons.AutoMirrored.Rounded.AltRoute, t("其他出站", "Other outbounds"),
-                    "HTTP CONNECT · SOCKS5", inCard = true) { show("upstreams") }
-                InsetDivider()
-                Option(Ink.globe, t("离线规则与许可证", "Offline rules and licenses"), inCard = true) { show("notices") }
+                Toggle(Icons.Rounded.Lan, t("跳过局域网", "Bypass LAN"),
+                    t("直接访问路由器等本地设备", "Reach devices on your local network directly"), p.lan, inCard = true) { v ->
+                    model.save { it.copy(lan = v) }
+                }
             }
         }
-        if (advanced && expanded && (p.mode == "proxy" || p.mode == "direct")) RuleList(p, rules, model, show)
     }
 }
 
 @Composable internal fun rulePriority(mode: String): String = when (mode) {
-    "mainland" -> t("优先匹配，未命中时按大陆直连处理", "Checked before the mainland policy")
-    "rules" -> t("从上到下匹配，未命中时走代理", "First match wins. Otherwise use the proxy.")
-    else -> t("全局模式下暂停，编辑后仍保留当前模式", "Paused in global modes. Edits keep this mode.")
+    "mainland" -> t("从上到下优先匹配；未命中时国内直连、国外走代理",
+        "First match wins; otherwise China direct and foreign proxy")
+    else -> t("全局分流下不生效，切换到规则分流后生效", "Unused by global proxy. Switch to rule split to apply.")
 }
 
 private val kinds = listOf("suffix", "domain", "keyword", "ip", "cidr", "port", "network")
@@ -384,8 +354,7 @@ internal fun dnsForm(
 }
 
 @Composable fun DnsPanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
-    val defaults = if (p.mode == "direct") """{"servers":[{"tag":"default","address":"system"}]}"""
-        else """{"servers":[{"tag":"default","address":"lyris://proxy"}]}"""
+    val defaults = """{"servers":[{"tag":"default","address":"lyris://proxy"}]}"""
     val initial = remember { JSONObject(p.dns.ifBlank { defaults }) }
     val first = initial.optJSONArray("servers")?.optJSONObject(0)
     val address = first?.optString("address").orEmpty()
@@ -409,7 +378,7 @@ internal fun dnsForm(
     var viaProxy by remember {
         mutableStateOf(
             if (resolver == "doh" || resolver == "dot") first?.optString("via") == "proxy"
-            else p.mode != "direct" && p.nodes.isNotEmpty()
+            else p.nodes.isNotEmpty()
         )
     }
     var mode by remember { mutableStateOf(initial.optString("strategy", "auto")) }
@@ -431,17 +400,16 @@ internal fun dnsForm(
                 if (next != "custom") {
                     host = ""
                     bootstrap = ""
-                    viaProxy = p.mode != "direct" && p.nodes.isNotEmpty()
+                    viaProxy = p.nodes.isNotEmpty()
                 }
                 resolver = next
             }
         }
         when (resolver) {
-            "dns_auto" -> if (p.root && p.mode == "proxy") {
-                Hint(t("Root 全局代理使用临时地址（FakeIP），连接时由节点解析域名。选择“代理”可改用真实地址。",
-                    "Root proxy mode uses temporary addresses (FakeIP). The exit resolves names on connection. Choose Proxy for real addresses."))
-            } else Hint(t("全局直连使用系统 DNS，其余模式通过代理解析。",
-                "Direct uses system DNS. Other modes use the proxy."))
+            "dns_auto" -> if (p.domainDns) {
+                Hint(t("接管模式使用临时地址（FakeIP），按域名分流；国内直连、国外经节点解析。选择“代理”可改用真实地址。",
+                    "Intercepted modes use temporary addresses (FakeIP) and split by domain: China direct, foreign via the node. Choose Proxy for real addresses."))
+            } else Hint(t("通过代理解析域名。", "Resolve names through the proxy."))
             "dns_proxy" -> Hint(p.chain?.path ?: t("使用代理出站解析", "Resolve through the proxy"))
             "dns_system" -> Hint(t("系统解析可能暴露查询域名。", "The system resolver may see your queries."))
             "doh", "dot" -> {
@@ -482,34 +450,6 @@ internal fun dnsForm(
             Toggle(Icons.Rounded.Link, "FakeIP", t("仅对内核接管的 DNS 生效。", "Only for DNS handled by Lyris."), fake) { fake = it }
         }
         if (p.root || p.vpn) Hint(t("私人 DNS 或应用内 DoH 可能绕过 53 端口。", "Private DNS and app-level DoH may bypass port 53."))
-    }
-}
-
-@Composable fun RuleNotices(dismiss: () -> Unit) {
-    val assets = androidx.compose.ui.platform.LocalContext.current.assets
-    val notices by produceState<List<String>>(emptyList(), assets) {
-        value = withContext(Dispatchers.IO) {
-            assets.list("rules/mainland").orEmpty().filter {
-                it == "README.md" || it == "pins.json" || it.matches(Regex("LICENSE-[A-Za-z0-9.-]+\\.txt"))
-            }.sortedBy { if (it == "README.md") "" else it }
-        }
-    }
-    var selection by remember { mutableStateOf<String?>(null) }
-    val body by produceState("", selection) {
-        value = withContext(Dispatchers.IO) {
-            val source = selection
-            if (source == null || source !in notices) "" else runCatching {
-                assets.open("rules/mainland/$source").use { it.bounded().decodeToString() }
-            }.getOrDefault("")
-        }
-    }
-    Panel(t("离线规则与许可证", "Offline rules and licenses"), dismiss) {
-        if (selection == null) notices.forEach { name ->
-            TextButton(onClick = { selection = name }) { Text(name) }
-        } else {
-            TextButton(onClick = { selection = null }) { Text(t("返回列表", "Back to list")) }
-            Text(body, style = MaterialTheme.typography.bodySmall)
-        }
     }
 }
 

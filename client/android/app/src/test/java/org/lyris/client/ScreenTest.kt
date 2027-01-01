@@ -85,38 +85,16 @@ class ScreenTest {
         ui.onNodeWithText("Enter link or JSON").performClick()
         ui.onNodeWithText("I trust this source").assertExists()
         ui.onNodeWithText("Cancel").performClick()
-        ui.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).assertCountEquals(4)
-        tab("Status")
-        ui.onNodeWithText("Get started").assertExists()
-        ui.onNodeWithText("Waiting for samples").assertDoesNotExist()
-        ui.onNodeWithText("Session log").assertExists()
-        ui.onNodeWithText("Core and diagnostics").assertExists()
-        capture("overview")
-        ui.onNodeWithText("Live connections").assertDoesNotExist()
-        // Only the lifecycle signal is injected. Capture the real disconnected
-        // screen after a stop, without generating samples or opening sockets.
-        try {
-            ui.runOnIdle { Engine.state.value = EngineState(Phase.RUNNING) }
-            ui.onNodeWithText("Live connections").performScrollTo().performClick()
-            ui.onNodeWithText("No active connections.").assertExists()
-        } finally {
-            ui.runOnIdle { Engine.state.value = EngineState() }
-        }
-        ui.onNodeWithText("Start the proxy to see live destinations, protocols and outbounds.").assertExists()
-        capture("activity")
-        ui.onNodeWithContentDescription("Back").performClick()
-        ui.onNodeWithText("Get started").assertExists()
+        ui.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).assertCountEquals(3)
         tab("Routing")
-        ui.onNodeWithText("Choose what to proxy").assertExists()
+        ui.onNodeWithText("Routing mode").assertExists()
+        ui.onNodeWithText("Global proxy").assertExists()
+        ui.onNodeWithText("Rule split").assertExists()
         ui.onNodeWithText("Add rule").assertDoesNotExist()
         ui.onNodeWithText("Other outbounds").assertDoesNotExist()
+        ui.onNodeWithText("Offline rules and licenses").assertDoesNotExist()
         capture("routing")
         ui.onNodeWithText("Connection diagnostics").assertExists()
-        ui.onNodeWithContentDescription("Toggle advanced settings").performScrollTo().performClick()
-        ui.onNodeWithText("Edit JSON").assertDoesNotExist()
-        ui.onNodeWithContentDescription("Toggle rules").performScrollTo().performClick()
-        ui.onNodeWithText("Edit JSON").assertExists()
-        ui.onNodeWithText("Other outbounds").assertExists()
         tab("Settings")
         ui.onNodeWithText("Connection").assertExists()
         ui.onNodeWithText("Session log").assertDoesNotExist()
@@ -199,8 +177,8 @@ class ScreenTest {
         capture("chains")
         ui.onNodeWithContentDescription("返回").performClick()
         tab("路由")
-        ui.onNodeWithText("大陆直连").assertExists()
-        ui.onNodeWithText("优先匹配，未命中时按大陆直连处理").assertExists()
+        ui.onNodeWithText("规则分流").assertExists()
+        ui.onNodeWithText("从上到下优先匹配；未命中时国内直连、国外走代理").assertExists()
         ui.onNodeWithContentDescription("展开或收起规则").performScrollTo().performClick()
         ui.onNodeWithText("添加规则").performScrollTo().performClick()
         ui.onNode(hasText("端口") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)).performClick()
@@ -295,16 +273,13 @@ class ScreenTest {
             val model = ViewModelProvider(ui.activity)[AppModel::class.java]
             assertEquals(profile, model.config.value)
             assertEquals(Phase.OFF, Engine.state.value.phase)
-            model.config.value = profile.copy(mode = "direct")
         }
         tab("节点")
-        for (target in listOf("双跳示例", "入口示例")) {
-            ui.onNodeWithText(target).performClick()
-            ui.onNodeWithText("切换到全局代理").assertExists()
-            ui.onNodeWithText("取消").performClick()
-        }
+        ui.onNodeWithText("入口示例").performClick()
+        ui.onNodeWithText("切换到单节点").assertExists()
+        ui.onNodeWithText("取消").performClick()
         ui.runOnIdle {
-            assertEquals(profile.copy(mode = "direct"), ViewModelProvider(ui.activity)[AppModel::class.java].config.value)
+            assertEquals(profile, ViewModelProvider(ui.activity)[AppModel::class.java].config.value)
             assertEquals(Phase.OFF, Engine.state.value.phase)
         }
     }

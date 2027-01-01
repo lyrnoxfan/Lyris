@@ -235,12 +235,6 @@ import androidx.compose.ui.unit.dp
                                 Hint(t("首跳使用节点传输设置，其后均用 TLS/TCP。中间服务器须可访问下一跳且未配置 next。指定节点的规则仍单独生效。",
                                     "Entry uses its configured transport. Later hops use TLS/TCP. Each intermediate server must reach the next hop and have no next setting. Named rules still apply."))
                             }
-                            if (p.mode == "direct") {
-                                Spacer(Modifier.height(8.dp))
-                                Box(Modifier.padding(horizontal = 4.dp)) {
-                                    Hint(t("启用链路会切换到全局代理。", "Activation switches Direct to Proxy."))
-                                }
-                            }
                         }
                     }
                     Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -279,7 +273,6 @@ import androidx.compose.ui.unit.dp
                                     }
                                     if (active != null) {
                                         Text(active.path, color = colors.onSurfaceVariant, fontSize = 14.5.sp)
-                                        if (p.mode == "direct") Hint(t("全局直连时链路暂停", "Inactive while in Direct mode"))
                                         FilledTonalButton(onClick = { model.save { it.activate(null) } }, enabled = !saving,
                                             shape = CircleShape) {
                                             Text(t("停用链路", "Disable chain"))
