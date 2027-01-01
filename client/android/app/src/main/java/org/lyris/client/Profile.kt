@@ -210,7 +210,7 @@ internal fun hasRetiredConditions(value: Any): Boolean = when (value) {
     else -> false
 }
 
-internal val networkModes = listOf("vpn_mode", "root_mode", "local_mode")
+internal val networkModes = listOf("vpn_mode", "root_mode")
 
 data class Profile(
     val nodes: List<Node> = emptyList(),
@@ -226,7 +226,7 @@ data class Profile(
     val upstreams: String = "{}",
     val theme: String = "system",
     val accent: String = "blue",
-    val language: String = "system",
+    val language: String = "zh",
     val startOnBoot: Boolean = false,
     val subscription: String = "",
     val localPort: Int = 1080,
@@ -352,7 +352,7 @@ data class Profile(
                     // Apps use IPv4 synthetic answers; the exit still resolves
                     // and reaches IPv6-only destinations when proxying.
                     put("dns", JSONObject().put("strategy", "ipv4_only")
-                        .put("fake_ip", JSONObject().put("ttl", 5)))
+                        .put("fake_ip", JSONObject().put("capacity", 32768).put("ttl", 5).put("grace", 60)))
                 } else if (dns.isNotBlank()) put("dns", JSONObject(dns))
                 if (preset == "custom") put("custom", JSONObject(custom))
             }.toString().also { require(it.toByteArray().size <= MAX_CONFIG) }
@@ -392,11 +392,14 @@ data class Profile(
                     Node(n.toString(), g)
                 },
                 mode = j.getString("mode").let { if (it == "proxy") it else "mainland" },
-                preset = j.getString("preset"), root = !restricted && j.getBoolean("root"), vpn = !restricted && j.optBoolean("vpn", false),
+                preset = j.getString("preset"),
+                root = !restricted && j.getBoolean("root"),
+                // Local mode is gone: an old profile without Root becomes VPN.
+                vpn = !restricted && (j.optBoolean("vpn", false) || !j.getBoolean("root")),
                 lan = j.getBoolean("lan"), reviewRequired = restricted,
                 rules = j.getString("rules"), dns = j.getString("dns"), custom = j.getString("custom"),
-                upstreams = j.getString("upstreams"), theme = j.getString("theme"),
-                accent = j.getString("accent"), language = j.getString("language"),
+                upstreams = j.getString("upstreams"),
+                theme = "system", accent = "blue", language = "zh",
                 startOnBoot = !restricted && j.getBoolean("startOnBoot"), subscription = j.getString("subscription"),
                 localPort = j.getInt("localPort"), dnsPort = j.getInt("dnsPort"), limits = j.getInt("limits"),
             )

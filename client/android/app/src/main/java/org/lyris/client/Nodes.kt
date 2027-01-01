@@ -610,13 +610,12 @@ private const val CHAINS = "\u0000"
     val subscription = source == "subscription"
     var value by remember { mutableStateOf(if (subscription) p.subscription else "") }
     var group by remember { mutableStateOf("") }
-    var accepted by remember { mutableStateOf(false) }
     val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) model.read(uri) { value = it; accepted = false }
+        if (uri != null) model.read(uri) { value = it }
         else if (source == "file") dismiss()
     }
     val image = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) model.read(uri, true) { value = it; accepted = false }
+        if (uri != null) model.read(uri, true) { value = it }
         else if (source == "qr") dismiss()
     }
     fun openPicker(imageFile: Boolean) {
@@ -663,16 +662,15 @@ private const val CHAINS = "\u0000"
     Panel(if (subscription) t("HTTPS 订阅", "HTTPS subscription") else t("导入节点", "Import nodes"),
         dismiss, if (subscription) t("更新", "Update") else t("导入", "Import"),
         { model.importNodes(value, group, subscription, dismiss) },
-        !saving && accepted && !preview.isNullOrEmpty()) {
+        !saving && !preview.isNullOrEmpty()) {
         if (subscription) Hint(t("仅手动拉取，服务器会看到你的网络地址。", "Updates only on request. Your address is visible to the server."))
-        OutlinedTextField(value, { if (it.length <= MAX_CONFIG) value = it; accepted = false },
+        OutlinedTextField(value, { if (it.length <= MAX_CONFIG) value = it },
             Modifier.fillMaxWidth(), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
             visualTransformation = PasswordVisualTransformation(),
             label = { Text(if (subscription) "HTTPS URL" else "lyris:// · JSON") })
         Row {
             IconButton(onClick = {
                 model.paste()?.let { value = it }
-                accepted = false
             }) { Icon(Icons.Rounded.ContentPaste, t("粘贴", "Paste")) }
             if (!subscription && source == "import") {
                 IconButton(onClick = { openPicker(false) }) {
@@ -701,11 +699,6 @@ private const val CHAINS = "\u0000"
             "Imports nodes only. Matching credentials are replaced. Leave the group blank to keep existing groups."))
         if (!subscription && isInvitation(input.trim())) {
             Hint(t("确认后将连接上方服务器领取凭据。", "Confirmation contacts the server above to enroll."))
-        }
-        Row(Modifier.fillMaxWidth().toggleable(accepted, role = Role.Checkbox) { accepted = it },
-            verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(accepted, null, Modifier.size(48.dp))
-            Text(t("我信任此来源", "I trust this source"))
         }
     }
 }

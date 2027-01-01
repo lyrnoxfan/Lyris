@@ -113,7 +113,7 @@ pub(super) async fn wait_until_free(uid: u32) -> Result<()> {
     .context("another guard is running")?;
     Ok(())
 }
-fn program_path(program: &str) -> String {
+pub(super) fn program_path(program: &str) -> String {
     #[cfg(test)]
     if let Some(dir) = std::env::var_os("LYRIS_TEST_BIN") {
         return PathBuf::from(dir)

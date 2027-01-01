@@ -1,5 +1,7 @@
 package org.lyris.client
 
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -69,7 +71,7 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
     }
 }
 
-@Composable fun Routes(p: Profile, model: AppModel, show: (String) -> Unit) {
+@Composable fun Routes(p: Profile, model: AppModel, state: EngineState, show: (String) -> Unit) {
     val rules = remember(p.rules) { JSONArray(p.rules) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
@@ -87,6 +89,48 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
             }
             if (expanded) RuleList(p, rules, model, show)
         }
+        Subhead(t("接管方式", "Network mode"))
+        SectionCard {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val mode = if (p.root) "root_mode" else "vpn_mode"
+                val activeBg = if (isDarkSurface) colors.primaryContainer else colors.surfaceContainerLow
+                Row(
+                    Modifier.fillMaxWidth().selectableGroup()
+                        .background(colors.surfaceContainerHigh, CircleShape)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    for (option in networkModes) {
+                        val active = mode == option
+                        Box(
+                            Modifier.weight(1f).heightIn(min = 38.dp).clip(CircleShape)
+                                .background(if (active) activeBg else androidx.compose.ui.graphics.Color.Transparent)
+                                .then(if (active) Modifier.border(1.dp, colors.primary.copy(alpha = 0.4f), CircleShape) else Modifier)
+                                .selectable(active, role = Role.RadioButton) {
+                                    when {
+                                        mode == option -> Unit
+                                        state.running || state.busy -> model.message("切换前请先停止代理", "Stop the current session before switching")
+                                        option == "root_mode" -> model.save { it.copy(root = true, vpn = false) }
+                                        else -> model.save { it.copy(root = false, vpn = true) }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                label(option), fontSize = 13.5.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (active) colors.primary else colors.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                Hint(when {
+                    p.root -> t("Root · bpf2socks，退出应用后独立运行", "Root · bpf2socks stays active after closing the app")
+                    else -> t("启动时请求 VPN 权限，关闭其他 VPN 后使用", "Requests VPN permission on start. Disconnect other VPNs first.")
+                })
+            }
+        }
         Subhead(t("连接设置", "Connection"))
         SectionCard {
             Option(Ink.globe, t("域名解析", "DNS"), when {
@@ -94,9 +138,6 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
                 p.domainDns -> t("自动 · 按域名分流", "Auto · Split by domain")
                 else -> t("自动 · 通过代理查询", "Auto · Via proxy")
             }, inCard = true) { show("dns") }
-            InsetDivider()
-            Option(Ink.search, t("连接诊断", "Connection diagnostics"),
-                t("检查域名解析和路由选择", "Check DNS and routing"), inCard = true) { show("route") }
             if (p.root) {
                 InsetDivider()
                 Toggle(Icons.Rounded.Lan, t("跳过局域网", "Bypass LAN"),
@@ -324,132 +365,49 @@ internal fun Profile.saveRule(kind: String, value: String, target: String, index
     }
 }
 
-internal fun dnsForm(
-    resolver: String, host: String, bootstrap: String, strategy: String, fake: Boolean, advanced: String,
-    viaProxy: Boolean = false,
-): String {
-    val config = if (resolver == "custom") JSONObject(boundedJson(advanced)) else {
-        val endpoint = when (resolver) {
-            "dns_system" -> "system"
-            "dns_proxy" -> "lyris://proxy"
-            "doh" -> host.trim().also { require(it.startsWith("https://")) }
-            "dot" -> host.trim().let { if ("://" in it) it else "tls://$it" }
-                .also { require(it.startsWith("tls://")) }
-            else -> error("Unsupported resolver")
-        }
-        val server = JSONObject().put("tag", "default").put("address", endpoint)
-        if (resolver == "doh" || resolver == "dot") {
-            val url = java.net.URI(endpoint)
-            require(!url.host.isNullOrBlank() && url.userInfo == null && url.fragment == null)
-            require(bootstrap.isNotBlank() || url.host.matches(Regex("[0-9.]+")) || ':' in url.host)
-            if (bootstrap.isNotBlank()) server.put("bootstrap", bootstrap.trim())
-            if (viaProxy) server.put("via", "proxy")
-        }
-        JSONObject().put("servers", JSONArray().put(server))
-    }
-    config.put("strategy", strategy)
-    if (fake && config.optJSONObject("fake_ip") == null) config.put("fake_ip", JSONObject())
-    if (!fake) config.remove("fake_ip")
-    return config.toString()
+internal fun dnsChoice(dns: String): String {
+    if (dns.isBlank()) return "dns_auto"
+    val system = runCatching {
+        val j = JSONObject(dns)
+        val servers = j.getJSONArray("servers")
+        servers.length() == 1 && j.keys().asSequence().all { it == "servers" || it == "strategy" || it == "fake_ip" } &&
+            servers.getJSONObject(0).optString("tag") == "default" &&
+            servers.getJSONObject(0).optString("address") == "system"
+    }.getOrDefault(false)
+    return if (system) "dns_system" else "custom"
+}
+
+internal fun dnsValue(choice: String, custom: String): String = when (choice) {
+    "dns_auto" -> ""
+    "dns_system" -> """{"servers":[{"tag":"default","address":"system"}]}"""
+    else -> custom
 }
 
 @Composable fun DnsPanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
     val defaults = """{"servers":[{"tag":"default","address":"lyris://proxy"}]}"""
-    val initial = remember { JSONObject(p.dns.ifBlank { defaults }) }
-    val first = initial.optJSONArray("servers")?.optJSONObject(0)
-    val address = first?.optString("address").orEmpty()
-    val simple = first?.optString("tag") == "default" && initial.getJSONArray("servers").length() == 1 &&
-        initial.keys().asSequence().all { it == "strategy" || it == "servers" || it == "fake_ip" } &&
-        first.keys().asSequence().all { it == "tag" || it == "address" || it == "bootstrap" || it == "via" } &&
-        (initial.optJSONObject("fake_ip")?.length() ?: 0) == 0
-    var resolver by remember {
-        mutableStateOf(when {
-            p.dns.isBlank() -> "dns_auto"
-            !simple -> "custom"
-            address == "system" -> "dns_system"
-            address == "lyris://proxy" -> "dns_proxy"
-            address.startsWith("https://") -> "doh"
-            address.startsWith("tls://") -> "dot"
-            else -> "custom"
-        })
+    var choice by remember { mutableStateOf(dnsChoice(p.dns)) }
+    var text by remember { mutableStateOf(p.dns.ifBlank { defaults }) }
+    val valid = choice != "custom" || remember(text) {
+        runCatching { JSONObject(boundedJson(text)).getJSONArray("servers") }.isSuccess
     }
-    var host by remember { mutableStateOf(if (resolver == "doh" || resolver == "dot") address else "") }
-    var bootstrap by remember { mutableStateOf(first?.optString("bootstrap").orEmpty()) }
-    var viaProxy by remember {
-        mutableStateOf(
-            if (resolver == "doh" || resolver == "dot") first?.optString("via") == "proxy"
-            else p.nodes.isNotEmpty()
-        )
-    }
-    var mode by remember { mutableStateOf(initial.optString("strategy", "auto")) }
-    var fake by remember { mutableStateOf(initial.optJSONObject("fake_ip") != null) }
-    var edit by remember { mutableStateOf(JSONObject(initial.toString()).apply { remove("strategy") }.toString(2)) }
-    val prepared = remember(resolver, host, bootstrap, mode, fake, edit, viaProxy) {
-        if (resolver == "dns_auto") ""
-        else runCatching { dnsForm(resolver, host, bootstrap, mode, fake, edit, viaProxy && p.nodes.isNotEmpty()) }.getOrNull()
-    }
-    Panel(t("DNS 配置", "DNS settings"), dismiss, onApply = {
-        model.save(completed = dismiss) { it.copy(dns = requireNotNull(prepared)) }
-    }, enabled = prepared != null) {
-        Subhead(t("解析服务", "Resolver"))
-        Choices(listOf("dns_auto", "dns_proxy", "dns_system", "doh", "dot", "custom"), resolver) { next ->
-            if (next != resolver) {
-                if (next == "custom" && !prepared.isNullOrEmpty() && simple) {
-                    edit = JSONObject(prepared).apply { remove("strategy") }.toString(2)
-                }
-                if (next != "custom") {
-                    host = ""
-                    bootstrap = ""
-                    viaProxy = p.nodes.isNotEmpty()
-                }
-                resolver = next
-            }
-        }
-        when (resolver) {
-            "dns_auto" -> if (p.domainDns) {
-                Hint(t("接管模式使用临时地址（FakeIP），按域名分流；国内直连、国外经节点解析。选择“代理”可改用真实地址。",
-                    "Intercepted modes use temporary addresses (FakeIP) and split by domain: China direct, foreign via the node. Choose Proxy for real addresses."))
-            } else Hint(t("通过代理解析域名。", "Resolve names through the proxy."))
-            "dns_proxy" -> Hint(p.chain?.path ?: t("使用代理出站解析", "Resolve through the proxy"))
-            "dns_system" -> Hint(t("系统解析可能暴露查询域名。", "The system resolver may see your queries."))
-            "doh", "dot" -> {
-                OutlinedTextField(host, { host = it.trim() }, Modifier.fillMaxWidth(), singleLine = true,
-                    label = { Text(if (resolver == "doh") "HTTPS URL" else t("TLS 主机", "TLS host")) },
-                    placeholder = { Text(if (resolver == "doh") "https://dns.google/dns-query" else "dns.google") })
-                OutlinedTextField(bootstrap, { bootstrap = it.trim() }, Modifier.fillMaxWidth(), singleLine = true,
-                    label = { Text(t("引导 IP", "Bootstrap IP")) },
-                    placeholder = { Text("8.8.8.8") })
-                if (p.nodes.isNotEmpty()) {
-                    Toggle(
-                        Icons.Rounded.Public,
-                        t("通过代理连接", "Connect via proxy"),
-                        t("经代理隧道访问海外 DNS（如 Google / Cloudflare DNS）。",
-                            "Tunnel DNS queries through the proxy node (recommended for Google / Cloudflare DNS)."),
-                        viaProxy,
-                    ) { viaProxy = it }
-                }
-                Hint(if (viaProxy && p.nodes.isNotEmpty()) {
-                    t("经当前代理隧道加密连接。域名地址必须填写引导 IP（或直接填 IP）。",
-                        "Encrypted over the active proxy tunnel. A hostname requires a bootstrap IP (or use an IP directly).")
-                } else {
-                    t("直连加密解析器。域名地址必须填写引导 IP。", "Connects directly with TLS. A resolver hostname requires a bootstrap IP.")
-                })
-            }
+    Panel(t("域名解析", "DNS"), dismiss, onApply = {
+        model.save(completed = dismiss) { it.copy(dns = dnsValue(choice, text.trim())) }
+    }, enabled = valid) {
+        Choices(listOf("dns_auto", "dns_system", "custom"), choice) { choice = it }
+        when (choice) {
+            "dns_auto" -> Hint(if (p.domainDns) {
+                t("自动选择。接管时使用 FakeIP 按域名分流：国内直连，国外经节点。",
+                    "Automatic. Intercepted modes use FakeIP and split by domain: China direct, foreign via the node.")
+            } else {
+                t("自动选择。通过代理解析域名。", "Automatic. Resolve names through the proxy.")
+            })
+            "dns_system" -> Hint(t("使用系统 DNS，可能暴露查询域名。", "Uses the system resolver, which may see your queries."))
             else -> {
-                JsonField(edit, { edit = it }, t("解析器与规则", "Resolvers and rules"))
-                Hint(t("可设置 system、lyris://proxy、udp://、tcp://、tls:// 和 https://（支持 via:\"proxy\" 走代理）。",
-                    "Supports system, lyris://proxy, udp://, tcp://, tls:// and https:// (add via:\"proxy\" to tunnel)."))
+                Hint(t("JSON 配置，通常无需修改。", "JSON configuration; normally no change is needed."))
+                JsonField(text, { text = it }, "JSON")
+                if (!valid) Hint(t("DNS 配置不是有效的 JSON。", "DNS settings must be valid JSON."), true)
             }
         }
-        if (!simple && resolver != "custom") {
-            Hint(t("保存将替换原有的自定义解析规则。", "Saving replaces your custom resolver rules."), true)
-        }
-        if (resolver != "dns_auto") {
-            Subhead(t("地址策略", "Address policy"))
-            Choices(listOf("auto", "ipv4_first", "ipv6_first", "ipv4_only", "ipv6_only"), mode) { mode = it }
-            Toggle(Icons.Rounded.Link, "FakeIP", t("仅对内核接管的 DNS 生效。", "Only for DNS handled by Lyris."), fake) { fake = it }
-        }
-        if (p.root || p.vpn) Hint(t("私人 DNS 或应用内 DoH 可能绕过 53 端口。", "Private DNS and app-level DoH may bypass port 53."))
     }
 }
 
@@ -457,71 +415,4 @@ internal fun dnsForm(
     OutlinedTextField(value, { if (it.length <= MAX_CONFIG) update(it) },
         Modifier.fillMaxWidth(), minLines = 4, maxLines = 12, label = { Text(title) },
         textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace))
-}
-
-@Composable fun TracePanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
-    var host by remember { mutableStateOf("cp.cloudflare.com") }
-    var port by remember { mutableStateOf("443") }
-    var network by remember { mutableStateOf("tcp") }
-    var advanced by remember { mutableStateOf(false) }
-    var details by remember { mutableStateOf(false) }
-    var result by remember(host, port, network) { mutableStateOf<JSONObject?>(null) }
-    var waiting by remember { mutableStateOf(false) }
-    val portNumber = port.toIntOrNull()
-    Panel(t("连接诊断", "Connection diagnostics"), dismiss) {
-        OutlinedTextField(host, { host = it.trim() }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-            enabled = !waiting, label = { Text(t("域名或 IP", "Domain or IP")) })
-        TextButton(onClick = { advanced = !advanced }) {
-            Text(if (advanced) t("收起端口和协议", "Hide port and protocol") else "$network · $port")
-        }
-        if (advanced) {
-            OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5) }, singleLine = true,
-                enabled = !waiting, modifier = Modifier.fillMaxWidth(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                label = { Text(t("端口", "Port")) })
-            Choices(listOf("tcp", "udp"), network) { if (!waiting) network = it }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(onClick = {
-                model.perform {
-                    waiting = true
-                    result = null
-                    try { result = model.native.dns(p, host) }
-                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (_: Exception) { result = JSONObject().put("failed", true) }
-                    finally { waiting = false }
-                }
-            }, enabled = !waiting && host.isNotBlank(), shape = CircleShape) { Text(t("查询 DNS", "Test DNS")) }
-            FilledTonalButton(onClick = {
-                model.perform {
-                    waiting = true
-                    result = null
-                    try { result = model.native.route(p, host, requireNotNull(portNumber), network) }
-                    finally { waiting = false }
-                }
-            }, enabled = !waiting && host.isNotBlank() && portNumber in 1..65535, shape = CircleShape) {
-                Text(t("查看路由", "Check route"))
-            }
-        }
-        if (waiting) LinearProgressIndicator(Modifier.fillMaxWidth())
-        val report = result
-        when {
-            report == null -> Hint(t("DNS 查询会联网。查看路由只检查当前规则。", "DNS uses the network. Routing checks local rules only."))
-            report.optBoolean("failed") -> Hint(t("查询失败。请检查节点连接和 DNS 设置。", "Lookup failed. Check your proxy and DNS settings."), true)
-            report.has("answers") -> {
-                val answers = report.getJSONArray("answers")
-                Text(t("解析成功", "Resolved"), fontWeight = FontWeight.SemiBold)
-                Text((0 until answers.length()).joinToString("\n") { answers.getString(it) }, fontFamily = FontFamily.Monospace)
-                Hint(t("这是配置的解析器返回的地址。应用流量是否被接管，请查看状态页。", "These addresses come from your resolver. Check Status for traffic capture."))
-            }
-            else -> Text(t("流量去向", "Outbound") + " · " + outboundLabel(report.optString("outbound")),
-                fontWeight = FontWeight.SemiBold)
-        }
-        if (report != null && !report.optBoolean("failed")) {
-            TextButton(onClick = { details = !details }) {
-                Text(if (details) t("收起详情", "Hide details") else t("技术详情", "Technical details"))
-            }
-            if (details) Text(report.toString(2), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-        }
-    }
 }

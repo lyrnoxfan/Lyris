@@ -6,6 +6,8 @@ import androidx.compose.foundation.border
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -51,8 +53,7 @@ import androidx.compose.ui.unit.dp
     val title = when {
         picker >= 0 -> t("选择节点", "Select node")
         editor == null -> t("链式代理", "Proxy chains")
-        saved == null -> t("新建链路", "New chain")
-        else -> t("编辑链路", "Edit chain")
+        else -> t("链式代理", "Proxy chain")
     }
     val distinctEndpoints = remember(hops, p.nodes) {
         val members = hops.mapNotNull { hop -> p.nodes.find { it.name == hop } }
@@ -74,7 +75,20 @@ import androidx.compose.ui.unit.dp
                 Spacer(Modifier.width(4.dp))
                 Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.4).sp,
                     modifier = Modifier.weight(1f))
-                if (saved != null && saved.name != active?.name && picker < 0) {
+                if (editor != null && picker < 0) {
+                    val ctx = androidx.compose.ui.platform.LocalContext.current
+                    IconButton(onClick = {
+                        val text = name.trim() + "\n" + hops.filter { it.isNotBlank() }.joinToString(" → ")
+                        runCatching {
+                            ctx.getSystemService(android.content.ClipboardManager::class.java)
+                                .setPrimaryClip(android.content.ClipData.newPlainText("chain", text))
+                        }
+                        model.message("已复制链路", "Chain copied")
+                    }) { Icon(Icons.Rounded.ContentCopy, t("复制链路", "Copy chain")) }
+                    IconButton(onClick = { commit(true) }, enabled = valid && !saving) {
+                        Icon(Icons.Rounded.Check, t("保存并启用", "Save and use"), tint = if (valid) colors.primary else colors.onSurfaceVariant)
+                    }
+                } else if (saved != null && saved.name != active?.name && picker < 0) {
                     IconButton(onClick = { deleting = saved.name }) {
                         Icon(Ink.delete, t("删除链路", "Delete chain"), tint = colors.error)
                     }
@@ -117,136 +131,85 @@ import androidx.compose.ui.unit.dp
                     }
                 }
                 editor != null -> {
-                    LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp)) {
-                        item {
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = colors.surfaceContainerLow,
-                                border = cardBorder(),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                TextField(name, { if (it.length <= 64) name = it }, Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(18.dp), singleLine = true,
-                                    colors = TextFieldDefaults.colors(
-                                        unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                                        focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                                        focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                                        unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent),
-                                    label = { Text(t("链路名称", "Chain name")) })
-                            }
-                            if (!distinctEndpoints) {
-                                Hint(t("部分节点指向同一端点，请更换后再保存。", "Replace duplicate endpoints before saving."), true)
-                            }
-                            if (name.trim() != saved?.name && p.chains.any { it.name == name.trim() }) {
-                                Spacer(Modifier.height(6.dp))
-                                Hint(t("名称已存在", "Name already in use"), true)
-                            }
-                            Spacer(Modifier.height(14.dp))
+                    val ctx = androidx.compose.ui.platform.LocalContext.current
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Spacer(Modifier.height(2.dp))
+                        Subhead(t("配置项", "General"))
+                        Surface(shape = RoundedCornerShape(18.dp), color = colors.surfaceContainerLow,
+                            border = cardBorder(), modifier = Modifier.fillMaxWidth()) {
+                            TextField(name, { if (it.length <= 64) name = it }, Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(18.dp), singleLine = true,
+                                colors = TextFieldDefaults.colors(
+                                    unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
+                                    focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
+                                    focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                                    unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent),
+                                placeholder = { Text(t("别名", "Alias")) })
                         }
-                        items(hops.size) { index ->
-                            val member = p.nodes.firstOrNull { it.name == hops[index] }
-                            val dotTint = when {
-                                index == hops.lastIndex -> goodColor
-                                index == 0 -> colors.primary
-                                else -> colors.primary.copy(alpha = 0.78f)
-                            }
-                            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.width(26.dp).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                                    if (index > 0) Box(Modifier.align(Alignment.TopCenter).width(2.dp)
-                                        .fillMaxHeight(.5f).background(colors.primary.copy(alpha = .32f)))
-                                    if (index < hops.lastIndex) Box(Modifier.align(Alignment.BottomCenter).width(2.dp)
-                                        .fillMaxHeight(.5f).background(colors.primary.copy(alpha = .32f)))
-                                    Box(Modifier.size(16.dp).background(colors.surfaceContainerLow, CircleShape)
-                                        .border(2.dp, dotTint, CircleShape), contentAlignment = Alignment.Center) {
-                                        if (member != null) Box(Modifier.size(7.dp).background(dotTint, CircleShape))
+                        if (!distinctEndpoints) {
+                            Hint(t("部分成员指向同一端点，请更换后再保存。", "Replace duplicate endpoints before saving."), true)
+                        }
+                        if (name.trim() != saved?.name && p.chains.any { it.name == name.trim() }) {
+                            Hint(t("名称已存在", "Name already in use"), true)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Subhead(t("代理链成员", "Chain members"))
+                        hops.forEachIndexed { index, hop ->
+                            val member = p.nodes.firstOrNull { it.name == hop }
+                            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text(t("成员 ${index + 1}", "Member ${index + 1}"),
+                                    fontWeight = FontWeight.Medium, fontSize = 15.sp)
+                                Spacer(Modifier.width(10.dp))
+                                Row(Modifier.weight(1f).clickable { picker = index },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.End) {
+                                    Column(Modifier.weight(1f, fill = false), horizontalAlignment = Alignment.End) {
+                                        Text(member?.name ?: t("请选择成员", "Choose member"),
+                                            fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                            color = if (member == null) colors.onSurfaceVariant else colors.onSurface)
+                                        if (member != null) {
+                                            Text(member.address, fontSize = 11.5.sp, maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
+                                        }
                                     }
+                                    Icon(Ink.down, null, Modifier.padding(start = 4.dp).size(16.dp),
+                                        tint = colors.onSurfaceVariant)
                                 }
-                                Spacer(Modifier.width(8.dp))
-                                SectionCard(
-                                    modifier = Modifier.weight(1f).padding(vertical = 5.dp),
-                                    shape = RoundedCornerShape(18.dp),
-                                    highlighted = member != null && index == 0,
-                                ) {
-                                    Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically) {
-                                        Column(Modifier.weight(1f).clickable { picker = index }) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                BadgePill(hopLabel(index, hops.size), dotTint,
-                                                    dotTint.copy(alpha = if (isDarkSurface) 0.18f else 0.11f))
-                                                if (member != null) {
-                                                    BadgePill(if (index == 0) label(member.transport) else "TLS/TCP",
-                                                        colors.onSurfaceVariant, colors.surfaceContainerHigh)
-                                                }
-                                            }
-                                            Spacer(Modifier.height(6.dp))
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Text(member?.name ?: t("选择节点", "Choose a node"), fontSize = 16.sp,
-                                                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f, fill = false),
-                                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                                Icon(Ink.down, null, Modifier.padding(start = 5.dp).size(14.dp),
-                                                    tint = colors.onSurfaceVariant)
-                                            }
-                                            if (member != null) {
-                                                Spacer(Modifier.height(2.dp))
-                                                Text(member.address, fontSize = 12.5.sp, color = colors.onSurfaceVariant,
-                                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            }
-                                        }
-                                        IconButton(onClick = { hops = hops.moveHop(index, index - 1) }, enabled = index > 0,
-                                            modifier = Modifier.size(36.dp),
-                                            colors = IconButtonDefaults.iconButtonColors(contentColor = colors.onSurfaceVariant)) {
-                                            Icon(Ink.up, t("上移第 ${index + 1} 跳", "Move hop ${index + 1} up"), Modifier.size(18.dp))
-                                        }
-                                        IconButton(onClick = { hops = hops.moveHop(index, index + 1) }, enabled = index < hops.lastIndex,
-                                            modifier = Modifier.size(36.dp),
-                                            colors = IconButtonDefaults.iconButtonColors(contentColor = colors.onSurfaceVariant)) {
-                                            Icon(Ink.down, t("下移第 ${index + 1} 跳", "Move hop ${index + 1} down"), Modifier.size(18.dp))
-                                        }
-                                        if (hops.size > 2) IconButton(onClick = {
-                                            hops = hops.filterIndexed { i, _ -> index != i }
-                                        }, modifier = Modifier.size(36.dp),
-                                            colors = IconButtonDefaults.iconButtonColors(contentColor = colors.onSurfaceVariant)) {
-                                            Icon(Ink.delete, t("移除第 ${index + 1} 跳", "Remove hop ${index + 1}"), Modifier.size(18.dp))
-                                        }
-                                    }
+                                IconButton(onClick = {
+                                    hops = hops.filterIndexed { i, _ -> i != index }
+                                }, enabled = hops.size > 2, modifier = Modifier.size(40.dp),
+                                    colors = IconButtonDefaults.iconButtonColors(contentColor = colors.onSurfaceVariant)) {
+                                    Icon(Ink.delete, t("移除成员 ${index + 1}", "Remove member ${index + 1}"), Modifier.size(20.dp))
                                 }
                             }
                         }
-                        item {
-                            Spacer(Modifier.height(10.dp))
-                            if (hops.size < 4) FilledTonalButton(onClick = {
-                                hops = hops.toMutableList().apply { add(lastIndex, "") }
-                            }, shape = CircleShape) {
-                                Icon(Ink.add, null, Modifier.size(15.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(t("添加中继", "Add relay"))
-                            }
-                            Spacer(Modifier.height(16.dp))
-                            Box(Modifier.padding(horizontal = 4.dp)) {
-                                Hint(t("默认代理和 DNS 按顺序经过以上节点。任一跳失败即停止，不回退到直连。",
-                                    "Proxy traffic and DNS follow this route by default. A failed hop stops the request without direct fallback."))
-                            }
-                            var details by remember { mutableStateOf(false) }
-                            TextButton(onClick = { details = !details }) {
-                                Text(t("转发要求与例外", "Requirements and exceptions"))
-                                Icon(if (details) Ink.up else Ink.down, null, Modifier.padding(start = 6.dp).size(15.dp))
-                            }
-                            if (details) Box(Modifier.padding(horizontal = 4.dp)) {
-                                Hint(t("首跳使用节点传输设置，其后均用 TLS/TCP。中间服务器须可访问下一跳且未配置 next。指定节点的规则仍单独生效。",
-                                    "Entry uses its configured transport. Later hops use TLS/TCP. Each intermediate server must reach the next hop and have no next setting. Named rules still apply."))
+                        Spacer(Modifier.height(6.dp))
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            FilledTonalButton(onClick = {
+                                hops = hops.toMutableList().apply { add("") }
+                            }, enabled = hops.size < 4, shape = CircleShape) {
+                                Text(t("添加成员", "Add member"))
                             }
                         }
-                    }
-                    Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (saved == null || active?.name != saved.name) {
-                            OutlinedButton(onClick = { commit(false) }, enabled = valid && !saving, shape = CircleShape,
-                                border = cardBorder(), modifier = Modifier.weight(1f).heightIn(min = 50.dp)) {
-                                Text(t("仅保存", "Save"))
-                            }
+                        Spacer(Modifier.height(6.dp))
+                        Box(Modifier.padding(horizontal = 4.dp)) {
+                            Hint(t("流量按顺序经过以上成员，任一跳失败即停止，不回退到直连。",
+                                "Traffic follows these members in order; a failed hop stops the request without direct fallback."))
                         }
-                        Button(onClick = { commit(true) }, enabled = valid && !saving, shape = CircleShape,
-                            modifier = Modifier.weight(1.5f).heightIn(min = 50.dp)) {
-                            Text(t("保存并启用", "Save and use"))
+                        Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (saved == null || active?.name != saved.name) {
+                                OutlinedButton(onClick = { commit(false) }, enabled = valid && !saving, shape = CircleShape,
+                                    border = cardBorder(), modifier = Modifier.weight(1f).heightIn(min = 50.dp)) {
+                                    Text(t("仅保存", "Save"))
+                                }
+                            }
+                            Button(onClick = { commit(true) }, enabled = valid && !saving, shape = CircleShape,
+                                modifier = Modifier.weight(1.5f).heightIn(min = 50.dp)) {
+                                Text(t("保存并启用", "Save and use"))
+                            }
                         }
                     }
                 }

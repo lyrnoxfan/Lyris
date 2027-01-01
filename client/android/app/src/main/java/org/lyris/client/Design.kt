@@ -118,58 +118,38 @@ internal fun accentPreviewColor(key: String): Color? = when (key) {
 }
 
 @Composable fun LyrisTheme(profile: Profile, content: @Composable (Boolean) -> Unit) {
-    val dark = when (profile.theme) {
-        "system" -> isSystemInDarkTheme()
-        "light" -> false
-        else -> true
-    }
+    // Theme, accent and language are fixed: system dark mode, blue accent, Chinese.
+    val dark = isSystemInDarkTheme()
     val ctx = LocalContext.current
-    val colors = remember(profile.accent, profile.theme, dark, ctx) {
-        val palette = if (profile.accent == "dynamic" && Build.VERSION.SDK_INT >= 31) {
-            if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
-        } else {
-            val base = when (profile.accent) {
-                "blue" -> Color(0xff2563eb)
-                "rose" -> Color(0xffbe2b57)
-                "jade", "dynamic" -> Color(0xff0d7a64)
-                else -> Color(profile.accent.toColorInt())
-            }
-            var primary = base
-            repeat(12) {
-                if (dark && primary.luminance() < .42f) primary = lerp(primary, Color.White, .16f)
-                if (!dark && primary.luminance() > .22f) primary = lerp(primary, Color.Black, .18f)
-            }
-            val bg = if (dark) Color(0xff0e1116) else Color(0xfff3f5f9)
-            val fg = if (dark) Color(0xfff1f4fb) else Color(0xff11161f)
-            val faint = if (dark) Color(0xff9aa5b8) else Color(0xff5e6778)
-            val tint = lerp(bg, primary, if (dark) .24f else .115f)
-            (if (dark) darkColorScheme() else lightColorScheme()).copy(
-                primary = primary, onPrimary = if (dark) Color(0xff0b1019) else Color.White,
-                primaryContainer = tint, onPrimaryContainer = if (dark) Color(0xffdce7ff) else primary,
-                secondary = primary, secondaryContainer = tint, onSecondaryContainer = if (dark) Color(0xffdce7ff) else primary,
-                background = bg, onBackground = fg, surface = bg, onSurface = fg,
-                surfaceContainerLowest = if (dark) Color(0xff13171f) else Color.White,
-                surfaceContainerLow = if (dark) Color(0xff171c25) else Color.White,
-                surfaceContainer = bg,
-                surfaceContainerHigh = if (dark) Color(0xff212836) else Color(0xffebeef5),
-                surfaceContainerHighest = if (dark) Color(0xff2a3345) else Color(0xffe2e7f0),
-                surfaceVariant = if (dark) Color(0xff1f2633) else Color(0xffe9edf5),
-                onSurfaceVariant = faint,
-                outlineVariant = if (dark) Color(0xff273041) else Color(0xffe1e6ef),
-                outline = faint,
-                surfaceTint = primary,
-            )
+    val colors = remember(dark, ctx) {
+        val base = Color(0xff2563eb)
+        var primary = base
+        repeat(12) {
+            if (dark && primary.luminance() < .42f) primary = lerp(primary, Color.White, .16f)
+            if (!dark && primary.luminance() > .22f) primary = lerp(primary, Color.Black, .18f)
         }
-        if (profile.theme == "black") palette.copy(
-            background = Color.Black, surface = Color.Black, surfaceContainer = Color.Black,
-            surfaceContainerLowest = Color(0xff0a0c10),
-            surfaceContainerLow = Color(0xff11141b),
-            surfaceContainerHigh = Color(0xff1b202b),
-            surfaceContainerHighest = Color(0xff242b38),
-            outlineVariant = Color(0xff232a36),
-        ) else palette
+        val bg = if (dark) Color(0xff0e1116) else Color(0xfff3f5f9)
+        val fg = if (dark) Color(0xfff1f4fb) else Color(0xff11161f)
+        val faint = if (dark) Color(0xff9aa5b8) else Color(0xff5e6778)
+        val tint = lerp(bg, primary, if (dark) .24f else .115f)
+        (if (dark) darkColorScheme() else lightColorScheme()).copy(
+            primary = primary, onPrimary = if (dark) Color(0xff0b1019) else Color.White,
+            primaryContainer = tint, onPrimaryContainer = if (dark) Color(0xffdce7ff) else primary,
+            secondary = primary, secondaryContainer = tint, onSecondaryContainer = if (dark) Color(0xffdce7ff) else primary,
+            background = bg, onBackground = fg, surface = bg, onSurface = fg,
+            surfaceContainerLowest = if (dark) Color(0xff13171f) else Color.White,
+            surfaceContainerLow = if (dark) Color(0xff171c25) else Color.White,
+            surfaceContainer = bg,
+            surfaceContainerHigh = if (dark) Color(0xff212836) else Color(0xffebeef5),
+            surfaceContainerHighest = if (dark) Color(0xff2a3345) else Color(0xffe2e7f0),
+            surfaceVariant = if (dark) Color(0xff1f2633) else Color(0xffe9edf5),
+            onSurfaceVariant = faint,
+            outlineVariant = if (dark) Color(0xff273041) else Color(0xffe1e6ef),
+            outline = faint,
+            surfaceTint = primary,
+        )
     }
-    CompositionLocalProvider(LocalChinese provides profile.isChinese()) {
+    CompositionLocalProvider(LocalChinese provides true) {
         MaterialTheme(colorScheme = colors) { content(dark) }
     }
 }

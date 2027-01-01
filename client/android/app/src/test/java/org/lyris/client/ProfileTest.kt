@@ -19,7 +19,10 @@ class ProfileTest {
             p.copy(root = false, vpn = true), p.copy(root = false, vpn = true, mode = "mainland"),
         )) {
             val dns = config(profile).getJSONObject("dns")
-            assertEquals(5, dns.getJSONObject("fake_ip").getInt("ttl"))
+            val fake = dns.getJSONObject("fake_ip")
+            assertEquals(5, fake.getInt("ttl"))
+            assertEquals(32768, fake.getInt("capacity"))
+            assertEquals(60, fake.getInt("grace"))
             assertEquals("ipv4_only", dns.getString("strategy"))
         }
         // Local listeners carry hostnames themselves and keep real DNS answers.
@@ -37,14 +40,14 @@ class ProfileTest {
     }
 
     @Test fun rootAlwaysUsesBpf2socksWithoutDriverChoices() {
-        assertEquals(listOf("vpn_mode", "root_mode", "local_mode"), networkModes)
+        assertEquals(listOf("vpn_mode", "root_mode"), networkModes)
         val p = Profile(root = true)
         assertEquals(listOf("--lan"), Profile.deserialize(p.serialize()).guardArgs())
         assertEquals(emptyList<String>(), p.copy(lan = false).guardArgs())
         assertEquals("bpf2socks", p.rootDriver)
         assertEquals("Root · bpf2socks", p.rootLabel)
         assertFalse(p.canApplyToRoot(p.copy(root = false, vpn = true)))
-        assertFalse(Profile.deserialize(Profile(vpn = false).serialize()).vpn)
+        assertTrue(Profile.deserialize(Profile(vpn = false).serialize()).vpn)
         for (stage in listOf(
             "guard_lock", "guard_core", "guard_socket", "guard_policy", "guard_rules",
             "guard_ip_rule", "guard_table", "guard_mark", "guard_tunnel", "guard_journal",
@@ -144,7 +147,7 @@ class ProfileTest {
     @Test fun onlyEffectiveSessionChangesCauseRestarts() {
         val entry = node("entry")
         val exit = node("exit").edited("exit", "exit.example:443", "tcp", "Lab")
-        val p = Profile(nodes = listOf(entry, exit))
+        val p = Profile(nodes = listOf(entry, exit), vpn = true)
         val chain = NodeChain("Work", listOf("entry", "exit"))
         val saved = p.saveChain(null, chain, false)
         val active = saved.activate(chain.name)
@@ -165,8 +168,7 @@ class ProfileTest {
         assertEquals("mainland", active.copy(mode = "mainland").useSingleNode(exit).mode)
         assertTrue(runCatching { active.useSingleNode(node("unknown")) }.isFailure)
         assertTrue(p.needsRestart(p.copy(nodes = emptyList())))
-        assertTrue(p.needsRestart(p.copy(vpn = true)))
-        assertTrue(p.needsRestart(p.copy(root = true)))
+        assertTrue(p.needsRestart(p.copy(vpn = false, root = true)))
         assertTrue(p.needsRestart(p.copy(dns = """{"strategy":"ipv4_first"}""")))
         assertTrue(p.needsRestart(p.copy(mode = "mainland")))
         val probes = mapOf("entry" to 10L)
@@ -200,7 +202,7 @@ class ProfileTest {
         val restored = Profile.deserialize(p.serialize())
         assertEquals(n.uri, restored.nodes.first().uri)
         assertEquals("two", restored.selected(restored.nodes.last()).nodes[0].name)
-        val config = JSONObject(restored.copy(root = true).runtime(File("/data/user/0/org.lyris.client/no_backup")))
+        val config = JSONObject(restored.copy(root = true, vpn = false).runtime(File("/data/user/0/org.lyris.client/no_backup")))
         assertEquals("127.0.0.1:1080", config.getString("listen"))
         assertEquals("/data/user/0/org.lyris.client/no_backup/guard.sock", config.getString("guard"))
         assertEquals(2, config.getJSONArray("nodes").length())
@@ -297,23 +299,14 @@ class ProfileTest {
         assertEquals("mainland", JSONObject(p.copy(mode = "mainland").runtime(File("/private"))).getString("mode"))
     }
 
-    @Test fun dnsFormValidatesBootstrapAndPreservesAdvancedOptions() {
-        fun endpoint(type: String, host: String = "", ip: String = "") = JSONObject(
-            dnsForm(type, host, ip, "ipv6_only", true, "{}")).getJSONArray("servers").getJSONObject(0)
-        assertEquals("lyris://proxy", endpoint("dns_proxy").getString("address"))
-        assertEquals("system", endpoint("dns_system").getString("address"))
-        assertEquals("tls://dns.example", endpoint("dot", "dns.example", "192.0.2.3").getString("address"))
-        assertEquals("192.0.2.3", endpoint("doh", "https://dns.example/query", "192.0.2.3").getString("bootstrap"))
-        assertFalse(endpoint("doh", "https://dns.example/query", "192.0.2.3").has("via"))
-        val proxied = JSONObject(dnsForm("doh", "https://dns.google/dns-query", "8.8.8.8", "auto", false, "{}", viaProxy = true))
-            .getJSONArray("servers").getJSONObject(0)
-        assertEquals("proxy", proxied.getString("via"))
-        assertTrue(runCatching { endpoint("doh", "http://dns.example/query") }.isFailure)
-        assertTrue(runCatching { endpoint("dot", "dns.example") }.isFailure)
-        val advanced = JSONObject(dnsForm("custom", "", "", "auto", true,
-            """{"fake_ip":{"ttl":90},"cache_capacity":64}"""))
-        assertEquals(90, advanced.getJSONObject("fake_ip").getInt("ttl"))
-        assertEquals(64, advanced.getInt("cache_capacity"))
+    @Test fun dnsChoicesRoundTripAndPreserveCustomJson() {
+        assertEquals("dns_auto", dnsChoice(""))
+        assertEquals("dns_system", dnsChoice(dnsValue("dns_system", "")))
+        assertEquals("", dnsValue("dns_auto", """{"servers":[]}"""))
+        val custom = """{"servers":[{"tag":"default","address":"https://dns.google/dns-query","bootstrap":"8.8.8.8","via":"proxy"}],"strategy":"ipv4_only","fake_ip":{"ttl":90}}"""
+        assertEquals("custom", dnsChoice(custom))
+        assertEquals(custom, dnsValue("custom", custom))
+        assertEquals("custom", dnsChoice("""{"servers":[{"tag":"default","address":"lyris://proxy"}]}"""))
     }
 
     @Test fun backupAuthenticatedAndPrivilegesReset() {
@@ -431,14 +424,6 @@ class ProfileTest {
         assertEquals(443, swapped.getJSONObject(0).getInt("port"))
         assertEquals("a.example", swapped.getJSONObject(1).getString("suffix"))
 
-        assertTrue(isValidHexColor(""))
-        assertTrue(isValidHexColor("#2563EB"))
-        assertFalse(isValidHexColor("#256"))
-        assertFalse(isValidHexColor("2563EB"))
 
-        assertTrue(isValidLimits("1080", "1053", "256"))
-        assertFalse(isValidLimits("1080", "1080", "256"))
-        assertFalse(isValidLimits("80", "1053", "256"))
-        assertFalse(isValidLimits("1080", "1053", "0"))
     }
 }

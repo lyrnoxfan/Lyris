@@ -3,6 +3,7 @@
 mod bridge;
 mod daemon;
 mod health;
+mod hotspot;
 mod rules;
 use crate::{
     client::{Local, State},
@@ -89,10 +90,11 @@ async fn run_connected(opt: Options, mut session: UnixStream, managed: bool) -> 
         daemon::stage(b'A')?;
         rules::apply_bpf(&lock)?;
         let child = bridge::start(&opt, lock.tag(), port4, &token, ipv6).await?;
+        let hotspot = Arc::new(hotspot::Hotspot::new(bridge::pins(opt.uid, lock.tag())));
         session.write_u8(3).await?;
         daemon::stage(b'R')?;
         let (mut health, network) = session.into_split();
-        let limit = Arc::new(Semaphore::new(4096));
+        let limit = Arc::new(Semaphore::new(8192));
         let metrics = Arc::new(health::Metrics::default());
         let changed = tokio::sync::Notify::new();
         let bridge = async {
@@ -112,14 +114,31 @@ async fn run_connected(opt: Options, mut session: UnixStream, managed: bool) -> 
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         };
-        tokio::select! {
-            _=crate::shutdown()=>Ok(()),
-            _=health.read_u8()=>Ok(()),
-            r=daemon::network_events(&changed,&lock)=>r,
-            r=health::publish(network,&changed,&metrics,ipv6), if managed=>r,
-            r=bridge=>r,
-            _=supervision=>bail!("supervisor stopped"),
+        let sharing = {
+            let hotspot = hotspot.clone();
+            async move {
+                loop {
+                    let current = hotspot.clone();
+                    let _ = tokio::task::spawn_blocking(move || current.reconcile()).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        };
+        let inner = async {
+            tokio::select! {
+                _=crate::shutdown()=>Ok(()),
+                _=health.read_u8()=>Ok(()),
+                r=daemon::network_events(&changed,&lock)=>r,
+                r=health::publish(network,&changed,&metrics,ipv6), if managed=>r,
+                r=bridge=>r,
+                _=sharing=>Ok(()),
+                _=supervision=>bail!("supervisor stopped"),
+            }
         }
+        .await;
+        let closing = hotspot.clone();
+        let _ = tokio::task::spawn_blocking(move || closing.cleanup()).await;
+        inner
     }
     .await;
     let cleanup = rules::cleanup(&lock);

@@ -17,7 +17,7 @@ internal enum class Sampling {
 }
 
 internal enum class Page {
-    NODES, ROUTING, SETTINGS;
+    NODES, ROUTING;
 
     val tab get() = this
     val back get() = NODES

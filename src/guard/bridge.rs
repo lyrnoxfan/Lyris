@@ -272,6 +272,10 @@ fn add_dns_enhancement(cmd: &mut Command, enabled: bool) {
         cmd.arg("--dns-enhancement");
     }
 }
+pub(super) fn pins(uid: u32, tag: u32) -> PathBuf {
+    Files::new(uid, tag).pins
+}
+
 pub(super) fn cleanup(uid: u32, tag: u32) -> Result<()> {
     let files = Files::new(uid, tag);
     let armed = files.pid.with_extension("armed");
@@ -340,12 +344,16 @@ fn config(
         // DNS hijack requires the helper's IPv6 listeners too. On an IPv4-only
         // kernel, ordinary DNS still follows the same UID proxy policy.
         "enableDnsHijack": ipv6,
-        "maxTcpSessions": 2048,
-        "maxUdpSessions": 2048,
-        "maxUdpBindings": 4096,
-        "maxUdpPendingBytes": 16777216,
+        "maxTcpSessions": 4096,
+        "maxUdpSessions": 4096,
+        "maxUdpBindings": 8192,
+        "maxUdpPendingBytes": 33554432,
         "bypassPrivateCidrsV4": bypass_v4,
         "bypassPrivateCidrsV6": bypass_v6,
+        "hotspotInterfaces": [
+            "ap+", "softap+", "swlan+", "wlan+", "rndis+", "usb+", "ncm+", "bnep+",
+            "bt-pan+", "eth+"
+        ],
         "policy": {"mode": 2, "bypassUids": [uid]}
     })
 }
@@ -597,7 +605,11 @@ async fn tcp_session(
 type UdpKey = (SocketAddr, SocketAddr, SocketAddr, Option<u32>);
 
 fn below_udp_limit(count: usize, dns: bool) -> bool {
-    count < 1024 || (dns && count < 1024 + crate::client::DNS_RESERVE)
+    // DNS queries arrive from short-lived client sockets; give them a
+    // dedicated headroom so a busy UDP table can never starve name lookup.
+    const FLOWS: usize = 4096;
+    const DNS: usize = 1024;
+    count < FLOWS || (dns && count < FLOWS + DNS)
 }
 
 fn start_queue(
@@ -663,7 +675,15 @@ async fn udp_loop(
                 }
                 let payload = &buf[hdr_len..n];
                 let dns = hdr.dst.port() == 53;
-                let key = (from, hdr.src, hdr.dst, hdr.uid);
+                // DNS transactions are matched by the rewritten DNS id in
+                // bpf2socks. Keying by client port would create a fresh flow,
+                // guard channel and task for every query source port and fill
+                // the UDP table within a minute of browsing.
+                let key = if dns {
+                    (from, SocketAddr::new(hdr.src.ip(), 0), hdr.dst, hdr.uid)
+                } else {
+                    (from, hdr.src, hdr.dst, hdr.uid)
+                };
                 if let Some(tx) = senders.get(&key) {
                     if deliver(tx, payload, dns, &metrics) { continue; }
                     senders.remove(&key);
@@ -728,7 +748,10 @@ async fn udp_loop(
                                     }
                                     last_active = tokio::time::Instant::now();
                                 }
-                                _ = sweep.tick() => if last_active.elapsed() >= IDLE { break },
+                                _ = sweep.tick() => {
+                                    let idle = if dns { Duration::from_secs(10) } else { IDLE };
+                                    if last_active.elapsed() >= idle { break }
+                                },
                             }
                         }
                         Ok::<_, anyhow::Error>(())
@@ -801,10 +824,10 @@ mod tests {
     fn udp_pressure_preserves_fifo_and_reopens_only_closed_queues() {
         let metrics = Metrics::default();
         assert!(start_queue(None, &metrics).is_none());
-        assert!(below_udp_limit(1023, false));
-        assert!(!below_udp_limit(1024, false));
-        assert!(below_udp_limit(1024, true));
-        assert!(!below_udp_limit(1024 + crate::client::DNS_RESERVE, true));
+        assert!(below_udp_limit(4095, false));
+        assert!(!below_udp_limit(4096, false));
+        assert!(below_udp_limit(4096, true));
+        assert!(!below_udp_limit(4096 + 1024, true));
         let (tx, mut rx) = start_queue(Queued::bridge(&[0], false), &metrics).unwrap();
         for i in 1..=128 {
             assert!(deliver(&tx, &[i], false, &metrics));

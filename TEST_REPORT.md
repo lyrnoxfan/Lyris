@@ -1,3 +1,9 @@
+# 0.4.16 验证记录
+
+- Android 单元测试 34 项全部通过（Robolectric SDK 37 + JDK 26，Gradle 9.7.1 离线，aapt2 包装器）：两页导航与固定中文界面、路由页 VPN/Root 接管方式、DNS 三选项与自定义 JSON 往返、导入无信任确认、链式代理别名+成员编辑器、旧模式迁移（rules/direct → mainland、本地 → VPN）。
+- Rust：cargo fmt / clippy -D warnings / cargo test 通过；guard 26 项通过，含热点接口选择器（wlan/swlan/ap/softap/rndis/usb/ncm/bnep/bt-pan/eth，排除 lo/rmnet/dummy/tun）与桥接 UDP 限额测试。
+- 真机复测待发布 APK 安装后进行：Root 模式持续连接（>5 分钟）不掉线、Root 分流与全局分流正常、热点共享客户端可上网。
+
 # 0.4.15 验证记录
 
 - 规则数据更新到 Loyalsoldier/v2ray-rules-dat 202612312203，`rules/mainland/update.py --verify` 通过；`cargo test --locked --lib mainland` 4 项通过。

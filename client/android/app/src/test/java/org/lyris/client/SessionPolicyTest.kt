@@ -12,8 +12,8 @@ import java.util.zip.ZipOutputStream
 
 class SessionPolicyTest {
     @Test fun samplingIsDrivenOnlyByVisibleConsumers() {
-        assertEquals(listOf(Page.NODES, Page.ROUTING, Page.SETTINGS), Page.entries)
-        assertEquals(Page.NODES, Page.SETTINGS.back)
+        assertEquals(listOf(Page.NODES, Page.ROUTING), Page.entries)
+        assertEquals(Page.NODES, Page.ROUTING.back)
         var wakes = 0
         val demand = ScreenDemand { wakes++ }
         val one = Any()

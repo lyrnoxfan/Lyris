@@ -58,7 +58,7 @@ class MainActivity : ComponentActivity() {
 
 }
 
-fun Profile.isChinese() = language == "zh" || (language == "system" && Locale.getDefault().language == "zh")
+fun Profile.isChinese() = true
 
 internal fun <T : Any> retainProbes(
     previous: List<Node>, updated: List<Node>, probes: Map<String, T>,
@@ -226,37 +226,6 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             message("已导入 ${nodes.size} 个节点", "Imported ${nodes.size} nodes")
         }
 
-    fun backup(uri: Uri, password: String) = perform {
-        val profile = checkNotNull(config.value)
-        withContext(Dispatchers.IO) {
-            require(uri.scheme == "content")
-            val data = Vault.backup(profile, password)
-            requireNotNull(ctx.contentResolver.openOutputStream(uri, "wt")).use { it.write(data) }
-        }
-        message("已导出加密备份", "Encrypted backup exported")
-    }
-
-    fun restore(uri: Uri, password: String) = perform("密码不正确或备份已损坏", "Wrong password or damaged backup") {
-        val p = withContext(Dispatchers.IO) {
-            require(uri.scheme == "content")
-            val data = requireNotNull(ctx.contentResolver.openInputStream(uri)).use { it.bounded(MAX_CONFIG + 48) }
-            Vault.restore(data, password)
-        }
-        if (p.reviewRequired && Engine.state.value.running) {
-            message("请先停止当前连接", "Stop the current connection first")
-            return@perform
-        }
-        commit(p, !p.reviewRequired)
-        message("已恢复，Root、VPN 和开机启动已关闭", "Restored with root, VPN and auto-start off")
-    }
-
-    fun recover() = perform("恢复失败，请检查 Root 权限与系统规则", "Check root access and system rules") {
-        check(!Engine.state.value.running && !Engine.state.value.busy)
-        native.recover()
-        Engine.log("recovered")
-        Engine.state.value = EngineState()
-        message("已执行网络恢复", "Network recovery completed")
-    }
 }
 
 fun decodeQr(bytes: ByteArray): String {

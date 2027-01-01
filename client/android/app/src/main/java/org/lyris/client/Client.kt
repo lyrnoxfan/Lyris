@@ -79,9 +79,7 @@ fun bytes(n: Long): String {
     val pages = tabs.map {
         when (it) {
             Page.NODES -> t("节点", "Nodes") to Ink.nodes
-            Page.ROUTING -> t("路由", "Routing") to Ink.routes
-            Page.SETTINGS -> t("设置", "Settings") to Ink.settings
-            else -> t("节点", "Nodes") to Ink.nodes
+            else -> t("路由", "Routing") to Ink.routes
         }
     }
     var page by rememberSaveable { mutableStateOf(Page.NODES) }
@@ -117,8 +115,7 @@ fun bytes(n: Long): String {
     }
     BackHandler(enabled = page != Page.NODES && sheet.isBlank()) { page = page.back }
     fun toggle() {
-        if (state.problem == "recover") sheet = "recover"
-        else if (state.running || state.phase == Phase.STARTING) Engine.action(ctx, "stop")
+        if (state.running || state.phase == Phase.STARTING) Engine.action(ctx, "stop")
         else if (p.nodes.isEmpty()) sheet = "import"
         else {
             val request = if (p.vpn) VpnService.prepare(ctx) else null
@@ -127,14 +124,15 @@ fun bytes(n: Long): String {
     }
     if (p.reviewRequired && !state.running) {
         val activity = androidx.activity.compose.LocalActivity.current
-        Panel(t("旧版配置需要确认", "Review your old profile"), { activity?.finish() }, t("仅本地模式", "Local only"), {
+        Panel(t("旧版配置需要确认", "Review your old profile"), { activity?.finish() }, t("继续", "Continue"), {
             model.save(false) {
-                it.copy(reviewRequired = false, rules = if (hasRetiredConditions(JSONArray(it.rules))) "[]" else it.rules,
+                it.copy(reviewRequired = false, root = false, vpn = true, startOnBoot = false,
+                    rules = if (hasRetiredConditions(JSONArray(it.rules))) "[]" else it.rules,
                     mode = if (hasRetiredConditions(JSONArray(it.rules))) "proxy" else it.mode)
             }
         }, enabled = !saving) {
-            Hint(t("旧版配置限制了接管范围。已关闭 Root、VPN 和开机启动。继续将保留节点，清除含旧条件的规则列表，仅使用本地代理。",
-                "Your old profile restricted interception. Root, VPN and auto-start are off. Continue to keep nodes in local mode and clear any rule list containing retired conditions."))
+            Hint(t("旧版配置限制了接管范围。继续将保留节点、清除含旧条件的规则列表，并切换为 VPN 接管。",
+                "Your old profile restricted interception. Continue to keep nodes, clear any rule list with retired conditions and switch to VPN."))
         }
         return
     }
@@ -169,8 +167,7 @@ fun bytes(n: Long): String {
                             .padding(horizontal = if (page == Page.NODES) 16.dp else 18.dp)) { current ->
                         when (current) {
                             Page.NODES -> Nodes(p, model, state, saving, ::toggle, { sheet = it }, { draft = it })
-                            Page.ROUTING -> Routes(p, model) { sheet = it }
-                            Page.SETTINGS -> Settings(p, model, state) { sheet = it }
+                            Page.ROUTING -> Routes(p, model, state) { sheet = it }
                             else -> Nodes(p, model, state, saving, ::toggle, { sheet = it }, { draft = it })
                         }
                     }
@@ -184,14 +181,6 @@ fun bytes(n: Long): String {
         "import", "subscription", "paste", "file", "qr" -> ImportPanel(p, model, sheet, saving, dismiss)
         "dns" -> DnsPanel(p, model, dismiss)
         "rule" -> RulePanel(p, model, dismiss)
-        "route" -> TracePanel(p, model, dismiss)
-        "restore", "backup" -> BackupPanel(model, sheet == "restore", dismiss)
-        "preset", "appearance", "limits", "rules" -> Editor(sheet, p, model, dismiss)
-        "recover" -> Panel(t("紧急恢复", "Emergency recovery"), dismiss, t("恢复", "Recover"), {
-            model.recover()
-            dismiss()
-        }, enabled = !state.running && !state.busy && !saving) {
-            Hint(t("仅在服务停止后使用。将请求 Root 权限，撤销属于本应用的接管规则。", "Use only when stopped. Requests root to remove this app's interception rules."))
-        }
+        "rules" -> Editor(sheet, p, model, dismiss)
     }
 }

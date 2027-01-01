@@ -62,79 +62,59 @@ class ScreenTest {
     }
 
     @Test fun noticesCanBeDismissedWithoutWaiting() {
-        ui.waitUntil(30_000) { ui.onAllNodesWithText("Proxy nodes").fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(30_000) { ui.onAllNodesWithText("代理节点").fetchSemanticsNodes().isNotEmpty() }
         val model = ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java] }
         ui.runOnIdle { model.message("提示", "First message") }
-        ui.onNodeWithText("First message").assertExists()
+        ui.onNodeWithText("提示").assertExists()
         ui.runOnIdle { model.message("重试", "Retry message") }
-        ui.onNodeWithText("Retry message").assertExists()
-        ui.onNodeWithText("First message").assertDoesNotExist()
-        ui.onNodeWithContentDescription("Dismiss message").performClick()
-        ui.onNodeWithText("Retry message").assertDoesNotExist()
+        ui.onNodeWithText("重试").assertExists()
+        ui.onNodeWithText("提示").assertDoesNotExist()
+        ui.onNodeWithContentDescription("关闭提示").performClick()
+        ui.onNodeWithText("重试").assertDoesNotExist()
     }
 
     @Test fun firstRunNavigationAndLifecycle() {
-        ui.waitUntil(30_000) { ui.onAllNodesWithText("Proxy nodes").fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(30_000) { ui.onAllNodesWithText("代理节点").fetchSemanticsNodes().isNotEmpty() }
         ui.runOnIdle { assertTrue(checkNotNull(ViewModelProvider(ui.activity)[AppModel::class.java].config.value).vpn) }
         capture("home")
-        ui.onNodeWithContentDescription("Add node").performClick()
-        ui.onNodeWithText("Import from file").assertExists()
-        ui.onNodeWithText("Read QR from image").assertExists()
-        ui.onNodeWithText("Add subscription").assertExists()
-        ui.onNodeWithText("New chain").assertDoesNotExist()
-        ui.onNodeWithText("Enter link or JSON").performClick()
-        ui.onNodeWithText("I trust this source").assertExists()
-        ui.onNodeWithText("Cancel").performClick()
-        ui.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).assertCountEquals(3)
-        tab("Routing")
-        ui.onNodeWithText("Routing mode").assertExists()
-        ui.onNodeWithText("Global proxy").assertExists()
-        ui.onNodeWithText("Rule split").assertExists()
-        ui.onNodeWithText("Add rule").assertDoesNotExist()
-        ui.onNodeWithText("Other outbounds").assertDoesNotExist()
-        ui.onNodeWithText("Offline rules and licenses").assertDoesNotExist()
+        ui.onNodeWithContentDescription("添加节点").performClick()
+        ui.onNodeWithText("从文件导入").assertExists()
+        ui.onNodeWithText("从图片识别二维码").assertExists()
+        ui.onNodeWithText("添加订阅").assertExists()
+        ui.onNodeWithText("新建链路").assertDoesNotExist()
+        ui.onNodeWithText("输入链接或 JSON").performClick()
+        ui.onNodeWithText("我信任此来源").assertDoesNotExist()
+        ui.onNodeWithText("取消").performClick()
+        ui.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).assertCountEquals(2)
+        tab("路由")
+        ui.onNodeWithText("分流方式").assertExists()
+        ui.onNodeWithText("全局分流").assertExists()
+        ui.onNodeWithText("规则分流").assertExists()
+        ui.onNodeWithText("接管方式").assertExists()
+        ui.onNodeWithText("VPN").assertExists()
+        ui.onNodeWithText("Root").assertExists()
+        ui.onNodeWithText("本地代理").assertDoesNotExist()
+        ui.onNodeWithText("添加规则").assertDoesNotExist()
+        ui.onNodeWithText("其他出站").assertDoesNotExist()
+        ui.onNodeWithText("离线规则与许可证").assertDoesNotExist()
         capture("routing")
-        ui.onNodeWithText("Connection diagnostics").assertExists()
-        tab("Settings")
-        ui.onNodeWithText("Connection").assertExists()
-        ui.onNodeWithText("Session log").assertDoesNotExist()
-        ui.onNodeWithText("Emergency recovery").assertExists()
-        capture("settings")
-        ui.onNodeWithText("Root").performClick()
-        ui.onNodeWithText("Enable").assertDoesNotExist()
-        ui.onNodeWithText("Cancel").assertDoesNotExist()
-        ui.onNodeWithText("Performance profile").performClick()
-        ui.onAllNodesWithText("Auto").onFirst().assertExists()
-        ui.onNodeWithText("Cancel").performClick()
+        ui.onNodeWithText("连接诊断").assertDoesNotExist()
+        // The Root option lives on the routing page and updates the hint.
+        ui.runOnIdle {
+            val model = ViewModelProvider(ui.activity)[AppModel::class.java]
+            model.config.value = Profile(root = true)
+        }
+        ui.waitUntil(5_000) { ui.onAllNodesWithText("Root · bpf2socks，退出应用后独立运行").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(hasText("Root") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)).assertIsSelected()
         ui.activityRule.scenario.recreate()
-        ui.waitUntil(30_000) { ui.onAllNodesWithText("Connection").fetchSemanticsNodes().isNotEmpty() }
-        tab("Nodes")
-        ui.onNodeWithText("Proxy nodes").assertExists()
+        ui.waitUntil(30_000) { ui.onAllNodesWithText("分流方式").fetchSemanticsNodes().isNotEmpty() }
+        tab("节点")
         ui.runOnIdle {
             val model = ViewModelProvider(ui.activity)[AppModel::class.java]
             model.config.value = Profile(theme = "black", language = "zh", accent = "blue")
         }
         ui.onNodeWithText("代理节点").assertExists()
         capture("home-zh-black")
-        tab("设置")
-        ui.onNodeWithText("性能预设").assertExists()
-        capture("settings-zh-black")
-        val rootProfile = Profile(nodes = fixture().nodes, root = true, language = "zh")
-        val model = ViewModelProvider(ui.activity)[AppModel::class.java]
-        fun setConfig(value: Profile) = ui.runOnIdle { model.config.value = value }
-
-        setConfig(rootProfile)
-        ui.onNodeWithText("Root 接管方式").assertDoesNotExist()
-        ui.onNodeWithText("兼容模式").assertDoesNotExist()
-        ui.onNodeWithText("网络共享").assertDoesNotExist()
-        ui.onNodeWithText("Root · bpf2socks，退出应用后独立运行").assertExists()
-
-        setConfig(rootProfile)
-        ui.onNodeWithText("紧急恢复").performScrollTo().performClick()
-        ui.onNodeWithText("底层接管与 IPv6 DNS 选项").assertDoesNotExist()
-        ui.onNodeWithText("恢复").assertIsEnabled()
-        ui.onNodeWithText("取消").performClick()
-        capture("settings-root")
         tab("节点")
         // Ephemeral UI fixtures use reserved example names and random invalid DER.
         // No networking, provisioning, simulated latency or stored key material.
@@ -160,12 +140,12 @@ class ScreenTest {
         capture("nodes-amoled")
         ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java].config.value = fixture }
         ui.onNodeWithContentDescription("编辑 双跳示例").performClick()
-        ui.onNodeWithText("添加中继").performScrollTo().performClick()
-        ui.onNodeWithText("选择节点").performClick()
+        ui.onNodeWithText("配置项").assertExists()
+        ui.onNodeWithText("代理链成员").assertExists()
+        ui.onNodeWithText("添加成员").performScrollTo().performClick()
+        ui.onNodeWithText("请选择成员").performClick()
         capture("chain-picker")
         ui.onNodeWithText("中继示例").performClick()
-        ui.onNodeWithContentDescription("上移第 2 跳").performClick()
-        ui.onNodeWithContentDescription("下移第 1 跳").performClick()
         ui.onNodeWithText("保存并启用").assertIsEnabled()
         capture("chain-editor")
         ui.onNodeWithContentDescription("返回").performClick()
@@ -187,26 +167,15 @@ class ScreenTest {
         ui.onNodeWithText("保存").assertIsEnabled()
         ui.onNodeWithText("取消").performClick()
         ui.onNodeWithText("域名解析").performScrollTo().performClick()
-        ui.onNodeWithText("地址策略").assertDoesNotExist()
-        ui.onNodeWithText("DoH").performClick()
-        ui.onNodeWithText("HTTPS URL").assertExists()
-        ui.onNodeWithText("地址策略").assertExists()
-        ui.onNodeWithText("取消").performClick()
-        tab("设置")
-        ui.onNodeWithText("外观与语言").performScrollTo().performClick()
-        ui.onNodeWithText("自定义色值 #RRGGBB").performTextInput("#12")
-        ui.onNodeWithText("保存").assertIsNotEnabled()
-        ui.onNodeWithText("取消").performClick()
-        ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java].config.value = fixture.copy(vpn = true) }
-        ui.onNodeWithText("连接上限").performScrollTo().performClick()
-        ui.onNodeWithText("SOCKS5 · HTTP").assertDoesNotExist()
-        ui.onNodeWithText("DNS").assertDoesNotExist()
+        ui.onNodeWithText("自动").assertExists()
+        ui.onNodeWithText("系统").performClick()
+        ui.onNodeWithText("自定义").assertExists()
         ui.onNodeWithText("取消").performClick()
         ui.runOnIdle {
             ViewModelProvider(ui.activity)[AppModel::class.java].config.value = fixture.copy(reviewRequired = true)
         }
         ui.onNodeWithText("旧版配置需要确认").assertExists()
-        ui.onNodeWithText("仅本地模式").assertExists()
+        ui.onNodeWithText("继续").assertExists()
         ui.onNodeWithText("启动").assertDoesNotExist()
         assertEquals(Phase.OFF, Engine.state.value.phase)
     }
@@ -214,14 +183,14 @@ class ScreenTest {
     @Test
     @Config(qualifiers = "en-rUS-w340dp-h740dp-normal-long-notround-port-notnight-xhdpi")
     fun narrowNodeListAndBatchSelection() {
-        ui.waitUntil(30_000) { ui.onAllNodesWithText("Proxy nodes").fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(30_000) { ui.onAllNodesWithText("代理节点").fetchSemanticsNodes().isNotEmpty() }
         val initial = fixture()
         val first = initial.nodes.first()
         val name = "华南中转线路 · 备用入口 03 · IPv6 优先"
         val profile = initial.edited(first.name, first.edited(name,
             "an-unusually-long-subdomain-for-layout-checks.example:8443", first.transport, first.group))
         ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java].config.value = profile }
-        ui.onNode(hasText("设置") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).assertIsDisplayed()
+        ui.onNode(hasText("路由") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).assertIsDisplayed()
         ui.onNodeWithContentDescription("编辑 $name").assertIsDisplayed()
         ui.onNodeWithContentDescription("启动").assertIsDisplayed()
         val list = ui.onNodeWithTag("node-list")
@@ -250,7 +219,7 @@ class ScreenTest {
     }
 
     @Test fun ordinaryRulesAreEditableWithoutOpeningJsonOrSwitchingModes() {
-        ui.waitUntil(30_000) { ui.onAllNodesWithText("Proxy nodes").fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(30_000) { ui.onAllNodesWithText("代理节点").fetchSemanticsNodes().isNotEmpty() }
         val profile = fixture().saveRule("suffix", "example.org", "direct").saveRule("port", "853", "block")
         ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java].config.value = profile }
         tab("路由")
@@ -285,12 +254,12 @@ class ScreenTest {
     }
 
     @Test fun chainDraftStartsInSelectionOrderAndCancelLeavesSessionUntouched() {
-        ui.waitUntil(30_000) { ui.onAllNodesWithText("Proxy nodes").fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(30_000) { ui.onAllNodesWithText("代理节点").fetchSemanticsNodes().isNotEmpty() }
         val profile = fixture().copy(activeChain = null, chains = emptyList())
         ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java].config.value = profile }
         ui.onNodeWithContentDescription("添加节点").performClick()
         ui.onNodeWithText("新建链路").performClick()
-        ui.onAllNodesWithText("选择节点").assertCountEquals(2)
+        ui.onAllNodesWithText("请选择成员").assertCountEquals(2)
         ui.onNodeWithContentDescription("返回").performClick()
         ui.onNodeWithText("中继示例").performSemanticsAction(SemanticsActions.OnLongClick)
         ui.onNodeWithContentDescription("按选择顺序新建链路").assertDoesNotExist()
