@@ -930,6 +930,13 @@ mod tests {
         assert!(journal.sane());
         assert!(!journal.plan().ipv6);
         assert!(journal.plan().bpf_route("del").is_empty());
+        let legacy_bpf: Journal = serde_json::from_str(
+            r#"{"uid":10101,"tag":12,"boot":"test","mark":536870912,"table":28403,"priority":9063,"v4":8088,"bpf":true}"#,
+        )
+        .unwrap();
+        assert!(legacy_bpf.sane());
+        assert!(legacy_bpf.plan().ipv6);
+        assert_eq!(legacy_bpf.plan().bpf_route("del").len(), 2);
     }
 
     #[test]

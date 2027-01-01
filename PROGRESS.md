@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.3.28 准备中：IPv6 capability probe 补测 bpf2socks UDP listener 的 IPV6_TRANSPARENT / IPV6_RECVPKTINFO；仅在 helper 真正具备 listener 所需能力时启用 IPv6 bridge。
 - 0.3.27：已发布，Root 在 IPv6 socket/路由族不可用时走纯 IPv4 bpf2socks 配置并记录 IPv4-only journal；新增配置与恢复测试。Android IPv4-only 真机仍待设备验证。
 - 0.3.26：已发布，TUN UDP writer 对已排队数据报批量 flush；128 包无损且计数 Sink 实测 2 次 flush。稀疏流量立即发出。网络/Root 稳定性与 TCP socket admission 继承 0.3.25。
 - 0.3.25：已发布，增加 TUN TCP socket 上限与 SYN 4-tuple 去重、Root netlink egress flap 修复、bridge port reservation、TCP/UDP 独立服务端配额。分离服务端 TCP 与 UDP/DNS 全局流配额；缩短 bpf2socks 预检与绑定之间的竞争窗口，恢复失效的 netlink 监听。窗口扩大实验未显示稳定收益，保留原 TUN 默认值并在缓冲分配前约束 128 个驻留 TCP socket。已验证半开 SYN 占用名额、同 tuple 重传去重、RST 后名额回收；下一轮 main 追加的 32 次短连接 churn 测试已通过本机栈；长期 Android RSS 仍待真机核验。KernelSU 与 Android 公网测速仍待真机核验。

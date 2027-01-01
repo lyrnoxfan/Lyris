@@ -1,3 +1,8 @@
+# 0.3.28
+
+- IPv6 fallback preflight now probes the exact IPv6 transparent/PktInfo socket options used by bpf2socks' UDP listener, as well as socket creation and bind. A missing/denied helper prerequisite selects the IPv4-only bridge before the helper probe/start rather than passing a false-positive capability result to the helper.
+- IPv4-only mode leaves port 53 under the regular UID/LAN policy (IPv4 DNS interception works; with LAN bypass enabled, private resolver destinations may be direct). IPv4-only journal cleanup continues to skip IPv6 token-route removal.
+
 # 0.3.27
 
 - Root/bpf2socks 在 Android 没有可用 IPv6 listener/路由族时，退到纯 IPv4 bridge 配置；同时跳过 IPv6-only token policy route，仍由全局 UID policy 接管 IPv4/DNS。恢复 journal 也记住是否安装了 IPv6 route，避免 IPv4-only 设备在恢复时尝试删除 IPv6 资源。IPv4+IPv6 两种配置均有回归覆盖。

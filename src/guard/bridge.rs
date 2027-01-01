@@ -401,28 +401,62 @@ fn pick_bridge_port(socks_port: u16, ipv6: bool) -> Result<BridgePortReservation
     bail!("no free bridge port")
 }
 
+fn ipv6_option_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EAFNOSUPPORT
+                | libc::EPROTONOSUPPORT
+                | libc::EADDRNOTAVAIL
+                | libc::ENOPROTOOPT
+                | libc::EINVAL
+                | libc::EPERM
+                | libc::EACCES
+        )
+    )
+}
+
 pub(super) fn ipv6_listeners_supported() -> Result<bool> {
     use socket2::{Domain, Socket, Type};
-    fn unsupported(error: &std::io::Error) -> bool {
-        matches!(
-            error.raw_os_error(),
-            Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::EADDRNOTAVAIL)
-        )
-    }
     for ty in [Type::STREAM, Type::DGRAM] {
         let socket = match Socket::new(Domain::IPV6, ty, None) {
             Ok(socket) => socket,
-            Err(error) if unsupported(&error) => return Ok(false),
+            Err(error) if ipv6_option_unavailable(&error) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
         if let Err(error) = socket.set_only_v6(true) {
-            if unsupported(&error) {
+            if ipv6_option_unavailable(&error) {
                 return Ok(false);
             }
             return Err(error.into());
         }
+        if ty == Type::DGRAM {
+            use std::os::fd::AsRawFd;
+            let fd = socket.as_raw_fd();
+            for option in [libc::IPV6_TRANSPARENT, libc::IPV6_RECVPKTINFO] {
+                let enabled: libc::c_int = 1;
+                // SAFETY: the option buffer is a live, correctly sized integer
+                // and the socket remains owned for this probe.
+                let result = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IPV6,
+                        option,
+                        (&enabled as *const libc::c_int).cast(),
+                        std::mem::size_of_val(&enabled) as libc::socklen_t,
+                    )
+                };
+                if result < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if ipv6_option_unavailable(&error) {
+                        return Ok(false);
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
         if let Err(error) = socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into()) {
-            if unsupported(&error) {
+            if ipv6_option_unavailable(&error) {
                 return Ok(false);
             }
             return Err(error.into());
@@ -885,5 +919,25 @@ mod tests {
         assert!(!flow_uid_allowed(Some(0), 0, 443));
         assert!(!flow_uid_allowed(Some(10101), 10101, 443));
         assert!(flow_uid_allowed(Some(10102), 10101, 443));
+    }
+
+    #[test]
+    fn missing_ipv6_helper_socket_options_select_ipv4_fallback() {
+        for errno in [
+            libc::EAFNOSUPPORT,
+            libc::EPROTONOSUPPORT,
+            libc::EADDRNOTAVAIL,
+            libc::ENOPROTOOPT,
+            libc::EINVAL,
+            libc::EPERM,
+            libc::EACCES,
+        ] {
+            assert!(ipv6_option_unavailable(&std::io::Error::from_raw_os_error(
+                errno
+            )));
+        }
+        assert!(!ipv6_option_unavailable(
+            &std::io::Error::from_raw_os_error(libc::ECONNREFUSED)
+        ));
     }
 }

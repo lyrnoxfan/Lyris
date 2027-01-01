@@ -1,5 +1,7 @@
 # main（0.3.21 之后，VPN 限速与 Root 数据面修复）验证记录
 
+- 0.3.28 IPv6 preflight: probe binds TCP6/UDP6 and sets the exact `IPV6_TRANSPARENT`/`IPV6_RECVPKTINFO` options requested by the pinned helper; unsupported option selects IPv4-only before helper startup. Compile and host tests cover configuration/rule paths; Android kernel-specific option behavior remains device validation.
+
 - 0.3.27 IPv4-only Root: config disables IPv6/DNS-hijack v6 listeners when family capability is absent; rule plan skips IPv6 token route add/verify/remove. Journal test confirms upgrade recovery preserves this choice. Host-independent tests exercise selection/config; device-level bpf2socks/Android socket capability remains pending.
 
 - 0.3.26 UDP batching: `udp_writer` 首包立即进入 sink，再排空最多 63 个现有队列项后 flush；128 个已排队 UDP 数据报顺序/字节内容逐个对账；计数型 Sink 直接统计 `poll_flush`，确认实际恰为 2 次 flush。该模型仅证实本地无损及 flush amortization，不等于 Android 公网吞吐数值。
