@@ -54,6 +54,7 @@ data class Reading(
     val networkResets: Long? = null,
     val quicSent: Long? = null, val quicCwnd: Long? = null, val quicMtu: Long? = null, val quicMinRtt: Long? = null,
     val rootDriver: String? = null,
+    val quality: ConnectionQuality? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
         val sent = j.getLong("tx")
@@ -64,10 +65,15 @@ data class Reading(
             (received - rx).coerceAtLeast(0) * 1000 / elapsed)
         val a = j.getJSONArray("connections")
         require(a.length() <= 512)
-        val old = if (elapsed <= 5000) links.associateBy { it.id } else emptyMap()
-        return Reading(j.getLong("uptime"), sent, received, j.getInt("active"),
+        val newUptime = j.getLong("uptime")
+        val root = j.getBoolean("transparent")
+        val resets = j.counter("network_resets")
+        val continuous = at != 0L && time - at in 1..SAMPLE_EXPIRY_MS && newUptime >= uptime &&
+            sent >= tx && received >= rx && root == transparent
+        val old = if (continuous) links.associateBy { it.id } else emptyMap()
+        return Reading(newUptime, sent, received, j.getInt("active"),
             j.getLong("rtt_ms"), j.getLong("lost_packets"), j.getLong("recovered"),
-            j.getBoolean("transparent"), List(a.length()) {
+            root, List(a.length()) {
                 val c = a.getJSONObject(it)
                 val id = c.counter("id")
                 val last = if (id == null) null else old[id]
@@ -81,17 +87,18 @@ data class Reading(
                     c.optInt("rule", -1).takeIf { v -> v >= 0 }, c.valueOrNull("inbound"),
                     c.valueOrNull("peer"),
                     c.counter("age_ms"), tx, rx, speed)
-            }, if (at == 0L || elapsed > 5000) emptyList() else (history + sample).takeLast(60), time,
+            }, if (!continuous) emptyList() else (history + sample).takeLast(60), time,
             j.optLong("rss_kib", 0), cpu, j.optString("version", ""),
-            if (at != 0L && elapsed <= 5000 && cpu != null && cpuMs != null) {
+            if (continuous && cpu != null && cpuMs != null) {
                 (cpu - cpuMs).coerceAtLeast(0) * 100 / elapsed
             } else null, j.counter("send_drops"), j.counter("queue_drops"),
             j.counter("quic_fallbacks"), j.counter("fec_sent"), j.counter("fec_skipped"),
             j.counter("root_sessions"), j.counter("root_dns_queries"), j.counter("root_dns_failures"),
             j.counter("root_dns_sent"), j.counter("root_tcp_opened"), j.counter("root_tcp_failures"),
-            j.counter("network_resets"),
+            resets,
             j.counter("quic_sent"), j.counter("quic_cwnd"), j.counter("quic_mtu"), j.counter("quic_min_rtt"),
-            j.valueOrNull("root_driver"))
+            j.valueOrNull("root_driver"),
+            ConnectionQuality.read(j, time, if (continuous && resets == networkResets) quality else null))
     }
 }
 

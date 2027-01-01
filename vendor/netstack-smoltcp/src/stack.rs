@@ -1,12 +1,13 @@
 use std::{
+    collections::VecDeque,
     net::IpAddr,
     pin::Pin,
     task::{ready, Context, Poll},
 };
 
-use futures::{Sink, Stream};
+use futures::{stream, Sink, Stream, StreamExt};
 use smoltcp::wire::IpProtocol;
-use tokio::sync::mpsc::{channel, Receiver};
+use tokio::sync::mpsc::{channel, error::TrySendError, Receiver, Sender};
 use tokio_util::sync::PollSender;
 use tracing::{debug, trace};
 
@@ -23,6 +24,7 @@ pub struct StackBuilder {
     enable_tcp: bool,
     enable_icmp: bool,
     stack_buffer_size: usize,
+    ingress_batch_size: usize,
     udp_buffer_size: usize,
     tcp_buffer_size: usize,
     // Per-socket TCP receive/send window (bytes). Bounds single-flow throughput
@@ -42,6 +44,7 @@ impl Default for StackBuilder {
             enable_tcp: false,
             enable_icmp: false,
             stack_buffer_size: 1024,
+            ingress_batch_size: 1,
             udp_buffer_size: 512,
             tcp_buffer_size: 512,
             // Historical per-socket TCP window, `0x3FFF * 20` (~320 KiB, i.e.
@@ -78,6 +81,13 @@ impl StackBuilder {
 
     pub fn stack_buffer_size(mut self, size: usize) -> Self {
         self.stack_buffer_size = size;
+        self
+    }
+
+    /// Total number of frames the sink can stage across both protocols before
+    /// applying backpressure. Call flush at the end of each read burst.
+    pub fn ingress_batch_size(mut self, size: usize) -> Self {
+        self.ingress_batch_size = size.max(1);
         self
     }
 
@@ -147,18 +157,32 @@ impl StackBuilder {
         Option<UdpSocket>,
         Option<TcpListener>,
     )> {
-        let (stack_tx, stack_rx) = channel(self.stack_buffer_size);
+        // A waiting UDP sender otherwise claims every freed permit before
+        // smoltcp's synchronous try_reserve can run. Keep the total bound,
+        // including the single-slot case where splitting is impossible.
+        let udp_slots = if self.enable_tcp && self.enable_udp {
+            self.stack_buffer_size / 2
+        } else {
+            0
+        };
+        let (stack_tx, stack_rx) = channel(self.stack_buffer_size - udp_slots);
+        let (udp_stack_tx, udp_stack_rx) = if udp_slots > 0 {
+            let (tx, rx) = channel(udp_slots);
+            (tx, Some(rx))
+        } else {
+            (stack_tx.clone(), None)
+        };
 
         let (udp_tx, udp_rx) = if self.enable_udp {
             let (udp_tx, udp_rx) = channel(self.udp_buffer_size);
-            (Some(PollSender::new(udp_tx)), Some(udp_rx))
+            (Some(Ingress::new(udp_tx)), Some(udp_rx))
         } else {
             (None, None)
         };
 
         let (tcp_tx, tcp_rx) = if self.enable_tcp {
             let (tcp_tx, tcp_rx) = channel(self.tcp_buffer_size);
-            (Some(PollSender::new(tcp_tx)), Some(tcp_rx))
+            (Some(Ingress::new(tcp_tx)), Some(tcp_rx))
         } else {
             (None, None)
         };
@@ -169,13 +193,7 @@ impl StackBuilder {
             use std::io::{Error, ErrorKind::InvalidInput};
             return Err(Error::new(InvalidInput, "ICMP requires TCP"));
         }
-        let icmp_tx = if self.enable_icmp {
-            tcp_tx.clone()
-        } else {
-            None
-        };
-
-        let udp_socket = udp_rx.map(|udp_rx| UdpSocket::new(udp_rx, stack_tx.clone()));
+        let udp_socket = udp_rx.map(|udp_rx| UdpSocket::new(udp_rx, udp_stack_tx));
 
         let (tcp_runner, tcp_listener) = if let Some(tcp_rx) = tcp_rx {
             let (tcp_runner, tcp_listener) = TcpListener::new(
@@ -193,11 +211,11 @@ impl StackBuilder {
 
         let stack = Stack {
             ip_filters: self.ip_filters,
-            stack_rx,
-            sink_buf: None,
+            stack_rx: stream::select(Egress(Some(stack_rx)), Egress(udp_stack_rx)),
+            ingress_batch_size: self.ingress_batch_size,
             udp_tx,
             tcp_tx,
-            icmp_tx,
+            enable_icmp: self.enable_icmp,
         };
 
         Ok((stack, tcp_runner, udp_socket, tcp_listener))
@@ -206,55 +224,93 @@ impl StackBuilder {
 
 pub struct Stack {
     ip_filters: IpFilters<'static>,
-    sink_buf: Option<(AnyIpPktFrame, IpProtocol)>,
-    udp_tx: Option<PollSender<AnyIpPktFrame>>,
-    tcp_tx: Option<PollSender<AnyIpPktFrame>>,
-    icmp_tx: Option<PollSender<AnyIpPktFrame>>,
-    stack_rx: Receiver<AnyIpPktFrame>,
+    ingress_batch_size: usize,
+    udp_tx: Option<Ingress>,
+    tcp_tx: Option<Ingress>,
+    enable_icmp: bool,
+    stack_rx: stream::Select<Egress, Egress>,
+}
+
+struct Ingress {
+    tx: PollSender<AnyIpPktFrame>,
+    pending: VecDeque<AnyIpPktFrame>,
+}
+
+impl Ingress {
+    fn new(tx: Sender<AnyIpPktFrame>) -> Self {
+        Self {
+            tx: PollSender::new(tx),
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, packet: AnyIpPktFrame) -> std::io::Result<()> {
+        // Never bypass an earlier frame, even if a permit just became free.
+        if self.pending.is_empty() {
+            let tx = self
+                .tx
+                .get_ref()
+                .ok_or_else(|| channel_closed_err("channel is closed"))?;
+            match tx.try_send(packet) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Closed(_)) => {
+                    return Err(channel_closed_err("channel is closed"))
+                }
+                Err(TrySendError::Full(packet)) => self.pending.push_back(packet),
+            }
+        } else {
+            self.pending.push_back(packet);
+        }
+        Ok(())
+    }
+
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> std::io::Result<usize> {
+        while !self.pending.is_empty() {
+            match self.tx.poll_reserve(cx) {
+                Poll::Pending => break,
+                Poll::Ready(Err(_)) => return Err(channel_closed_err("channel is closed")),
+                Poll::Ready(Ok(())) => self
+                    .tx
+                    .send_item(self.pending.pop_front().unwrap())
+                    .map_err(|_| channel_closed_err("channel is closed"))?,
+            }
+        }
+        Ok(self.pending.len())
+    }
 }
 
 impl Stack {
-    fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), std::io::Error>> {
-        let (item, proto) = match self.sink_buf.take() {
-            Some(val) => val,
-            None => return Poll::Ready(Ok(())),
-        };
+    fn poll_pending(&mut self, cx: &mut Context<'_>) -> std::io::Result<usize> {
+        // Register both wakers, even if the first channel is blocked.
+        let mut remaining = 0;
+        for queue in [&mut self.tcp_tx, &mut self.udp_tx].into_iter().flatten() {
+            remaining += queue.poll_drain(cx)?;
+        }
+        Ok(remaining)
+    }
+}
 
-        let tx = match proto {
-            IpProtocol::Tcp => self.tcp_tx.as_mut(),
-            IpProtocol::Udp => self.udp_tx.as_mut(),
-            IpProtocol::Icmp | IpProtocol::Icmpv6 => self.icmp_tx.as_mut(),
-            _ => unreachable!(),
-        };
+// stream::select polls both protocols round-robin and drains either survivor.
+struct Egress(Option<Receiver<AnyIpPktFrame>>);
 
-        let Some(tx) = tx else {
-            return Poll::Ready(Ok(()));
-        };
+impl Stream for Egress {
+    type Item = AnyIpPktFrame;
 
-        match tx.poll_reserve(cx) {
-            Poll::Pending => {
-                self.sink_buf = Some((item, proto));
-                Poll::Pending
-            }
-            Poll::Ready(Err(_)) => Poll::Ready(Err(channel_closed_err("channel is closed"))),
-            Poll::Ready(Ok(_)) => match tx.send_item(item) {
-                Ok(()) => Poll::Ready(Ok(())),
-                Err(_) => Poll::Ready(Err(channel_closed_err("channel is closed"))),
-            },
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match &mut self.0 {
+            Some(rx) => rx.poll_recv(cx),
+            None => Poll::Ready(None),
         }
     }
 }
 
-// Recv from stack.
 impl Stream for Stack {
     type Item = std::io::Result<AnyIpPktFrame>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.stack_rx.poll_recv(cx) {
-            Poll::Ready(Some(pkt)) => Poll::Ready(Some(Ok(pkt))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+        self.stack_rx
+            .poll_next_unpin(cx)
+            .map(|packet| packet.map(Ok))
     }
 }
 
@@ -263,12 +319,8 @@ impl Sink<AnyIpPktFrame> for Stack {
     type Error = std::io::Error;
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        // If a buffered item exists, try to flush it first. This also properly
-        // registers the waker via poll_reserve so we get woken when the channel
-        // has capacity. Without this, returning Pending here with _cx unused
-        // means the task never gets rescheduled.
-        if self.sink_buf.is_some() {
-            ready!(self.poll_send(cx))?;
+        if self.poll_pending(cx)? >= self.ingress_batch_size {
+            return Poll::Pending;
         }
         Poll::Ready(Ok(()))
     }
@@ -292,27 +344,33 @@ impl Sink<AnyIpPktFrame> for Stack {
         }
 
         let protocol = packet.protocol();
-        if matches!(
-            protocol,
-            IpProtocol::Tcp | IpProtocol::Udp | IpProtocol::Icmp | IpProtocol::Icmpv6
-        ) {
-            self.sink_buf.replace((item, protocol));
-        } else {
-            debug!("tun IP packet ignored (protocol: {:?})", protocol);
+        let queue = match protocol {
+            IpProtocol::Tcp => self.tcp_tx.as_mut(),
+            IpProtocol::Udp => self.udp_tx.as_mut(),
+            IpProtocol::Icmp | IpProtocol::Icmpv6 if self.enable_icmp => self.tcp_tx.as_mut(),
+            _ => None,
+        };
+        if let Some(queue) = queue {
+            return queue.push(item);
         }
-
+        debug!("tun IP packet ignored (protocol: {:?})", protocol);
         Ok(())
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.poll_send(cx)
+        if self.poll_pending(cx)? == 0 {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
     }
 
-    fn poll_close(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        self.stack_rx.close();
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        let (first, second) = self.stack_rx.get_mut();
+        for rx in [&mut first.0, &mut second.0].into_iter().flatten() {
+            rx.close();
+        }
         Poll::Ready(Ok(()))
     }
 }

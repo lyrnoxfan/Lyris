@@ -30,6 +30,7 @@ use tokio::{
 // The TUN terminates TCP locally. Larger internal segments amortize TUN
 // syscalls. The outbound TCP and QUIC stacks still enforce path MTU.
 pub(crate) const MTU: usize = 16384;
+const BURST: usize = 64;
 type Pair = (SocketAddr, SocketAddr);
 
 async fn udp_writer(
@@ -42,11 +43,12 @@ async fn udp_writer(
         let Some(first) = rx.recv().await else {
             return Ok((sent, flushes));
         };
+        let before = sent;
         out.feed(first).await?;
         sent += 1;
         // A single receive wakes this task; drain a bounded already-queued
         // burst and flush once. Sparse datagrams still take the immediate path.
-        for _ in 1..64 {
+        for _ in 1..BURST {
             match rx.try_recv() {
                 Ok(next) => {
                     out.feed(next).await?;
@@ -57,6 +59,9 @@ async fn udp_writer(
         }
         out.flush().await?;
         flushes += 1;
+        if sent - before == BURST {
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -126,8 +131,11 @@ pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
         // which are acquired after socket creation and released before close.
         .tcp_socket_limit(128)
         .stack_buffer_size(2048)
-        .tcp_buffer_size(1024)
-        .udp_buffer_size(1024)
+        // Share one read burst as overflow across both ingress queues. Keep
+        // the total ingress budget at 2048 frames, including staged frames.
+        .ingress_batch_size(BURST)
+        .tcp_buffer_size(1024 - BURST / 2)
+        .udp_buffer_size(1024 - BURST / 2)
         .build()?;
     let (mut stack_in, mut stack_out) = stack.split();
     let mut tcp = tcp.context("missing TCP stack")?;
@@ -142,35 +150,48 @@ pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
         bail!("VPN stack stopped")
     });
     let fd_in = fd.clone();
+    let stats = state.borrow().stats.clone();
     workers.spawn(async move {
         let mut buf = vec![0u8; MTU + 1];
         loop {
             let mut guard = fd_in.readable().await?;
             let mut fed = 0usize;
+            let mut rejected = 0usize;
             // Bound work even for a burst of discarded packets.
-            for _ in 0..64 {
+            for _ in 0..BURST {
                 match guard.try_io(|s| rustix::io::read(s, &mut buf[..]).map_err(Into::into)) {
                     Ok(Ok(0)) => bail!("TUN closed"),
                     Ok(Ok(n)) => {
                         if n <= MTU && valid_packet(&buf[..n]) {
                             stack_in.feed(buf[..n].to_vec()).await?;
                             fed += 1;
+                        } else {
+                            rejected += 1;
                         }
                     }
                     Ok(Err(e)) => return Err(e.into()),
                     Err(_would_block) => break,
                 }
             }
+            if rejected > 0 {
+                stats.tun_rejected.fetch_add(rejected as u64, Relaxed);
+            }
             if fed > 0 {
                 stack_in.flush().await?;
+                stats.tun_in_packets.fetch_add(fed as u64, Relaxed);
+            }
+            if fed + rejected == BURST {
+                tokio::task::yield_now().await;
             }
         }
     });
     let fd_out = fd.clone();
+    let stats = state.borrow().stats.clone();
     workers.spawn(async move {
         while let Some(packet) = stack_out.next().await {
             let mut packet = packet?;
-            for index in 0..64 {
+            let mut written = 0;
+            for index in 0..BURST {
                 loop {
                     match rustix::io::write(fd_out.get_ref(), &packet) {
                         Ok(n) => {
@@ -193,7 +214,8 @@ pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
                         Err(e) => return Err(io::Error::from(e).into()),
                     }
                 }
-                if index == 63 {
+                written += 1;
+                if index + 1 == BURST {
                     break;
                 }
                 use futures::FutureExt;
@@ -201,6 +223,10 @@ pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
                     break;
                 };
                 packet = next?;
+            }
+            stats.tun_out_packets.fetch_add(written, Relaxed);
+            if written == BURST as u64 {
+                tokio::task::yield_now().await;
             }
         }
         bail!("TUN output stopped")
@@ -224,7 +250,7 @@ pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
                 next=tcp.next()=>{
                     let (stream,_,dest)=next.context("VPN TCP stopped")?;
                     let app=state.borrow().clone();
-                    let Ok(slot)=crate::client::flow_slot(&app.limit, &crate::client::CORE_DNS, dest.port()) else{continue};
+                    let Ok(slot)=app.admit(dest.port()) else{continue};
                     tasks.spawn(async move{
                         let _slot=slot;
                         let forward=async{
@@ -242,7 +268,7 @@ pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
                     let app=state.borrow().clone();
                     let pair=(source,dest);
                     if dest.port()==53{
-                        let Ok(slot)=crate::client::flow_slot(&app.limit, &crate::client::CORE_DNS, dest.port()) else {continue};
+                        let Ok(slot)=app.admit(dest.port()) else {continue};
                         let tx=tx.clone();
                         tasks.spawn(async move{
                             let _slot=slot;
@@ -257,22 +283,29 @@ pub(crate) fn start(state: State, tun: OwnedFd) -> Result<JoinSet<Result<()>>> {
                     // One map lookup on the hot path. An expired receiver
                     // may still be in the map until its join result is polled.
                     use std::collections::hash_map::Entry;
-                    let sender = match sessions.entry(pair) {
-                        Entry::Occupied(entry) if !entry.get().is_closed() => entry.into_mut(),
+                    match sessions.entry(pair) {
+                        Entry::Occupied(entry) if !entry.get().is_closed() => {
+                            if !Queued::offer_dns(entry.get(),data.into(),dest.port()==53) {
+                                app.stats.queue_drops.fetch_add(1,Relaxed);
+                            }
+                        }
                         entry => {
-                            let Ok(slot)=app.limit.clone().try_acquire_owned() else {continue};
+                            let Ok(slot)=app.admit(dest.port()) else {continue};
+                            // Reserve and enqueue the first datagram before opening an upstream.
+                            let Some(first)=Queued::packet(data.into(), dest.port()==53) else {
+                                app.stats.queue_drops.fetch_add(1,Relaxed);
+                                continue
+                            };
                             let (sender,receiver)=mpsc::channel(128);
-                            let (app,tx,state)=(app.clone(),tx.clone(),state.clone());
+                            sender.try_send(first).expect("new UDP session has an empty queue");
+                            entry.insert_entry(sender);
+                            let (tx,state)=(tx.clone(),state.clone());
                             tasks.spawn(async move{
                                 let _slot=slot;
                                 if forward_udp(app,state,pair,receiver,tx,inbound).await.is_err(){tracing::debug!("VPN UDP ended");}
                                 Some(pair)
                             });
-                            entry.insert_entry(sender).into_mut()
                         }
-                    };
-                    if !Queued::offer(sender,data.into()) {
-                        app.stats.queue_drops.fetch_add(1,Relaxed);
                     }
                 }
             }
@@ -418,6 +451,181 @@ mod tun_throughput_bench {
         out
     }
 
+    fn syn(port: u16) -> Vec<u8> {
+        segment(
+            [10, 77, 0, 2],
+            [192, 0, 2, 1],
+            port,
+            443,
+            1000,
+            0,
+            0x02,
+            65535,
+            true,
+            &[],
+        )
+    }
+
+    fn datagram(index: u8) -> Vec<u8> {
+        let mut packet = vec![
+            0x45, 0, 0, 29, 0, 0, 0x40, 0, 64, 17, 0, 0, 10, 77, 0, 2, 192, 0, 2, 1, 0x9c, 0x40, 1,
+            0xbb, 0, 9, 0, 0, index,
+        ];
+        let sum = checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet
+    }
+
+    #[tokio::test]
+    async fn tun_ingress_stages_both_protocols_with_one_shared_bound() -> Result<()> {
+        use futures::{FutureExt, poll};
+        let (mut stack, runner, udp, listener) = StackBuilder::default()
+            .enable_udp(true)
+            .enable_tcp(true)
+            .udp_buffer_size(1)
+            .tcp_buffer_size(1)
+            .ingress_batch_size(2)
+            .build()?;
+        let mut listener = listener.unwrap();
+        let (mut rx, _out) = udp.unwrap().split();
+        // Hold the runner idle. A full TCP queue must not prevent UDP delivery.
+        stack.feed(syn(40000)).await?;
+        stack.feed(syn(40001)).await?;
+        stack
+            .feed(datagram(0))
+            .now_or_never()
+            .context("TCP stalled UDP")??;
+        stack
+            .feed(datagram(1))
+            .now_or_never()
+            .context("second staging slot lost")??;
+        assert!(poll!(stack.feed(datagram(2))).is_pending());
+        assert_eq!(rx.next().now_or_never().flatten().unwrap().0, [0]);
+        stack
+            .feed(datagram(2))
+            .now_or_never()
+            .context("UDP capacity was not reused")??;
+        assert_eq!(rx.next().now_or_never().flatten().unwrap().0, [1]);
+        // Keep UDP congested while the runner drains TCP and admits both SYNs.
+        stack
+            .feed(datagram(3))
+            .now_or_never()
+            .context("UDP queue failed to drain")??;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(runner.unwrap());
+        timeout(std::time::Duration::from_secs(2), async {
+            assert_eq!(listener.next().await.unwrap().1.port(), 40000);
+            assert!(poll!(stack.flush()).is_pending());
+            assert_eq!(listener.next().await.unwrap().1.port(), 40001);
+            assert_eq!(rx.next().await.unwrap().0, [2]);
+            stack.flush().await?;
+            assert_eq!(rx.next().await.unwrap().0, [3]);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tun_egress_reserves_tcp_capacity_and_drains_after_close() -> Result<()> {
+        use futures::{FutureExt, poll};
+        let (mut stack, runner, udp, listener) = StackBuilder::default()
+            .enable_udp(true)
+            .enable_tcp(true)
+            .stack_buffer_size(4)
+            .build()?;
+        let mut runner = runner.unwrap();
+        let mut listener = listener.unwrap();
+        let (_rx, mut out) = udp.unwrap().split();
+        let msg = |n| {
+            (
+                vec![n],
+                "10.77.0.2:40000".parse().unwrap(),
+                "192.0.2.1:443".parse().unwrap(),
+            )
+        };
+        out.send(msg(0)).await?;
+        out.send(msg(1)).await?;
+        let mut queued = std::pin::pin!(out.send(msg(2)));
+        assert!(poll!(&mut queued).is_pending());
+        for port in [40000, 40001, 40002] {
+            stack.send(syn(port)).await?;
+        }
+        // Drive both arms of the runner without freeing any egress slots.
+        for _ in 0..3 {
+            assert!(poll!(&mut runner).is_pending());
+        }
+        let _streams: Vec<_> = (0..3)
+            .map(|_| listener.next().now_or_never().flatten().unwrap())
+            .collect();
+        for i in 0..2 {
+            let tcp = stack
+                .next()
+                .now_or_never()
+                .flatten()
+                .context("TCP starved")??;
+            assert_eq!(tcp[9], 6);
+            assert_eq!(u16::from_be_bytes([tcp[22], tcp[23]]), 40000 + i as u16);
+            let udp = stack
+                .next()
+                .now_or_never()
+                .flatten()
+                .context("UDP starved")??;
+            assert_eq!((udp[9], udp[28]), (17, i));
+            if i == 0 {
+                queued.as_mut().await?;
+            }
+        }
+        for _ in 0..3 {
+            assert!(poll!(&mut runner).is_pending());
+        }
+        let tcp = stack
+            .next()
+            .now_or_never()
+            .flatten()
+            .context("TCP did not resume")??;
+        assert_eq!(u16::from_be_bytes([tcp[22], tcp[23]]), 40002);
+        drop(runner);
+        stack.close().await?;
+        assert_eq!(stack.next().await.unwrap()?[28], 2);
+        assert!(stack.next().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tun_socketpair_counts_packets_and_exhausted_flows() -> Result<()> {
+        let stats = crate::stats::Stats::new();
+        let app = App::new(serde_json::from_str(r#"{"mode":"direct"}"#)?, stats.clone())?;
+        // No real sockets are opened by the forwarding paths.
+        app.limit.close();
+        let (_tx, state) = tokio::sync::watch::channel(app);
+        let (tun, peer) = std::os::unix::net::UnixDatagram::pair()?;
+        tun.set_nonblocking(true)?;
+        peer.set_nonblocking(true)?;
+        let peer = tokio::net::UnixDatagram::from_std(peer)?;
+        let _workers = start(state, tun.into())?;
+        timeout(std::time::Duration::from_secs(3), async {
+            for i in 0..BURST + 1 {
+                peer.send(&datagram(i as u8)).await?;
+            }
+            peer.send(&[0xff]).await?;
+            peer.send(&syn(40001)).await?;
+            let mut reply = [0; MTU];
+            let len = peer.recv(&mut reply).await?;
+            assert!(valid_packet(&reply[..len]));
+            let expected = BURST as u64 + 2;
+            while stats.flow_refusals.load(Relaxed) < expected {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(stats.tun_in_packets.load(Relaxed), expected);
+            assert_eq!(stats.tun_out_packets.load(Relaxed), 1);
+            assert_eq!(stats.tun_rejected.load(Relaxed), 1);
+            assert_eq!(stats.flow_refusals.load(Relaxed), expected);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
     #[tokio::test]
     async fn tun_tcp_admission_limits_half_open_sockets() -> Result<()> {
         use std::time::Duration;
@@ -531,6 +739,7 @@ mod tun_throughput_bench {
     #[tokio::test]
     async fn tun_tcp_admission_recycles_during_short_connection_churn() -> Result<()> {
         use std::time::Duration;
+        use tokio::io::AsyncReadExt;
 
         let (mut stack, runner, _, listener) = StackBuilder::default()
             .enable_tcp(true)
@@ -556,7 +765,7 @@ mod tun_throughput_bench {
                     &[],
                 ))
                 .await?;
-            let (stream, src, _) = timeout(Duration::from_secs(2), listener.next())
+            let (mut stream, src, _) = timeout(Duration::from_secs(2), listener.next())
                 .await?
                 .context("churn SYN lost its admission slot")?;
             assert_eq!(src.port(), port);
@@ -579,8 +788,13 @@ mod tun_throughput_bench {
                     &[],
                 ))
                 .await?;
+            // Wait for the runner to publish the close, not a timer tick.
+            timeout(Duration::from_secs(2), stream.shutdown()).await??;
+            assert_eq!(
+                timeout(Duration::from_secs(2), stream.read(&mut [0])).await??,
+                0
+            );
             drop(stream);
-            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         Ok(())
     }
@@ -694,14 +908,20 @@ mod tun_throughput_bench {
             flushes: flushes.clone(),
         };
         let (tx, rx) = mpsc::channel(256);
-        let writer = tokio::spawn(udp_writer(rx, sink));
+        let mut writer = std::pin::pin!(udp_writer(rx, sink));
         let src: SocketAddr = "10.77.0.2:40000".parse()?;
         let dst: SocketAddr = "198.51.100.1:443".parse()?;
         for index in 0..128u32 {
             tx.try_send((index.to_be_bytes().to_vec(), src, dst))?;
         }
         drop(tx);
-        let (sent, outer_flushes) = writer.await??;
+        assert!(futures::poll!(&mut writer).is_pending());
+        assert_eq!(
+            packets.load(Relaxed),
+            BURST,
+            "must yield after a full burst"
+        );
+        let (sent, outer_flushes) = writer.await?;
         assert_eq!(sent, 128);
         assert_eq!(packets.load(std::sync::atomic::Ordering::Relaxed), 128);
         assert_eq!(
@@ -713,26 +933,15 @@ mod tun_throughput_bench {
     }
 
     async fn run_download(workers_threads_label: &str) -> Result<f64> {
-        let probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        probe.connect("192.0.2.1:80")?;
-        let host_ip = match probe.local_addr()?.ip() {
-            std::net::IpAddr::V4(v) => v.octets(),
-            _ => bail!("IPv4 needed"),
-        };
+        let host_ip = std::net::Ipv4Addr::LOCALHOST.octets();
         let listener =
             tokio::net::TcpListener::bind((std::net::Ipv4Addr::from(host_ip), 0)).await?;
         let target_port = listener.local_addr()?.port();
         let body = vec![0x42u8; 64 * 1024 * 1024];
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else {
-                    break;
-                };
-                let body = body.clone();
-                tokio::spawn(async move {
-                    let _ = s.write_all(&body).await;
-                });
-            }
+        let sender = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await?;
+            drop(listener);
+            s.write_all(&body).await
         });
         let app = App::new(
             serde_json::from_str(r#"{"mode":"direct"}"#)?,
@@ -842,6 +1051,9 @@ mod tun_throughput_bench {
             }
         }
         let secs = start.elapsed().as_secs_f64();
+        sender.await??;
+        assert_eq!(received.len(), 64 * 1024 * 1024);
+        assert!(received.iter().all(|&b| b == 0x42));
         let mbps = received.len() as f64 * 8.0 / secs / 1e6;
         println!(
             "{workers_threads_label}: {} MiB in {secs:.3}s = {mbps:.1} Mbps",

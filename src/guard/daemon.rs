@@ -285,7 +285,7 @@ async fn supervise(opt: Options, dir: PathBuf) -> Result<()> {
     let session = tokio::time::timeout(super::SETUP, readiness).await??;
     // Never cancel run_connected on client exit. EOF on the health channel
     // triggers its normal rollback path and the watcher covers supervisor death.
-    let result = super::run_connected(opt, session).await;
+    let result = super::run_connected(opt, session, true).await;
     if child.try_wait()?.is_none() {
         // SAFETY: our own unreaped child is the sole target. No PID file is read.
         unsafe {
@@ -581,10 +581,10 @@ fn event(
 }
 
 pub(super) async fn network_events(
-    mut health: tokio::net::unix::OwnedWriteHalf,
+    changed: &tokio::sync::Notify,
     lease: &super::rules::Lease,
 ) -> Result<()> {
-    use tokio::io::{AsyncWriteExt, Interest};
+    use tokio::io::Interest;
     if env::var_os(SESSION).is_none() {
         return std::future::pending().await;
     }
@@ -604,7 +604,7 @@ pub(super) async fn network_events(
                 retry = (retry * 2).min(Duration::from_secs(15));
                 let signature = default_egress_signature();
                 if signature != last_signature {
-                    health.write_u8(4).await?;
+                    changed.notify_one();
                     last_signature = signature;
                 }
                 continue;
@@ -617,7 +617,7 @@ pub(super) async fn network_events(
         }
         let signature = default_egress_signature();
         if signature != last_signature {
-            health.write_u8(4).await?;
+            changed.notify_one();
             last_signature = signature;
         }
         loop {
@@ -666,7 +666,7 @@ pub(super) async fn network_events(
                     || default_link_reset
                     || (batch.link_reset && signature_empty && default_links.is_empty()))
             {
-                health.write_u8(4).await?;
+                changed.notify_one();
             }
         }
     }

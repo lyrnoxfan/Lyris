@@ -1,3 +1,11 @@
+# 0.4.0 · 开发中
+
+- VPN TUN 入站、TCP/UDP 出站队列按协议隔离并共享 2048 帧硬上限；批量读写让出 Tokio，背压时等待消费而非忙轮询。UDP 新会话先验证首包预算，预算耗尽时释放流名额，不建立空队列/任务。Root 继续只使用 bpf2socks。
+- DNS 不再与普通连接争抢同一容量：客户端核心、服务端及 Root bridge 分别保留有界 DNS 名额，热重载沿用已有池。普通 UDP 接收队列满时，DNS 可使用专属字节预算；普通 UDP 不借用该预算。
+- Root 托管健康 IPC 增加兼容扩展：独立握手 opcode `5`，bridge 只向核心发送 opcode `6` + IPv6 标志 + 两个大端 `u64`（bridge 队列丢包、流拒绝）；既有握手仍保留原行为。网络变更事件 `4` 继续独立传递。聚合报告限频，不包含地址、UID 或流量明细。
+- 增加状态页、连接和节点页的近期质量提示及按白名单导出的脱敏诊断快照；涵盖普通容量、DNS、TUN 和 Root bridge 计数。
+- 压测通过本机 TCP/UDP DNS 满载、热重载与释放测试；socketpair VPN 基准只衡量本机协议栈/CPU，不代表 Android 或公网链路。Android 真机 KernelSU、内核 IPv4-only 与公网吞吐仍待设备实测。
+
 # 0.3.30
 
 - IPv6 `IPV6_TRANSPARENT` / `IPV6_RECVPKTINFO` probe errors now surface the dedicated Root startup diagnostic `guard_ipv6`; they do not downgrade to IPv4-only. Only absent IPv6 family/protocol/address errors select IPv4 fallback. Android stage parsing and localized message have a regression test.

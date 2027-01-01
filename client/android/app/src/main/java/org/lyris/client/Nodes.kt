@@ -205,6 +205,7 @@ private const val CHAINS = "\u0000"
 
 @Composable private fun QuickControls(
     state: EngineState, busy: Boolean, checking: Boolean, canTest: Boolean, probe: () -> Unit, toggle: () -> Unit,
+    quality: () -> Unit,
 ) {
     val action = when {
         state.problem == "recover" -> t("紧急恢复", "Emergency recovery")
@@ -222,6 +223,11 @@ private const val CHAINS = "\u0000"
     ) {
         Row(Modifier.padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (state.running) {
+                IconButton(onClick = quality, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Rounded.MonitorHeart, t("连接质量", "Connection quality"), Modifier.size(22.dp), tint = colors.primary)
+                }
+            }
             IconButton(onClick = probe, enabled = !checking && canTest && !busy, modifier = Modifier.size(48.dp),
                 colors = IconButtonDefaults.iconButtonColors(contentColor = colors.primary)) {
                 if (checking) CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
@@ -495,7 +501,7 @@ private const val CHAINS = "\u0000"
         }
         if (controlsVisible) Box(Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 7.dp)
             .testTag("node-controls")) {
-            QuickControls(state, busy, checking, shown.isNotEmpty(), ::probe, toggle)
+            QuickControls(state, busy, checking, shown.isNotEmpty(), ::probe, toggle) { show("diagnostics") }
         }
     }
     resumeChain?.let { chain ->

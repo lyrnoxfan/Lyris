@@ -315,6 +315,9 @@ pub fn check_protocol(c: &Connection) -> Result<()> {
 // Cap the aggregate payload retained in UDP queues, including simultaneous
 // associations. Datagrams don't wait for permits. TCP-framed input backpressures.
 static QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32 * 1024 * 1024);
+// Root's UDP bridge may need to accept a DNS question while an unrelated
+// datagram burst holds the shared payload budget. Never wait in recv_from.
+static BRIDGE_DNS_QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(256 * 1024);
 pub struct Queued {
     bytes: Bytes,
     _permit: tokio::sync::SemaphorePermit<'static>,
@@ -326,19 +329,108 @@ impl std::ops::Deref for Queued {
     }
 }
 impl Queued {
-    pub fn packet(bytes: Bytes) -> Option<Self> {
-        let permit = QUEUE.try_acquire_many(bytes.len().max(64) as u32).ok()?;
+    pub fn bridge(payload: &[u8], dns: bool) -> Option<Self> {
+        Self::with_budget(payload, dns, &QUEUE, &BRIDGE_DNS_QUEUE)
+    }
+
+    fn with_budget(
+        payload: &[u8],
+        dns: bool,
+        shared: &'static tokio::sync::Semaphore,
+        reserve: &'static tokio::sync::Semaphore,
+    ) -> Option<Self> {
+        let n = payload.len().max(64) as u32;
+        let permit = match shared.try_acquire_many(n) {
+            Ok(permit) => permit,
+            Err(_) if dns => reserve.try_acquire_many(n).ok()?,
+            Err(_) => return None,
+        };
+        Some(Self {
+            bytes: Bytes::copy_from_slice(payload),
+            _permit: permit,
+        })
+    }
+
+    pub fn packet(bytes: Bytes, dns: bool) -> Option<Self> {
+        Self::packet_with_budget(bytes, dns, &QUEUE, &BRIDGE_DNS_QUEUE)
+    }
+
+    fn packet_with_budget(
+        bytes: Bytes,
+        dns: bool,
+        shared: &'static tokio::sync::Semaphore,
+        reserve: &'static tokio::sync::Semaphore,
+    ) -> Option<Self> {
+        let permit = Self::packet_budget(&bytes, dns, shared, reserve)?;
         Some(Self {
             bytes,
             _permit: permit,
         })
     }
+
+    fn packet_budget(
+        bytes: &[u8],
+        dns: bool,
+        shared: &'static tokio::sync::Semaphore,
+        reserve: &'static tokio::sync::Semaphore,
+    ) -> Option<tokio::sync::SemaphorePermit<'static>> {
+        let n = bytes.len().max(64) as u32;
+        match shared.try_acquire_many(n) {
+            Ok(permit) => Some(permit),
+            Err(_) if dns => reserve.try_acquire_many(n).ok(),
+            Err(_) => None,
+        }
+    }
+
     pub fn offer(tx: &mpsc::Sender<Self>, bytes: Bytes) -> bool {
-        let Some(item) = Self::packet(bytes) else {
+        Self::offer_dns(tx, bytes, false)
+    }
+
+    pub fn offer_dns(tx: &mpsc::Sender<Self>, bytes: Bytes, dns: bool) -> bool {
+        let Some(item) = Self::packet(bytes, dns) else {
             return false;
         };
         tx.try_send(item).is_ok()
     }
+}
+#[test]
+fn bridge_dns_budget_is_bounded_and_released() {
+    use tokio::sync::Semaphore;
+    static SHARED: Semaphore = Semaphore::const_new(64);
+    static RESERVE: Semaphore = Semaphore::const_new(100);
+    let enqueue = |data: &[u8], dns| Queued::with_budget(data, dns, &SHARED, &RESERVE);
+    let busy = enqueue(b"udp", false).unwrap();
+    assert_eq!(SHARED.available_permits(), 0);
+    assert!(enqueue(b"", false).is_none());
+    assert!(enqueue(&[0; 101], true).is_none());
+    let dns = enqueue(&[42; 100], true).unwrap();
+    assert_eq!(&*dns, &[42; 100]);
+    assert!(enqueue(b"dns", true).is_none());
+    drop((busy, dns));
+    let _small = enqueue(b"dns", true).unwrap();
+    assert_eq!(SHARED.available_permits(), 0);
+    assert_eq!(RESERVE.available_permits(), 100);
+}
+
+#[test]
+fn framed_dns_keeps_a_separate_bounded_receive_budget() {
+    use tokio::sync::Semaphore;
+    static SHARED: Semaphore = Semaphore::const_new(64);
+    static RESERVE: Semaphore = Semaphore::const_new(100);
+    let busy =
+        Queued::packet_with_budget(Bytes::from_static(b"udp"), false, &SHARED, &RESERVE).unwrap();
+    assert_eq!(SHARED.available_permits(), 0);
+    assert!(
+        Queued::packet_with_budget(Bytes::from_static(b"x"), false, &SHARED, &RESERVE).is_none()
+    );
+    let dns =
+        Queued::packet_with_budget(Bytes::from(vec![42; 100]), true, &SHARED, &RESERVE).unwrap();
+    assert_eq!(&*dns, &[42; 100]);
+    assert!(
+        Queued::packet_with_budget(Bytes::from_static(b"x"), true, &SHARED, &RESERVE).is_none()
+    );
+    drop((busy, dns));
+    assert_eq!(RESERVE.available_permits(), 100);
 }
 pub(crate) fn tune_udp_socket(socket: &UdpSocket) {
     let fd = socket2::SockRef::from(socket);
@@ -605,22 +697,23 @@ impl Drop for Packet {
 }
 impl Packet {
     pub fn framed(s: Stream) -> Self {
+        Self::framed_with_dns_reserve(s, false)
+    }
+
+    pub fn framed_dns(s: Stream) -> Self {
+        Self::framed_with_dns_reserve(s, true)
+    }
+
+    fn framed_with_dns_reserve(s: Stream, dns: bool) -> Self {
         let (mut r, mut out) = tokio::io::split(s);
         let (tx, rx) = mpsc::channel(128);
         let (tx_out, mut out_rx) = mpsc::channel::<Bytes>(128);
         let reader = tokio::spawn(async move {
             while let Ok(data) = wire::read(&mut r, 65507).await {
-                let Ok(permit) = QUEUE.acquire_many(data.len().max(64) as u32).await else {
+                let Some(queued) = Queued::packet(data.into(), dns) else {
                     break;
                 };
-                if tx
-                    .send(Queued {
-                        bytes: data.into(),
-                        _permit: permit,
-                    })
-                    .await
-                    .is_err()
-                {
+                if tx.send(queued).await.is_err() {
                     break;
                 }
             }

@@ -61,6 +61,32 @@ fn dns_survives_connection_pressure_with_a_hard_bound() {
 }
 
 #[test]
+fn status_distinguishes_reserved_dns_from_normal_capacity() -> Result<()> {
+    let app = App::new(
+        serde_json::from_str(r#"{"mode":"direct","max_connections":1}"#)?,
+        Stats::new(),
+    )?;
+    let normal = app.admit(443)?;
+    let dns = app.admit(53)?;
+    assert!(app.admit(80).is_err());
+    let data = app.status(false, false);
+    assert_eq!(data["flow_used"], 1);
+    assert_eq!(data["flow_limit"], 1);
+    assert_eq!(data["flow_refusals"], 1);
+    assert!(data.get("tun_rejected").is_none());
+    assert!(data.get("bridge_ipv6").is_none());
+    drop(normal);
+    app.stats.tun_rejected.store(7, Relaxed);
+    let data = app.status(true, true);
+    assert_eq!(data["flow_used"], 0);
+    assert_eq!(data["tun_rejected"], 7);
+    assert_eq!(data["tun_in_packets"], 0);
+    assert_eq!(data["dns_upstream_attempts"], 0);
+    drop(dns);
+    Ok(())
+}
+
+#[test]
 fn network_reset_bursts_are_coalesced() -> anyhow::Result<()> {
     let app = App::new(serde_json::from_str(r#"{"mode":"direct"}"#)?, Stats::new())?;
     app.invalidate_network();
@@ -414,16 +440,53 @@ impl App {
     }
 }
 pub type State = watch::Receiver<Arc<App>>;
+impl App {
+    pub(crate) fn status(&self, detail: bool, vpn: bool) -> serde_json::Value {
+        let s = &self.stats;
+        let mut data = if detail { s.snapshot() } else { s.summary() };
+        let dns = self.dns.stats();
+        data["dns_hits"] = dns.hits.into();
+        data["dns_upstream_attempts"] = dns.upstream_attempts.into();
+        data["dns_failures"] = dns.failures.into();
+        data["flow_limit"] = self.cfg.max_connections.into();
+        data["flow_used"] = self
+            .cfg
+            .max_connections
+            .saturating_sub(self.limit.available_permits())
+            .into();
+        data["flow_refusals"] = s.flow_refusals.load(Relaxed).into();
+        if vpn {
+            data["tun_in_packets"] = s.tun_in_packets.load(Relaxed).into();
+            data["tun_out_packets"] = s.tun_out_packets.load(Relaxed).into();
+            data["tun_rejected"] = s.tun_rejected.load(Relaxed).into();
+        }
+        if let Some(bridge) = *s.bridge.lock().unwrap() {
+            data["bridge_ipv6"] = bridge.ipv6.into();
+            data["bridge_queue_drops"] = bridge.queue_drops.into();
+            data["bridge_flow_refusals"] = bridge.flow_refusals.into();
+        }
+        data
+    }
+
+    pub(crate) fn admit(
+        &self,
+        port: u16,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
+        flow_slot(&self.limit, &CORE_DNS, port).inspect_err(|_| {
+            self.stats.flow_refusals.fetch_add(1, Relaxed);
+        })
+    }
+}
 async fn dns_loop(addr: SocketAddr, state: State) -> Result<()> {
     let tcp = TcpListener::bind(addr).await?;
     let udp = Arc::new(UdpSocket::bind(addr).await?);
     let mut buf = vec![0; 65535];
     loop {
         tokio::select! {
-        req=tcp.accept()=>{let (s,_)=req?;let app=state.borrow().clone();let Ok(slot)=app.limit.clone().try_acquire_owned()else{continue};
+        req=tcp.accept()=>{let (s,_)=req?;let app=state.borrow().clone();let Ok(slot)=app.admit(53)else{continue};
         tokio::spawn(async move{let _slot=slot;let _=app.dns_tcp(Box::new(s)).await;});},
         data=udp.recv_from(&mut buf)=>{let (n,src)=data?;
-        let app=state.borrow().clone();let Ok(slot)=app.limit.clone().try_acquire_owned()else{continue};
+        let app=state.borrow().clone();let Ok(slot)=app.admit(53)else{continue};
         let(s,q)=(udp.clone(),buf[..n].to_vec());tokio::spawn(async move{let _slot=slot;if let Ok(Ok(res))=timeout(SETUP*2,app.dns.query_udp(&q)).await{let _=s.send_to(&res,src).await;}});
         }
         }
@@ -591,8 +654,8 @@ pub async fn run(file: &str, vpn: bool) -> Result<()> {
         } else { false };
         let mut sock=reader.into_inner();
         let response=match buf.trim(){
-        "status"=>stats.snapshot(),
-        "summary"=>stats.summary(),
+        "status"=>state.borrow().status(true,vpn),
+        "summary"=>state.borrow().status(false,vpn),
         "stop"=>serde_json::json!({"ok":true}),
         "apply" if applied=>serde_json::json!({"ok":true}),
         "reload" if reload().is_ok()=>serde_json::json!({"ok":true}),
@@ -603,7 +666,7 @@ pub async fn run(file: &str, vpn: bool) -> Result<()> {
         if buf.trim()=="stop"{break;}
         },
         req=accept()=>{
-        let (s,_)=req?;let app=state.borrow().clone();let Ok(slot)=app.limit.clone().try_acquire_owned()else{continue};
+        let (s,_)=req?;let app=state.borrow().clone();let Ok(slot)=app.admit(0)else{continue};
         workers.spawn(async move{let _slot=slot;if inbound::mixed(s,app).await.is_err(){tracing::debug!("inbound ended");}});
         }
         }

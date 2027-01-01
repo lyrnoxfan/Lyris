@@ -177,7 +177,7 @@ private fun duration(s: Long) =
                                 { sheet = it }, { draft = it })
                             Page.ROUTING -> Routes(p, model) { sheet = it }
                             Page.STATUS -> StatusPage(p, state, saving, ::toggle, { page = it }, { sheet = it })
-                            Page.CONNECTIONS -> Connections(state) { page = Page.STATUS }
+                            Page.CONNECTIONS -> Connections(state, { sheet = it }) { page = Page.STATUS }
                             Page.SETTINGS -> Settings(p, model, state) { sheet = it }
                         }
                     }
@@ -193,7 +193,7 @@ private fun duration(s: Long) =
         "dns" -> DnsPanel(p, model, dismiss)
         "rule" -> RulePanel(p, model, dismiss)
         "route" -> TracePanel(p, model, dismiss)
-        "diagnostics" -> Diagnostics(p, model, state, dismiss)
+        "diagnostics" -> Diagnostics(p, model, state, { sheet = it }, dismiss)
         "logs" -> Logs(model, dismiss)
         "restore", "backup" -> BackupPanel(model, sheet == "restore", dismiss)
         "preset", "appearance", "limits", "rules", "upstreams" -> Editor(sheet, p, model, dismiss)
@@ -332,6 +332,8 @@ private fun duration(s: Long) =
         }
         Spacer(Modifier.height(14.dp))
         if (running) {
+            QualityCard(stats, show, shortcut = true)
+            Spacer(Modifier.height(14.dp))
             SectionCard {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                     Row(Modifier.fillMaxWidth()) {

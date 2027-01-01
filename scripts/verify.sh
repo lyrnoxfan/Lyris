@@ -18,5 +18,6 @@ python3 tests/lifecycle.py
 python3 tests/migration.py
 python3 tests/churn.py
 python3 tests/encrypted_dns.py
+python3 tests/dns_pipeline.py
 python3 tests/config_schema.py
 scripts/linux/test-install.sh "$LYRIS_BIN"

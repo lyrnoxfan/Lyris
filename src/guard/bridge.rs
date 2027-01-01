@@ -1,7 +1,7 @@
 //! Standalone bpf2socks adapter. Only loopback TCP streams and UDP datagrams
 //! carrying the per-session 128-bit flow metadata token reach the private guard
 //! channel. There is no configurable exec path.
-use super::{IDLE, Options, Origin, Packet, SETUP, daemon, rules, wire};
+use super::{IDLE, Options, Origin, Packet, SETUP, daemon, health::Metrics, rules, wire};
 use crate::tunnel::Queued;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -571,13 +571,48 @@ async fn tcp_session(mut tcp: TcpStream, opt: Arc<Options>, token: Arc<[u8; 32]>
     Ok(())
 }
 
-type UdpKey = (SocketAddr, SocketAddr, SocketAddr);
+type UdpKey = (SocketAddr, SocketAddr, SocketAddr, Option<u32>);
+
+fn below_udp_limit(count: usize, dns: bool) -> bool {
+    count < 1024 || (dns && count < 1024 + crate::client::DNS_RESERVE)
+}
+
+fn start_queue(
+    first: Option<Queued>,
+    metrics: &Metrics,
+) -> Option<(mpsc::Sender<Queued>, mpsc::Receiver<Queued>)> {
+    let Some(first) = first else {
+        metrics.dropped();
+        return None;
+    };
+    let (tx, rx) = mpsc::channel(128);
+    tx.try_send(first).expect("fresh bridge queue");
+    Some((tx, rx))
+}
+
+// A closed channel is the only case that needs another worker. Reserve the
+// channel and byte budget before copying. Never block other flows on a full one.
+fn deliver(tx: &mpsc::Sender<Queued>, payload: &[u8], dns: bool, metrics: &Metrics) -> bool {
+    match tx.try_reserve() {
+        Ok(slot) => {
+            if let Some(packet) = Queued::bridge(payload, dns) {
+                slot.send(packet);
+            } else {
+                metrics.dropped();
+            }
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        Err(mpsc::error::TrySendError::Full(_)) => metrics.dropped(),
+    }
+    true
+}
 
 async fn udp_loop(
     udp: Arc<UdpSocket>,
     opt: Arc<Options>,
     limit: Arc<Semaphore>,
     token: Arc<[u8; 32]>,
+    metrics: Arc<Metrics>,
 ) -> Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     let mut senders: HashMap<UdpKey, mpsc::Sender<Queued>> = HashMap::new();
@@ -599,38 +634,36 @@ async fn udp_loop(
                 let Ok((hdr, hdr_len)) = decode_flow_header(&buf[..n], true, &token[..]) else {
                     continue;
                 };
-                let payload = bytes::Bytes::copy_from_slice(&buf[hdr_len..n]);
-                let key = (from, hdr.src, hdr.dst);
-                // If an existing worker is still open, deliver directly. If its
-                // channel just closed (for example a 1s-idle DNS worker), drop it
-                // and immediately spawn a fresh worker so the packet is never lost.
+                if !flow_uid_allowed(hdr.uid, opt.uid, hdr.dst.port()) { continue; }
+                let payload = &buf[hdr_len..n];
+                let dns = hdr.dst.port() == 53;
+                let key = (from, hdr.src, hdr.dst, hdr.uid);
                 if let Some(tx) = senders.get(&key) {
-                    if !tx.is_closed() && Queued::offer(tx, payload.clone()) {
-                        continue;
-                    }
-                    if tx.is_closed() {
-                        senders.remove(&key);
-                    } else {
-                        continue;
-                    }
+                    if deliver(tx, payload, dns, &metrics) { continue; }
+                    senders.remove(&key);
                 }
-                if senders.len() >= 1024 {
+                if !below_udp_limit(senders.len(), dns) {
+                    metrics.refused();
                     continue;
                 }
                 let Ok(permit) = crate::client::flow_slot(&limit, &super::GUARD_DNS, hdr.dst.port()) else {
+                    metrics.refused();
                     continue;
                 };
-                let (tx, mut rx) = mpsc::channel::<Queued>(128);
-                Queued::offer(&tx, payload);
+                let Some((tx, mut rx)) = start_queue(Queued::bridge(payload, dns), &metrics) else {
+                    continue;
+                };
                 senders.insert(key, tx);
                 let (udp, opt, token) = (udp.clone(), opt.clone(), token.clone());
                 tasks.spawn(async move {
                     let _permit = permit;
                     let run = async {
-                        if !flow_uid_allowed(hdr.uid, opt.uid, hdr.dst.port()) {
-                            anyhow::bail!("bridge UID policy rejected flow");
-                        }
-                        let mut upstream = Packet::framed(Box::new(channel(&opt, hdr.dst, true, hdr.uid).await?));
+                        let framed = Box::new(timeout(SETUP, channel(&opt, hdr.dst, true, hdr.uid)).await??);
+                        let mut upstream = if hdr.dst.port() == 53 {
+                            Packet::framed_dns(framed)
+                        } else {
+                            Packet::framed(framed)
+                        };
                         let mut reply_buf = vec![0u8; FLOW_META_MAX_HEADER + 65535];
                         let prefix_len = encode_udp_reply_header(
                             &mut reply_buf,
@@ -671,13 +704,20 @@ pub(super) async fn serve(
     limit: Arc<Semaphore>,
     token: String,
     mut child: tokio::process::Child,
+    metrics: Arc<Metrics>,
 ) -> Result<()> {
     let token_bytes: [u8; 32] = token
         .as_bytes()
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid flow metadata token length"))?;
     let token = Arc::new(token_bytes);
-    let udp_task = udp_loop(Arc::new(udp), opt.clone(), limit.clone(), token.clone());
+    let udp_task = udp_loop(
+        Arc::new(udp),
+        opt.clone(),
+        limit.clone(),
+        token.clone(),
+        metrics.clone(),
+    );
     let tcp_task = async {
         let mut tasks = tokio::task::JoinSet::new();
         loop {
@@ -689,7 +729,7 @@ pub(super) async fn serve(
                 }
                 result = listener.accept() => {
                     let (sock, _) = result?;
-                    let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+                    let Ok(permit) = limit.clone().try_acquire_owned() else { metrics.refused(); continue };
                     let (opt, token) = (opt.clone(), token.clone());
                     tasks.spawn(async move {
                         let _permit = permit;
@@ -710,6 +750,29 @@ pub(super) async fn serve(
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    #[test]
+    fn udp_pressure_preserves_fifo_and_reopens_only_closed_queues() {
+        let metrics = Metrics::default();
+        assert!(start_queue(None, &metrics).is_none());
+        assert!(below_udp_limit(1023, false));
+        assert!(!below_udp_limit(1024, false));
+        assert!(below_udp_limit(1024, true));
+        assert!(!below_udp_limit(1024 + crate::client::DNS_RESERVE, true));
+        let (tx, mut rx) = start_queue(Queued::bridge(&[0], false), &metrics).unwrap();
+        for i in 1..=128 {
+            assert!(deliver(&tx, &[i], false, &metrics));
+        }
+        for i in 0..128 {
+            assert_eq!(&*rx.try_recv().unwrap(), &[i]);
+        }
+        assert!(rx.try_recv().is_err());
+        drop(rx);
+        assert!(!deliver(&tx, &[129], false, &metrics));
+        let (_, mut replacement) = start_queue(Queued::bridge(&[129], false), &metrics).unwrap();
+        assert_eq!(&*replacement.try_recv().unwrap(), &[129]);
+        assert_eq!(metrics.drops(), 2);
+    }
 
     fn encode_test_header(
         src: SocketAddr,
@@ -776,6 +839,7 @@ mod tests {
             opt.clone(),
             limit.clone(),
             token_arr.clone(),
+            Arc::new(Metrics::default()),
         ));
 
         // 1) Invalid token must be rejected on TCP.

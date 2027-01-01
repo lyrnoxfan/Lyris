@@ -18,6 +18,11 @@ pub struct Stats {
     pub fec_skipped: AtomicU64,
     pub send_drops: AtomicU64,
     pub queue_drops: AtomicU64,
+    pub flow_refusals: AtomicU64,
+    pub tun_in_packets: AtomicU64,
+    pub tun_out_packets: AtomicU64,
+    pub tun_rejected: AtomicU64,
+    pub bridge: Mutex<Option<BridgeStatus>>,
     pub lost_packets: AtomicU64,
     pub quic_sent: AtomicU64,
     pub quic_cwnd: AtomicU64,
@@ -34,6 +39,12 @@ pub struct Stats {
     seq: AtomicU64,
     flows: Mutex<BTreeMap<u64, Arc<Flow>>>,
     start: std::sync::OnceLock<Instant>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BridgeStatus {
+    pub ipv6: bool,
+    pub queue_drops: u64,
+    pub flow_refusals: u64,
 }
 struct Flow {
     id: u64,

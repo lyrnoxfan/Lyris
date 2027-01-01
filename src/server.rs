@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, Semaphore, SemaphorePermit},
     time::{Instant, timeout},
 };
 
@@ -149,12 +149,53 @@ pub async fn transfer(a: Stream, b: Stream, live: &crate::stats::Live) -> Result
     Ok(())
 }
 
+// Share the pools as a unit across configuration generations.
+struct FlowLimits {
+    tcp: Semaphore,
+    udp: Semaphore,
+    dns: Semaphore,
+    probe: Semaphore,
+}
+impl FlowLimits {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            tcp: Semaphore::new(max),
+            udp: Semaphore::new(max),
+            dns: Semaphore::new(crate::client::DNS_RESERVE),
+            probe: Semaphore::new(1),
+        })
+    }
+
+    fn acquire(&self, req: &Request, datagram: bool) -> Option<SemaphorePermit<'_>> {
+        match req {
+            Request::Tcp { .. } => self.tcp.try_acquire().ok(),
+            Request::Udp { .. } => self.udp.try_acquire().ok(),
+            // Leave ordinary UDP capacity available to associations. DNS bursts
+            // can still use the entire former shared pool beyond the reserve.
+            Request::Dns { .. } => self
+                .dns
+                .try_acquire()
+                .or_else(|_| self.udp.try_acquire())
+                .ok(),
+            // A rebind probe must not mistake UDP saturation for a dead path.
+            Request::Hello {
+                version: 1,
+                datagram: true,
+            } if datagram => self
+                .udp
+                .try_acquire()
+                .or_else(|_| self.probe.try_acquire())
+                .ok(),
+            Request::Hello { .. } => None,
+        }
+    }
+}
+
 struct Account {
     name: String,
     stats: Arc<Stats>,
     budget: Arc<Budget>,
-    tcp_slots: Arc<Semaphore>,
-    udp_slots: Arc<Semaphore>,
+    flows: Arc<FlowLimits>,
 }
 struct Service {
     index: Bytes,
@@ -163,45 +204,54 @@ struct Service {
     next: Option<Peer>,
     dns: Dns,
     accounts: HashMap<String, Arc<Account>>,
-    tcp_flows: Arc<Semaphore>,
-    udp_flows: Arc<Semaphore>,
+    flows: Arc<FlowLimits>,
+}
+
+#[cfg(test)]
+fn test_service(dns: serde_json::Value) -> Result<Service> {
+    let cfg: Server = serde_json::from_value(serde_json::json!({
+        "listen": "127.0.0.1:4433", "ca": "", "cert": "", "key": "",
+        "users": "", "max_connections": 1, "allow_private": true, "dns": dns,
+    }))?;
+    let users = ["first", "second"].map(|name| (name.to_owned(), identity::digest(name)));
+    Service::from_users(cfg, Users::from(users))
+}
+
+#[cfg(test)]
+async fn expect_busy(service: &Service, account: &Arc<Account>, req: Request) -> Result<()> {
+    let (mut client, stream) = io::duplex(4096);
+    wire::send(&mut client, &req).await?;
+    timeout(SETUP, async {
+        tokio::try_join!(
+            service.process(Box::new(stream), None, account.clone()),
+            async {
+                assert_eq!(wire::get::<Reply>(&mut client).await?.code, 2);
+                Result::<()>::Ok(())
+            }
+        )
+    })
+    .await??;
+    Ok(())
 }
 
 #[tokio::test]
 async fn full_udp_budget_does_not_block_tcp() -> Result<()> {
-    let cfg: Server = serde_json::from_value(serde_json::json!({
-        "listen": "127.0.0.1:4433", "ca": "", "cert": "", "key": "",
-        "users": "", "max_connections": 1, "allow_private": true,
-    }))?;
-    let service = Service {
-        index: Bytes::new(),
-        settings: Settings::new(&cfg.preset, None)?,
-        dns: Dns::new(cfg.dns.clone())?,
-        cfg,
-        next: None,
-        accounts: HashMap::new(),
-        tcp_flows: Arc::new(Semaphore::new(1)),
-        udp_flows: Arc::new(Semaphore::new(1)),
-    };
-    let account = Arc::new(Account {
-        name: "test".into(),
-        stats: Stats::new(),
-        budget: Arc::new(Budget {
-            rate: 0,
-            next: Mutex::new(Instant::now()),
-        }),
-        tcp_slots: Arc::new(Semaphore::new(1)),
-        udp_slots: Arc::new(Semaphore::new(1)),
-    });
+    let service = test_service(serde_json::json!({}))?;
+    let account = service.accounts[&identity::digest("first")].clone();
     // Model an association held by a different account: only the global UDP
-    // pool is exhausted for the requesting account.
-    let _busy = service.udp_flows.try_acquire()?;
-    let (mut client, stream) = io::duplex(4096);
-    wire::send(&mut client, &Request::Dns { hops: 0 }).await?;
-    service
-        .process(Box::new(stream), None, account.clone())
-        .await?;
-    assert_eq!(wire::get::<Reply>(&mut client).await?.code, 2);
+    // pool is exhausted for the requesting account, even for port 53.
+    let _busy = service.flows.udp.try_acquire()?;
+    expect_busy(
+        &service,
+        &account,
+        Request::Udp {
+            target: Target::parse("127.0.0.1:53")?,
+            hops: 0,
+            id: 1,
+        },
+    )
+    .await?;
+    assert_eq!(account.flows.udp.available_permits(), 1);
 
     let target = TcpListener::bind("127.0.0.1:0").await?;
     let dst = Target::parse(&target.local_addr()?.to_string())?;
@@ -258,7 +308,10 @@ impl Service {
                 "relay loop"
             );
         }
-        let users: Users = config::read(&cfg.users)?;
+        let users = config::read(&cfg.users)?;
+        Self::from_users(cfg, users)
+    }
+    fn from_users(cfg: Server, users: Users) -> Result<Self> {
         let settings = Settings::new(&cfg.preset, cfg.custom.clone())?;
         let next = cfg
             .next
@@ -280,8 +333,7 @@ impl Service {
                         rate: cfg.bytes_per_second,
                         next: Mutex::new(Instant::now()),
                     }),
-                    tcp_slots: Arc::new(Semaphore::new(cfg.max_connections)),
-                    udp_slots: Arc::new(Semaphore::new(cfg.max_connections)),
+                    flows: FlowLimits::new(cfg.max_connections),
                 }),
             );
         }
@@ -296,8 +348,7 @@ impl Service {
         );
         let dns = Dns::new(cfg.dns.clone())?;
         Ok(Self {
-            tcp_flows: Arc::new(Semaphore::new(cfg.max_connections)),
-            udp_flows: Arc::new(Semaphore::new(cfg.max_connections)),
+            flows: FlowLimits::new(cfg.max_connections),
             index: cfg
                 .web
                 .as_ref()
@@ -310,6 +361,26 @@ impl Service {
             dns,
             accounts,
         })
+    }
+    fn inherit(&mut self, previous: &Self) -> Result<()> {
+        ensure!(
+            self.cfg.web.is_some() == previous.cfg.web.is_some()
+                && self.cfg.listen == previous.cfg.listen
+                && self.cfg.max_connections == previous.cfg.max_connections,
+            "restart required"
+        );
+        self.flows = previous.flows.clone();
+        for (key, user) in &mut self.accounts {
+            if let Some(old) = previous.accounts.get(key) {
+                let fresh = Arc::get_mut(user).context("account already shared")?;
+                if old.budget.rate == fresh.budget.rate {
+                    fresh.budget = old.budget.clone();
+                }
+                fresh.flows = old.flows.clone();
+                fresh.stats = old.stats.clone();
+            }
+        }
+        Ok(())
     }
     fn auth(&self, certs: &[rustls::pki_types::CertificateDer<'_>]) -> Result<Arc<Account>> {
         self.accounts
@@ -363,49 +434,22 @@ impl Service {
             code: 0,
             datagram: mux.is_some(),
         };
-        // A shared global slot pool would undo the isolation of the per-user
-        // pools when UDP associations saturate it. Refuse explicitly on either
-        // limit instead of silently dropping.
-        let tcp_request = matches!(
-            &req,
-            Request::Tcp { .. }
-                | Request::Hello {
-                    datagram: false,
-                    ..
-                }
-        );
-        let (user_semaphore, flow_semaphore) = if tcp_request {
-            (&account.tcp_slots, &self.tcp_flows)
-        } else {
-            (&account.udp_slots, &self.udp_flows)
-        };
-        let Ok(_user) = user_semaphore.clone().try_acquire_owned() else {
-            wire::send(
+        let Some(_permits) = account.flows.acquire(&req, ok.datagram).and_then(|user| {
+            self.flows
+                .acquire(&req, ok.datagram)
+                .map(|global| (user, global))
+        }) else {
+            return wire::send(
                 &mut s,
                 &Reply {
                     code: 2,
                     datagram: false,
                 },
             )
-            .await?;
-            return Ok(());
-        };
-        let Ok(_limit) = flow_semaphore.clone().try_acquire_owned() else {
-            wire::send(
-                &mut s,
-                &Reply {
-                    code: 2,
-                    datagram: false,
-                },
-            )
-            .await?;
-            return Ok(());
+            .await;
         };
         match req {
-            Request::Hello {
-                version: 1,
-                datagram: true,
-            } if mux.is_some() => wire::send(&mut s, &ok).await,
+            Request::Hello { .. } => timeout(SETUP, wire::send(&mut s, &ok)).await?,
             Request::Tcp { target, hops } if hops < 8 => {
                 let upstream = timeout(SETUP, self.tcp(target, hops)).await?;
                 let Ok(remote) = upstream else {
@@ -637,18 +681,7 @@ pub async fn run(file: &str) -> Result<()> {
         _=reload.recv()=>{
             let next=(|| -> Result<_> {
                 let mut s=Service::load(config::read(file)?)?;
-                ensure!(s.cfg.web.is_some()==svc.cfg.web.is_some() && s.cfg.listen==svc.cfg.listen && s.cfg.max_connections==svc.cfg.max_connections, "restart required");
-                s.tcp_flows=svc.tcp_flows.clone();
-                s.udp_flows=svc.udp_flows.clone();
-                for (key,user) in &mut s.accounts{
-                    if let Some(old)=svc.accounts.get(key) {
-                        let fresh=Arc::get_mut(user).context("account already shared")?;
-                        if old.budget.rate==fresh.budget.rate{fresh.budget=old.budget.clone();}
-                        fresh.tcp_slots=old.tcp_slots.clone();
-                        fresh.udp_slots=old.udp_slots.clone();
-                        fresh.stats=old.stats.clone();
-                    }
-                }
+                s.inherit(&svc)?;
                 let tls=tls_configs(&s)?;
                 Ok((s,tls))
             })();
@@ -687,6 +720,116 @@ pub async fn run(file: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::DNS_RESERVE;
+
+    #[tokio::test]
+    async fn dns_survives_udp_saturation_and_reload() -> Result<()> {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let dns = serde_json::json!({
+            "servers": [{"tag":"local", "address":format!("udp://{}", upstream.local_addr()?)}]
+        });
+        let service = test_service(dns.clone())?;
+        let key = identity::digest("first");
+        let account = &service.accounts[&key];
+        let _user = account.flows.udp.try_acquire()?;
+        let _global = service.flows.udp.try_acquire()?;
+        let busy = (DNS_RESERVE - 1) as u32;
+        let _user_dns = account.flows.dns.try_acquire_many(busy)?;
+        let _global_dns = service.flows.dns.try_acquire_many(busy)?;
+
+        let (mut client, stream) = io::duplex(4096);
+        wire::send(&mut client, &Request::Dns { hops: 0 }).await?;
+        let check = async {
+            assert_eq!(wire::get::<Reply>(&mut client).await?.code, 0);
+            // The last reserve slot is held until the framed response is sent.
+            let mut next = test_service(dns)?;
+            next.inherit(&service)?;
+            assert_eq!(next.accounts[&key].flows.dns.available_permits(), 0);
+            let other = &next.accounts[&identity::digest("second")];
+            expect_busy(&next, other, Request::Dns { hops: 0 }).await?;
+            assert_eq!(other.flows.dns.available_permits(), DNS_RESERVE);
+
+            let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03dns\x04test\x00\x00\x01\x00\x01";
+            wire::write(&mut client, query).await?;
+            let mut packet = [0; 512];
+            let (n, peer) = upstream.recv_from(&mut packet).await?;
+            assert_eq!(&packet[12..n], &query[12..]);
+            packet[2] |= 0x80;
+            packet[7] = 1;
+            let a = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x1e\x00\x04\xc0\x00\x02\x01";
+            packet[n..n + a.len()].copy_from_slice(a);
+            upstream.send_to(&packet[..n + a.len()], peer).await?;
+            let answer = wire::read(&mut client, 4096).await?;
+            assert_eq!(&answer[..2], &query[..2]);
+            assert_eq!(answer[7], 1);
+            assert!(answer.ends_with(&[192, 0, 2, 1]));
+            Result::<_>::Ok(next)
+        };
+        let (_, next) = timeout(SETUP, async {
+            tokio::try_join!(
+                service.process(Box::new(stream), None, account.clone()),
+                check
+            )
+        })
+        .await??;
+        assert_eq!(next.flows.dns.available_permits(), 1);
+        assert_eq!(next.accounts[&key].flows.dns.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dns_bursts_use_regular_slots_and_stop_at_each_limit() -> Result<()> {
+        let service = test_service(serde_json::json!({}))?;
+        let account = &service.accounts[&identity::digest("first")];
+        let _user_dns = account.flows.dns.try_acquire_many(DNS_RESERVE as u32)?;
+        let _global_dns = service.flows.dns.try_acquire_many(DNS_RESERVE as u32)?;
+        let user_udp = account.flows.udp.try_acquire()?;
+        expect_busy(&service, account, Request::Dns { hops: 0 }).await?;
+        assert_eq!(service.flows.udp.available_permits(), 1);
+        drop(user_udp);
+
+        let (mut client, stream) = io::duplex(4096);
+        wire::send(&mut client, &Request::Dns { hops: 0 }).await?;
+        let check = async {
+            assert_eq!(wire::get::<Reply>(&mut client).await?.code, 0);
+            assert_eq!(account.flows.udp.available_permits(), 0);
+            assert_eq!(service.flows.udp.available_permits(), 0);
+            client.shutdown().await?;
+            Result::<()>::Ok(())
+        };
+        let (result, closed) = timeout(SETUP, async {
+            tokio::join!(
+                service.process(Box::new(stream), None, account.clone()),
+                check
+            )
+        })
+        .await?;
+        closed?;
+        assert!(result.is_err());
+        assert_eq!(account.flows.udp.available_permits(), 1);
+        assert_eq!(service.flows.udp.available_permits(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn only_valid_quic_rebinds_can_use_the_bounded_probe_slot() -> Result<()> {
+        let flows = FlowLimits::new(1);
+        let hello = Request::Hello {
+            version: 1,
+            datagram: true,
+        };
+        let _busy = flows.udp.try_acquire()?;
+        assert!(flows.acquire(&hello, false).is_none());
+        for (version, datagram) in [(2, true), (1, false)] {
+            let invalid = Request::Hello { version, datagram };
+            assert!(flows.acquire(&invalid, true).is_none());
+        }
+        let _probe = flows.acquire(&hello, true).unwrap();
+        assert!(flows.acquire(&hello, true).is_none());
+        assert_eq!(flows.dns.available_permits(), DNS_RESERVE);
+        Ok(())
+    }
+
     #[test]
     fn restrict() {
         for ip in [

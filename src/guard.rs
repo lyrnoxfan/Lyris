@@ -2,6 +2,7 @@
 //! Routing, credentials, TLS and parsing of remote data stay in the unprivileged app.
 mod bridge;
 mod daemon;
+mod health;
 mod rules;
 use crate::{
     client::{Local, State},
@@ -61,11 +62,15 @@ pub async fn run(opt: Options) -> Result<()> {
         "invalid app socket"
     );
     let session = opt.connect().await?;
-    run_connected(opt, session).await
+    run_connected(opt, session, false).await
 }
-async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
+async fn run_connected(opt: Options, mut session: UnixStream, managed: bool) -> Result<()> {
     let opt = Arc::new(opt);
-    session.write_u8(1).await?;
+    // Only the daemon starts a matching core from the same executable.
+    // Standalone guards retain the original handshake for older peers.
+    session
+        .write_u8(if managed { health::EXTENDED } else { 1 })
+        .await?;
     let response = timeout(SETUP, session.read_u8()).await??;
     ensure!((1..=2).contains(&response), "guard handshake failed");
     daemon::stage(b'S')?;
@@ -88,8 +93,20 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
         daemon::stage(b'R')?;
         let (mut health, network) = session.into_split();
         let limit = Arc::new(Semaphore::new(4096));
-        let bridge =
-            async { bridge::serve(tcp4, udp, opt.clone(), limit.clone(), token, child).await };
+        let metrics = Arc::new(health::Metrics::default());
+        let changed = tokio::sync::Notify::new();
+        let bridge = async {
+            bridge::serve(
+                tcp4,
+                udp,
+                opt.clone(),
+                limit.clone(),
+                token,
+                child,
+                metrics.clone(),
+            )
+            .await
+        };
         let supervision = async {
             while matches!(watchdog.try_wait(), Ok(None)) && !rules::stopping(opt.uid) {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -98,7 +115,8 @@ async fn run_connected(opt: Options, mut session: UnixStream) -> Result<()> {
         tokio::select! {
             _=crate::shutdown()=>Ok(()),
             _=health.read_u8()=>Ok(()),
-            r=daemon::network_events(network,&lock)=>r,
+            r=daemon::network_events(&changed,&lock)=>r,
+            r=health::publish(network,&changed,&metrics,ipv6), if managed=>r,
             r=bridge=>r,
             _=supervision=>bail!("supervisor stopped"),
         }
@@ -130,7 +148,7 @@ pub async fn serve(path: &str, state: State) -> Result<()> {
                 let app=state.borrow().clone();
                 // One long-lived health channel in addition to the data streams.
                 let cap=app.cfg.max_connections.saturating_mul(4).saturating_add(64);
-                if workers.len()>cap {continue}
+                if workers.len()>cap {app.stats.flow_refusals.fetch_add(1, Relaxed);continue}
                 workers.spawn(handle(local,app,state.clone()));
             },
             Some(result) = workers.join_next() => {
@@ -142,7 +160,7 @@ pub async fn serve(path: &str, state: State) -> Result<()> {
 
 async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: State) -> Result<()> {
     match timeout(SETUP, local.read_u8()).await?? {
-        1 => {
+        kind @ (1 | health::EXTENDED) => {
             local
                 .write_u8(if app.router.requires_uid() { 2 } else { 1 })
                 .await?;
@@ -155,9 +173,22 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
             drop(app);
             let changes = tokio::sync::Notify::new();
             let incoming = async {
-                while matches!(local.read_u8().await, Ok(4)) {
-                    state.borrow().invalidate_network();
-                    changes.notify_one();
+                while let Ok(event) = local.read_u8().await {
+                    match event {
+                        4 => {
+                            state.borrow().invalidate_network();
+                            changes.notify_one();
+                        }
+                        health::REPORT if kind == health::EXTENDED => {
+                            let Ok(Ok(report)) =
+                                timeout(SETUP, health::read_report(&mut local)).await
+                            else {
+                                break;
+                            };
+                            *stats.bridge.lock().unwrap() = Some(report);
+                        }
+                        _ => break,
+                    }
                 }
             };
             let refresh = async {
@@ -168,6 +199,7 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
                 }
             };
             tokio::select! { _=incoming=>{}, _=refresh=>{} }
+            *stats.bridge.lock().unwrap() = None;
             stats.transparent.store(false, Relaxed);
             return Ok(());
         }
@@ -175,7 +207,7 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
         _ => bail!("guard protocol"),
     }
     let origin: Origin = timeout(SETUP, wire::get(&mut local)).await??;
-    let _slot = crate::client::flow_slot(&app.limit, &crate::client::CORE_DNS, origin.dest.port())?;
+    let _slot = app.admit(origin.dest.port())?;
     let t = Target::new(origin.dest.ip().to_string(), origin.dest.port())?;
     ensure!(
         origin.uid.is_some() || !app.router.requires_uid(),
@@ -229,7 +261,7 @@ async fn dns_datagrams(
     stats: &crate::stats::Stats,
 ) -> Result<()> {
     use futures::{StreamExt, stream::FuturesUnordered};
-    let mut channel = Packet::framed(Box::new(local));
+    let mut channel = Packet::framed_dns(Box::new(local));
     let mut scratch = Vec::new();
     let mut pending = FuturesUnordered::new();
     loop {

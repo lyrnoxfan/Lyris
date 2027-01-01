@@ -3,6 +3,7 @@ package org.lyris.client
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -13,6 +14,7 @@ import androidx.compose.material.icons.automirrored.rounded.*
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -31,7 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 
-@Composable internal fun Connections(state: EngineState, back: () -> Unit) {
+@Composable internal fun Connections(state: EngineState, show: (String) -> Unit, back: () -> Unit) {
     var filter by remember { mutableStateOf("") }
     val data = state.stats
     val matches = data.links.filter { link ->
@@ -58,6 +60,8 @@ import androidx.compose.ui.unit.sp
                         Metric(t("活动连接", "Active"), data.active.toString())
                     }
                 }
+                Spacer(Modifier.height(10.dp))
+                QualityCard(data, show)
                 Spacer(Modifier.height(12.dp))
             }
             if (data.active > data.links.size) {
@@ -117,7 +121,7 @@ import androidx.compose.ui.unit.sp
     }
 }
 
-private fun report(p: Profile, state: EngineState, events: List<Event>): String {
+internal fun report(p: Profile, state: EngineState, events: List<Event>, now: Long = SystemClock.elapsedRealtime()): String {
     val stat = state.stats
     // No package list, node names, hosts, account identifier, IPs, raw CLI output or private configuration.
     return JSONObject().put("android_api", Build.VERSION.SDK_INT).put("core", stat.version)
@@ -139,16 +143,20 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
         .put("root_sessions", stat.rootSessions).put("root_dns_queries", stat.rootDnsQueries)
         .put("root_dns_failures", stat.rootDnsFailures)
         .put("queue_drops", stat.queueDrops).put("send_drops", stat.sendDrops)
+        .put("quality", stat.quality?.export(now))
         .put("events", JSONArray(events.map {
             JSONObject().put("time", it.time).put("code", it.code).put("error", it.error)
         })).toString(2)
 }
 
-@Composable private fun Export(data: String, title: String) {
+@Composable private fun Export(title: String, snapshot: () -> String) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var pending by rememberSaveable { mutableStateOf<String?>(null) }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri != null) scope.launch {
+        val data = pending
+        pending = null
+        if (uri != null && data != null) scope.launch {
             val success = withContext(Dispatchers.IO) {
                 runCatching {
                     require(uri.scheme == "content")
@@ -158,14 +166,17 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
             Engine.log("export", !success)
         }
     }
-    FilledTonalButton(onClick = { save.launch("lyris-diagnostic.json") }) {
+    FilledTonalButton(onClick = {
+        pending = snapshot()
+        save.launch("lyris-diagnostic.json")
+    }) {
         Icon(Icons.Rounded.FileDownload, null, Modifier.size(18.dp))
         Spacer(Modifier.width(8.dp))
         Text(title)
     }
 }
 
-@Composable fun Diagnostics(p: Profile, model: AppModel, state: EngineState, dismiss: () -> Unit) {
+@Composable internal fun Diagnostics(p: Profile, model: AppModel, state: EngineState, show: (String) -> Unit, dismiss: () -> Unit) {
     val events by Engine.events.collectAsStateWithLifecycle()
     val stat = state.stats
     val cm = model.ctx.getSystemService(ConnectivityManager::class.java)
@@ -180,6 +191,7 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
             Text("Lyris ${stat.version} · " + label(state.phase.name), fontWeight = FontWeight.Medium)
         }
         if (state.problem.isNotEmpty()) Hint(label(state.problem), true)
+        if (state.running) QualityCard(stat, show, expandedInitially = true)
         Column(
             Modifier.fillMaxWidth().background(colors.surfaceContainerHigh.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
                 .padding(14.dp),
@@ -199,10 +211,6 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
                 Metric(t("纠错发送", "FEC sent"), stat.fecSent?.toString() ?: dash)
                 Metric(t("纠错跳过", "FEC skipped"), stat.fecSkipped?.toString() ?: dash)
                 Metric(t("QUIC 回落", "Fallbacks"), stat.quicFallbacks?.toString() ?: dash)
-            }
-            if (stat.sendDrops != null || stat.queueDrops != null) Row {
-                Metric(t("发送丢弃", "Send drops"), stat.sendDrops?.toString() ?: dash)
-                Metric(t("队列丢弃", "Queue drops"), stat.queueDrops?.toString() ?: dash)
             }
         }
         val type = when {
@@ -233,7 +241,7 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
             Hint(t("当前预设", "Profile") + " · " + label(p.preset))
         }
         Hint(t("导出不包含目标、应用列表、节点名称或凭据。", "Exports omit destinations, apps, node names and credentials."))
-        Export(report(p, state, events), t("导出诊断报告", "Export report"))
+        Export(t("导出诊断报告", "Export report")) { report(p, state, events) }
     }
 }
 
@@ -262,6 +270,6 @@ private fun report(p: Profile, state: EngineState, events: List<Event>): String 
                 Hint("$time · ${it.code} · ${label(it.code)}", it.error)
             }
         }
-        p?.let { Export(report(it, state, filtered), t("导出筛选结果", "Export filtered events")) }
+        p?.let { Export(t("导出筛选结果", "Export filtered events")) { report(it, state, filtered) } }
     }
 }

@@ -22,6 +22,20 @@ pub(super) struct VirtualDevice {
 }
 
 impl VirtualDevice {
+    // smoltcp can only try_reserve synchronously. Park the runner on a full
+    // channel instead of repeatedly polling every socket until TUN drains.
+    pub(super) async fn wait_for_egress(&self) -> std::io::Result<()> {
+        self.out_buf
+            .reserve()
+            .await
+            .map(drop)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stack output closed"))
+    }
+
+    pub(super) fn egress_full(&self) -> bool {
+        self.out_buf.capacity() == 0
+    }
+
     pub(super) fn new(
         iface_egress_tx: Sender<AnyIpPktFrame>,
         mtu: usize,

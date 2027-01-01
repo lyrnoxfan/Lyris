@@ -309,7 +309,29 @@ impl TcpListenerRunner {
                 let socket = socket_set.get_mut::<TcpSocket>(socket_handle);
                 let mut control = control.lock();
 
-                // Remove the socket only when it is in the closed state.
+                // SHUT_WR — only close once the send_buffer has been fully
+                // drained into the smoltcp socket.  Closing earlier transitions
+                // the socket to FIN_WAIT_1, making can_send() return false, so
+                // the send loop below never runs and the remaining data is lost.
+                if matches!(control.send_state, TcpSocketState::Close)
+                    && control.send_buffer.is_empty()
+                    && socket.state() != TcpState::Closed
+                {
+                    trace!("closing TCP Write Half, {:?}", socket.state());
+
+                    socket.close();
+                    control.send_state = TcpSocketState::Closing;
+                    // Lyris patch: wake poll_shutdown (and/or send_waker owner)
+                    // now that buffered data has been handed to smoltcp and FIN
+                    // is queued; poll_shutdown returns Ready on Closing without
+                    // waiting for smoltcp's CLOSE_DELAY / TIME_WAIT.
+                    if let Some(waker) = control.send_waker.take() {
+                        waker.wake();
+                    }
+                }
+
+                // Closing a reset half-open listener can transition directly
+                // to Closed. Release its slot in this pass, before parking.
                 if socket.state() == TcpState::Closed {
                     sockets_to_remove.push(socket_handle);
 
@@ -325,26 +347,6 @@ impl TcpListenerRunner {
 
                     trace!("closed TCP connection");
                     continue;
-                }
-
-                // SHUT_WR — only close once the send_buffer has been fully
-                // drained into the smoltcp socket.  Closing earlier transitions
-                // the socket to FIN_WAIT_1, making can_send() return false, so
-                // the send loop below never runs and the remaining data is lost.
-                if matches!(control.send_state, TcpSocketState::Close)
-                    && control.send_buffer.is_empty()
-                {
-                    trace!("closing TCP Write Half, {:?}", socket.state());
-
-                    socket.close();
-                    control.send_state = TcpSocketState::Closing;
-                    // Lyris patch: wake poll_shutdown (and/or send_waker owner)
-                    // now that buffered data has been handed to smoltcp and FIN
-                    // is queued; poll_shutdown returns Ready on Closing without
-                    // waiting for smoltcp's CLOSE_DELAY / TIME_WAIT.
-                    if let Some(waker) = control.send_waker.take() {
-                        waker.wake();
-                    }
                 }
 
                 // Check if readable
@@ -459,7 +461,10 @@ impl TcpListenerRunner {
             // cooperative `yield_now()` keeps the re-poll just as prompt while
             // letting `handle_packet` make progress. The timed-park path and the
             // 5 ms idle fallback are unchanged, so there is no missed-wake risk.
-            if iface_ingress_tx_avail.load(Ordering::Acquire) {
+            if device.egress_full() {
+                device.wait_for_egress().await?;
+                tokio::task::yield_now().await;
+            } else if iface_ingress_tx_avail.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             } else {
                 let next_duration = iface
