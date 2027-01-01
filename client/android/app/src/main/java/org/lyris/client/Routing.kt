@@ -396,7 +396,10 @@ internal fun dnsCustomText(dns: String): String {
 internal fun dnsFromInput(
     text: String,
     resolve: (String) -> String? = { host ->
-        runCatching { java.net.InetAddress.getAllByName(host).firstOrNull()?.hostAddress }.getOrNull()
+        runCatching {
+            val all = java.net.InetAddress.getAllByName(host)
+            (all.firstOrNull { it is java.net.Inet4Address } ?: all.firstOrNull())?.hostAddress
+        }.getOrNull()
     },
 ): String? {
     val value = text.trim()
@@ -421,11 +424,13 @@ internal fun dnsFromInput(
 @Composable fun DnsPanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
     var choice by remember { mutableStateOf(dnsChoice(p.dns)) }
     var text by remember { mutableStateOf(dnsCustomText(p.dns)) }
-    val prepared = remember(choice, text) {
-        when (choice) {
-            "dns_auto" -> AUTO_DNS
-            "dns_host" -> HOST_DNS
-            else -> dnsFromInput(text)
+    val prepared by produceState<String?>(null, choice, text) {
+        value = withContext(Dispatchers.Default) {
+            when (choice) {
+                "dns_auto" -> AUTO_DNS
+                "dns_host" -> HOST_DNS
+                else -> dnsFromInput(text)
+            }
         }
     }
     Panel(t("域名解析", "DNS"), dismiss, onApply = {
