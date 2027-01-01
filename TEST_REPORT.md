@@ -1,5 +1,7 @@
 # main（0.3.21 之后，VPN 限速与 Root 数据面修复）验证记录
 
+- 0.3.30 startup diagnostic: IPv6 option failures emit a dedicated stage; Android `rootFailure` retains it, ProfileTest verifies the whitelist, and Design.kt provides a localized message. Non-family errno are excluded from IPv4 downgrade.
+
 - 0.3.28 IPv6 preflight: probe binds TCP6/UDP6 and sets the exact `IPV6_TRANSPARENT`/`IPV6_RECVPKTINFO` options requested by the pinned helper; family-absence errno selects IPv4-only; option denial (EPERM/EACCES/ENOPROTOOPT/EINVAL) surfaces an error rather than silently bypassing IPv6 traffic. Compile and host tests cover configuration/rule paths; Android kernel-specific option behavior remains device validation.
 
 - 0.3.27 IPv4-only Root: config disables IPv6/DNS-hijack v6 listeners when family capability is absent; rule plan skips IPv6 token route add/verify/remove. Journal test confirms upgrade recovery preserves this choice. Host-independent tests exercise selection/config; device-level bpf2socks/Android socket capability remains pending.

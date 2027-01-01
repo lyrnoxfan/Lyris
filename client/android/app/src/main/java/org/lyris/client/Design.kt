@@ -95,6 +95,7 @@ private val LocalChinese = staticCompositionLocalOf { false }
     "guard_check" -> t("路由安装后校验失败，已请求回滚", "Route verification failed. Rollback requested")
     "guard_policy" -> t("策略路由预检失败，请检查 VPN、其他代理或 ip 命令", "Policy preflight failed. Check VPNs, other proxies and ip support.")
     "guard_rules" -> t("bpf2socks 策略路由安装失败，请检查 iproute2 和 IPv6 支持", "bpf2socks policy route setup failed. Check iproute2 and IPv6 support.")
+    "guard_ipv6" -> t("IPv6 transparent/PktInfo socket 能力受限；请检查系统权限或使用双栈内核", "IPv6 transparent/PktInfo socket options are unavailable or denied by the system.")
     "guard" -> t("检查 Root 授权、VPN 冲突和 bpf2socks 内核支持", "Check root access, VPN conflicts and bpf2socks kernel support")
     "exit" -> t("内核失去响应，请检查网络并按需恢复", "Core stopped responding. Check networking and recover if needed.")
     "vault" -> t("无法解密配置", "Cannot decrypt settings")

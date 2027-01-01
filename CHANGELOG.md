@@ -1,3 +1,7 @@
+# 0.3.30
+
+- IPv6 `IPV6_TRANSPARENT` / `IPV6_RECVPKTINFO` probe errors now surface the dedicated Root startup diagnostic `guard_ipv6`; they do not downgrade to IPv4-only. Only absent IPv6 family/protocol/address errors select IPv4 fallback. Android stage parsing and localized message have a regression test.
+
 # 0.3.29
 
 - Only IPv6 family-absence errors select the IPv4-only bridge. Missing/denied `IPV6_TRANSPARENT` or `IPV6_RECVPKTINFO` now surfaces an explicit startup diagnostic instead of silently disabling IPv6 capture while an IPv6 network may still be active.

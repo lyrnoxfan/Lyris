@@ -440,9 +440,7 @@ pub(super) fn ipv6_listeners_supported() -> Result<bool> {
                 };
                 if result < 0 {
                     let error = std::io::Error::last_os_error();
-                    if ipv6_option_unavailable(&error) {
-                        return Ok(false);
-                    }
+                    daemon::stage(b'6')?;
                     return Err(error).context("bpf2socks IPv6 UDP listener option unavailable");
                 }
             }

@@ -35,7 +35,7 @@ class ProfileTest {
         for (stage in listOf(
             "guard_lock", "guard_core", "guard_socket", "guard_policy", "guard_rules",
             "guard_ip_rule", "guard_table", "guard_mark", "guard_tunnel", "guard_journal",
-            "guard_bpf", "guard_bridge", "guard_link", "guard_check", "recover",
+            "guard_bpf", "guard_bridge", "guard_link", "guard_check", "guard_ipv6", "recover",
         )) {
             assertEquals(stage, rootFailure(stage))
         }

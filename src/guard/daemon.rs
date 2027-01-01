@@ -189,6 +189,7 @@ fn spawn_session() -> Result<()> {
             b'M' => "guard_mark",
             b'V' => "guard_tunnel",
             b'X' => "guard_conflict",
+            b'6' => "guard_ipv6",
             b'J' => "guard_journal",
             b'B' => "guard_bpf",
             b'D' => "guard_bridge",
