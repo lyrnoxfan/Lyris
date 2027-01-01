@@ -490,7 +490,8 @@ impl Service {
             Request::Tcp { target, hops } if hops < 8 => {
                 // Target resolution/connect failures and timeouts are per-flow
                 // refusals, never a broken outer session.
-                let remote = match timeout(SETUP, self.tcp(target, hops)).await {
+                let remote = match timeout(crate::tunnel::DIAL_BUDGET, self.tcp(target, hops)).await
+                {
                     Ok(Ok(remote)) => remote,
                     Ok(Err(err)) => return refuse(&mut s, refusal_code(&err, false)).await,
                     Err(_) => return refuse(&mut s, 6).await,
@@ -514,11 +515,12 @@ impl Service {
                 Ok(())
             }
             Request::Udp { target, hops, id } if hops < 8 => {
-                let mut upstream = match timeout(SETUP, self.udp(target, hops)).await {
-                    Ok(Ok(upstream)) => upstream,
-                    Ok(Err(err)) => return refuse(&mut s, refusal_code(&err, false)).await,
-                    Err(_) => return refuse(&mut s, 6).await,
-                };
+                let mut upstream =
+                    match timeout(crate::tunnel::DIAL_BUDGET, self.udp(target, hops)).await {
+                        Ok(Ok(upstream)) => upstream,
+                        Ok(Err(err)) => return refuse(&mut s, refusal_code(&err, false)).await,
+                        Err(_) => return refuse(&mut s, 6).await,
+                    };
                 let mut client = if let Some(m) = mux {
                     m.accept(id, s, &ok).await?
                 } else {

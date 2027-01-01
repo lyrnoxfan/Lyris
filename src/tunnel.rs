@@ -301,14 +301,49 @@ async fn dial_families<T, F: Future<Output = Result<T>>>(
 
 // Race only TCP handshakes, never authentication or application bytes.
 // The caller has already applied address policy and owns the overall timeout.
+// Stay ahead of OPEN_BUDGET (9s) and SETUP (10s) so exit/caller futures are not
+// cancelled mid-connect while a stalled target retransmits SYN packets.
+pub const DIAL_BUDGET: Duration = Duration::from_secs(8);
+
 pub(crate) async fn connect_tcp(addrs: &[SocketAddr]) -> Result<TcpStream> {
+    let stream = bounded_connect(connect_tcp_inner(addrs), DIAL_BUDGET).await?;
+    tune_tcp_stream(&stream)?;
+    Ok(stream)
+}
+
+async fn connect_tcp_inner(addrs: &[SocketAddr]) -> Result<TcpStream> {
     let stream = if let [only] = addrs {
         TcpStream::connect(*only).await?
     } else {
         staggered(addrs, TcpStream::connect).await?
     };
-    tune_tcp_stream(&stream)?;
     Ok(stream)
+}
+
+async fn bounded_connect<F, T>(fut: F, budget: Duration) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    tokio::time::timeout(budget, fut)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out"))?
+}
+
+#[tokio::test]
+async fn dial_budget_replies_before_flow_budget_and_maps_elapsed_to_timeout() {
+    assert!(DIAL_BUDGET + Duration::from_secs(1) <= crate::web::OPEN_BUDGET);
+    assert!(DIAL_BUDGET < SETUP);
+    let err = bounded_connect(
+        std::future::pending::<Result<()>>(),
+        Duration::from_millis(20),
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.is::<crate::wire::Refused>());
+    assert!(
+        err.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    );
 }
 
 async fn staggered<T, F: Future<Output = std::io::Result<T>>>(

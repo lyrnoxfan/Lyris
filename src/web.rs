@@ -21,7 +21,7 @@ pub const EXPORT: &[u8] = b"EXPORTER-Channel-Binding";
 // Callers bound one connection setup with `SETUP`. Keep the whole web flow
 // attempt inside that budget so an H3 stream timeout can be classified and
 // the pool can switch to H2 before the caller cancels this future.
-const OPEN_BUDGET: Duration = Duration::from_secs(9);
+pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(9);
 const H3_ESTABLISH_BUDGET: Duration = Duration::from_secs(4);
 #[derive(Debug)]
 struct HttpRefused(u16);

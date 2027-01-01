@@ -1,3 +1,9 @@
+# 0.4.8 验证记录
+
+- 新增 `tunnel::dial_budget_replies_before_flow_budget_and_maps_elapsed_to_timeout`：断言 `DIAL_BUDGET(8s)+1s <= OPEN_BUDGET(9s)` 且 `DIAL_BUDGET < SETUP(10s)`，并验证超时预算耗尽返回 `io::ErrorKind::TimedOut` 而非 `Refused`。
+- 完整 `scripts/verify.sh` 退出码 0（Rust 39+65+11+1=116 项通过、4 项忽略；严格 Clippy 与全部 Python 回环脚本通过）。H3 冷启动回退仍为 4.15s，热流超时仍为 9.00s、下一流 0.15s 走 H2，时序回归未受 8s 拨号预算影响。
+- 真机 0.4.6 诊断（`lyris-diagnostic_13.json`）确认：Root DNS `root_dns_sent` 146 等于 `root_dns_queries` 146，`root_dns_failures`/`fakeip_misses` 均为 0，桥接零丢包零自环拒绝；TCP 61 次失败=29 refused+32 timeout 全部归类，证实桥接 DNS 回包链路恢复。
+
 # 0.4.7 验证记录
 
 - 新增 `server::tests::refusal_code_separates_dns_policy_timeout_and_refused_targets` 并扩展 `guard::root_tcp_classifies_nested_timeouts_and_peer_refusals`：覆盖 code 2–7 映射、嵌套 context、本地 `ConnectionRefused`/`ConnectionReset`、DNS/策略标记和 UDP 分类。严格 Clippy 和 `tests/web_refusal.py`（含 `root_tcp_dns`/`root_tcp_blocked` 不随端口拒绝增长）通过。
