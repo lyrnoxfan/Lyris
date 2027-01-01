@@ -24,6 +24,14 @@ import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.HttpsURLConnection
 
 const val MAX_CONFIG = 1_048_576
+
+internal const val AUTO_DNS = """{"servers":[{"tag":"default","address":"udp://8.8.8.8","via":"proxy"}]}"""
+internal const val HOST_DNS = """{"servers":[{"tag":"default","address":"system"}]}"""
+
+internal fun usesHostDns(dns: String): Boolean = dns.isNotBlank() && runCatching {
+    val servers = JSONObject(dns).getJSONArray("servers")
+    (0 until servers.length()).any { servers.getJSONObject(it).optString("address") == "system" }
+}.getOrDefault(false)
 const val NODE_URI = "lyris://v1/"
 const val INVITE_URI = "lyris://enroll/"
 const val WEB_URI = "lyris://w/"
@@ -330,8 +338,9 @@ data class Profile(
 
     // Give intercepted apps short-lived synthetic answers so the router can
     // match the original hostname (China domain list) before the connection is
-    // dialed. Local listeners keep real addresses; they carry hostnames.
-    internal val domainDns get() = (root || vpn) && nodes.isNotEmpty() && dns.isBlank()
+    // dialed. The host resolver already follows the system path, so FakeIP
+    // cannot be combined with it without recursing into our own interception.
+    internal val domainDns get() = (root || vpn) && nodes.isNotEmpty() && !usesHostDns(dns)
 
     fun runtime(dir: File): String {
         require(!reviewRequired)
@@ -347,13 +356,15 @@ data class Profile(
             .put("rules", JSONArray(rules)).put("max_connections", limits)
             .put("upstreams", JSONObject(upstreams)).apply {
                 if (root) put("guard", File(dir, "guard.sock").absolutePath)
+                val config = JSONObject(dns.ifBlank { AUTO_DNS })
                 if (domainDns) {
                     // Interception must not depend on synthetic IPv6 routes.
                     // Apps use IPv4 synthetic answers; the exit still resolves
                     // and reaches IPv6-only destinations when proxying.
-                    put("dns", JSONObject().put("strategy", "ipv4_only")
-                        .put("fake_ip", JSONObject().put("capacity", 32768).put("ttl", 5).put("grace", 60)))
-                } else if (dns.isNotBlank()) put("dns", JSONObject(dns))
+                    config.put("strategy", "ipv4_only")
+                        .put("fake_ip", JSONObject().put("capacity", 32768).put("ttl", 5).put("grace", 60))
+                }
+                put("dns", config)
                 if (preset == "custom") put("custom", JSONObject(custom))
             }.toString().also { require(it.toByteArray().size <= MAX_CONFIG) }
     }

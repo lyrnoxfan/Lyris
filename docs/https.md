@@ -1,4 +1,4 @@
-# 自有域名 HTTPS 入口 · Lyris 0.4.16
+# 自有域名 HTTPS 入口 · Lyris 0.4.17
 
 [English](https.en.md) · [基础协议](protocol.md) · [安装脚本](../lyris.sh)
 
@@ -47,7 +47,7 @@ bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/ly
 下载与已装版本匹配的脚本，以有 sudo 权限的账号运行。
 
 ```bash
-curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/download/v0.4.16/lyris.sh -o lyris.sh
+curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/download/v0.4.17/lyris.sh -o lyris.sh
 sudo bash lyris.sh registration off
 sudo bash lyris.sh registration window
 sudo bash lyris.sh node tablet
@@ -75,7 +75,7 @@ sudo bash lyris.sh renew /etc/ssl/site/fullchain.pem /etc/ssl/site/privkey.pem
 外层强制 TLS 1.3 并严格校验 ClientHello SNI：仅当 SNI 与配置域名匹配时才返回网站证书；裸 IP 扫描或错误 SNI 探测在 TLS 握手阶段直接拒绝，不泄露域名和证书。TCP 提供 h2 和 http/1.1，UDP 使用 h3。禁止 0-RTT。GET 或 HEAD `/` 提供静态主页，`/robots.txt` 返回标准文本，`/favicon.ico` 返回 204，HTTP/1.1 与 H2/H3 均校验主机名一致。HTTP/1.1 只提供静态内容。下列 POST 请求使用全双工二进制正文，先等待 200 响应头，再交换数据。未知路由、主机名不匹配及缺乏有效授权提示的请求统一返回 404。
 
 1. POST /session 的 Authorization 为 Bearer 加一个空格和设备叶证书 DER 的 SHA-256 摘要，无填充 base64url。该值仅用于选择身份。正文内建立与 v1 相同的 TLS 1.3 双向认证，检查私有 CA、名称、设备证书、签名与授权表。随后客户端发送外层 TLS 的 32 字节 RFC 9266 导出值，标签为 `EXPORTER-Channel-Binding`，上下文为空。服务端以常时间比对本连接值，绑定唯一账户并回单字节 0x02。连接断开后必须重新认证。前置 CDN、TLS 终止代理和跨用户共用上游连接均不兼容。
-2. POST /stream 每次传一个 v1 操作头，省略 HELLO。0.4.16 在已认证的连接上直接跟随 HTTP 请求头发送操作头，收到 HTTP 200 和操作成功应答后才按 v1 TCP 方式交换 TCP、UDP 或 DNS 数据。拒绝后不得重放请求。撤销身份时终止会话。 响应头等待上限为 H2 5 秒、H3 2 秒。服务端在目标拨号前发送响应头。客户端可在前 9 秒内重试一次开流控制帧，目标拨号可能已开始。收到响应头后最多等待 9 秒的出口应答，整个操作不超过 12 秒。不会重发应用数据，已中断的 TCP 仍需应用重连。
+2. POST /stream 每次传一个 v1 操作头，省略 HELLO。0.4.17 在已认证的连接上直接跟随 HTTP 请求头发送操作头，收到 HTTP 200 和操作成功应答后才按 v1 TCP 方式交换 TCP、UDP 或 DNS 数据。拒绝后不得重放请求。撤销身份时终止会话。 响应头等待上限为 H2 5 秒、H3 2 秒。服务端在目标拨号前发送响应头。客户端可在前 9 秒内重试一次开流控制帧，目标拨号可能已开始。收到响应头后最多等待 9 秒的出口应答，整个操作不超过 12 秒。不会重发应用数据，已中断的 TCP 仍需应用重连。
 3. 导入链接格式与 v1 相同，前缀改为 `lyris://w/`。POST /enroll 使用 H2，Bearer 后是令牌 ASCII 文本的 SHA-256 摘要，编码同上。在正文中按 v1 短链接流程验证固定的 CA 后才发送原始令牌。成功返回的节点在本地设置为 h2。
 
 网络观察者仍可看见目的 IP、端口、未加密的域名、ALPN 提议、握手特征、流量长度与时序。主动访问者若已知域名可读到证书、页面和 HTTP 行为；域名也可能出现在证书透明度日志。未伪造浏览器 TLS 指纹或做额外流量整形，不对特定运营商网络作出抗封锁承诺。

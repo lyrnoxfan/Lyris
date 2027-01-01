@@ -24,12 +24,27 @@ class ProfileTest {
             assertEquals(32768, fake.getInt("capacity"))
             assertEquals(60, fake.getInt("grace"))
             assertEquals("ipv4_only", dns.getString("strategy"))
+            val server = dns.getJSONArray("servers").getJSONObject(0)
+            assertEquals("udp://8.8.8.8", server.getString("address"))
+            assertEquals("proxy", server.getString("via"))
         }
-        // Local listeners carry hostnames themselves and keep real DNS answers.
-        assertFalse(config(p.copy(root = false, vpn = false)).has("dns"))
-        val custom = p.copy(dns = """{"strategy":"ipv4_only"}""")
-        assertFalse(config(custom).getJSONObject("dns").has("fake_ip"))
-        assertEquals("ipv4_only", config(custom).getJSONObject("dns").getString("strategy"))
+        // Local listeners carry hostnames themselves and use real answers.
+        val local = config(p.copy(root = false, vpn = false)).getJSONObject("dns")
+        assertFalse(local.has("fake_ip"))
+        assertEquals("udp://8.8.8.8", local.getJSONArray("servers").getJSONObject(0).getString("address"))
+        // Host DNS already follows the system path; FakeIP would recurse.
+        val host = config(p.copy(dns = HOST_DNS)).getJSONObject("dns")
+        assertFalse(host.has("fake_ip"))
+        assertEquals("system", host.getJSONArray("servers").getJSONObject(0).getString("address"))
+        // Custom IP or DoT keeps FakeIP in intercepted modes.
+        val custom = config(p.copy(dns = dnsFromInput("223.5.5.5")!!)).getJSONObject("dns")
+        assertEquals("udp://223.5.5.5", custom.getJSONArray("servers").getJSONObject(0).getString("address"))
+        assertTrue(custom.has("fake_ip"))
+        val dot = config(p.copy(dns = dnsFromInput("dns.google") { "8.8.8.8" }!!)).getJSONObject("dns")
+            .getJSONArray("servers").getJSONObject(0)
+        assertEquals("tls://dns.google", dot.getString("address"))
+        assertEquals("8.8.8.8", dot.getString("bootstrap"))
+        assertEquals("proxy", dot.getString("via"))
         // Removed modes fold into rule split when an older profile is loaded.
         for (legacy in listOf("rules", "direct")) {
             val raw = JSONObject(Profile(nodes = listOf(node("entry"))).serialize().decodeToString())
@@ -301,12 +316,24 @@ class ProfileTest {
 
     @Test fun dnsChoicesRoundTripAndPreserveCustomJson() {
         assertEquals("dns_auto", dnsChoice(""))
-        assertEquals("dns_system", dnsChoice(dnsValue("dns_system", "")))
-        assertEquals("", dnsValue("dns_auto", """{"servers":[]}"""))
-        val custom = """{"servers":[{"tag":"default","address":"https://dns.google/dns-query","bootstrap":"8.8.8.8","via":"proxy"}],"strategy":"ipv4_only","fake_ip":{"ttl":90}}"""
-        assertEquals("custom", dnsChoice(custom))
-        assertEquals(custom, dnsValue("custom", custom))
-        assertEquals("custom", dnsChoice("""{"servers":[{"tag":"default","address":"lyris://proxy"}]}"""))
+        assertEquals("dns_auto", dnsChoice(AUTO_DNS))
+        assertEquals("dns_host", dnsChoice(HOST_DNS))
+        val ip = dnsFromInput("223.5.5.5")!!
+        assertEquals("dns_custom", dnsChoice(ip))
+        assertEquals("223.5.5.5", dnsCustomText(ip))
+        assertEquals(ip, dnsFromInput(dnsCustomText(ip)))
+        val dot = dnsFromInput("dns.google") { "8.8.8.8" }!!
+        assertEquals("dns_custom", dnsChoice(dot))
+        assertEquals("dns.google", dnsCustomText(dot))
+        assertEquals(dot, dnsFromInput(dnsCustomText(dot)) { "8.8.8.8" })
+        assertNotNull(dnsFromInput("2400:3200::1"))
+        assertNull(dnsFromInput("not a host"))
+        assertNull(dnsFromInput("dns.google") { null })
+        // Legacy JSON configurations remain editable and unchanged.
+        val legacy = """{"servers":[{"tag":"default","address":"https://dns.google/dns-query","bootstrap":"8.8.8.8","via":"proxy"}]}"""
+        assertEquals("dns_custom", dnsChoice(legacy))
+        assertEquals(legacy, dnsCustomText(legacy))
+        assertEquals(JSONObject(legacy).toString(), dnsFromInput(legacy))
     }
 
     @Test fun backupAuthenticatedAndPrivilegesReset() {

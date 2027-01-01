@@ -167,11 +167,6 @@ private const val CHAINS = "\u0000"
                 }
             }
             Spacer(Modifier.height(2.dp))
-            if (timing != null && timing.setupMs >= 0) {
-                val spread = if (timing.samples > 1) " · ${timing.minMs}–${timing.maxMs} ms" else ""
-                Text(t("建连", "Setup") + " ${timing.setupMs} ms · HTTPS ×${timing.samples}$spread",
-                    color = colors.onSurfaceVariant, fontSize = 12.sp)
-            }
             Text(secondary, color = colors.onSurfaceVariant, fontSize = 13.5.sp, lineHeight = 19.sp,
                 maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = 9.dp))
             Spacer(Modifier.height(5.dp))
@@ -368,15 +363,13 @@ private const val CHAINS = "\u0000"
                             Icons.Rounded.Refresh,
                             if (p.subscription.isBlank()) t("添加订阅", "Add subscription") else t("更新订阅", "Update subscription"),
                         ) { more = false; show("subscription") }
-                        if (p.nodes.size >= 2) {
-                            LyrisMenuItem(
-                                Ink.link,
-                                if (p.chains.isEmpty()) t("新建链路", "New chain") else t("链式代理", "Proxy chains"),
-                                accent = true,
-                            ) {
-                                more = false
-                                if (p.chains.isEmpty()) buildChain(listOf("", "")) else show("chains")
-                            }
+                        LyrisMenuItem(
+                            Ink.link,
+                            t("添加链式代理", "Add chain proxy"),
+                            accent = true,
+                        ) {
+                            more = false
+                            buildChain(listOf("", ""))
                         }
                     }
                 }

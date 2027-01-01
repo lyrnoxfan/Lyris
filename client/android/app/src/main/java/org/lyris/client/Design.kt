@@ -33,6 +33,8 @@ private val LocalChinese = staticCompositionLocalOf { false }
 @Composable fun t(zh: String, en: String): String = if (LocalChinese.current) zh else en
 @Composable fun label(value: String) = when (value) {
     "dns_system" -> t("系统", "System")
+    "dns_host" -> "Host DNS"
+    "dns_custom" -> t("自定义 DNS", "Custom DNS")
     "dns_proxy" -> t("代理", "Proxy")
     "doh" -> "DoH"
     "dot" -> "DoT"

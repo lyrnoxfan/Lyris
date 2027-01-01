@@ -153,6 +153,7 @@ import androidx.compose.ui.unit.dp
                         if (name.trim() != saved?.name && p.chains.any { it.name == name.trim() }) {
                             Hint(t("名称已存在", "Name already in use"), true)
                         }
+                        if (p.nodes.size < 2) Hint(t("请先导入两个不同的节点。", "Import two different nodes first."))
                         Spacer(Modifier.height(6.dp))
                         Subhead(t("代理链成员", "Chain members"))
                         hops.forEachIndexed { index, hop ->

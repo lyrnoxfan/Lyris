@@ -1,3 +1,7 @@
+# 0.4.17 验证记录
+
+- Android 单元测试 34 项全部通过：DNS 选项识别与往返（自动/自定义 IP/DoT/Host DNS/旧 JSON）、接管模式下 FakeIP 与 Host DNS 的取舍、节点卡片测速显示、链式代理菜单与编辑器。
+
 # 0.4.16 验证记录
 
 - Android 单元测试 34 项全部通过（Robolectric SDK 37 + JDK 26，Gradle 9.7.1 离线，aapt2 包装器）：两页导航与固定中文界面、路由页 VPN/Root 接管方式、DNS 三选项与自定义 JSON 往返、导入无信任确认、链式代理别名+成员编辑器、旧模式迁移（rules/direct → mainland、本地 → VPN）。

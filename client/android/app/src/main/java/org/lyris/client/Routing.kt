@@ -133,10 +133,10 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
         }
         Subhead(t("连接设置", "Connection"))
         SectionCard {
-            Option(Ink.globe, t("域名解析", "DNS"), when {
-                p.dns.isNotBlank() -> t("自定义 DNS", "Custom DNS")
-                p.domainDns -> t("自动 · 按域名分流", "Auto · Split by domain")
-                else -> t("自动 · 通过代理查询", "Auto · Via proxy")
+            Option(Ink.globe, t("域名解析", "DNS"), when (dnsChoice(p.dns)) {
+                "dns_auto" -> t("自动 · 谷歌 DNS", "Auto · Google DNS")
+                "dns_host" -> "Host DNS"
+                else -> t("自定义 DNS", "Custom DNS")
             }, inCard = true) { show("dns") }
             if (p.root) {
                 InsetDivider()
@@ -367,45 +367,85 @@ internal fun Profile.saveRule(kind: String, value: String, target: String, index
 
 internal fun dnsChoice(dns: String): String {
     if (dns.isBlank()) return "dns_auto"
-    val system = runCatching {
-        val j = JSONObject(dns)
-        val servers = j.getJSONArray("servers")
-        servers.length() == 1 && j.keys().asSequence().all { it == "servers" || it == "strategy" || it == "fake_ip" } &&
-            servers.getJSONObject(0).optString("tag") == "default" &&
-            servers.getJSONObject(0).optString("address") == "system"
-    }.getOrDefault(false)
-    return if (system) "dns_system" else "custom"
+    val j = runCatching { JSONObject(dns) }.getOrNull() ?: return "dns_custom"
+    val servers = j.optJSONArray("servers") ?: return "dns_custom"
+    if (servers.length() != 1) return "dns_custom"
+    val server = servers.getJSONObject(0)
+    val address = server.optString("address")
+    return when {
+        address == "system" -> "dns_host"
+        address == "udp://8.8.8.8" && server.optString("via") == "proxy" -> "dns_auto"
+        else -> "dns_custom"
+    }
 }
 
-internal fun dnsValue(choice: String, custom: String): String = when (choice) {
-    "dns_auto" -> ""
-    "dns_system" -> """{"servers":[{"tag":"default","address":"system"}]}"""
-    else -> custom
+internal fun dnsCustomText(dns: String): String {
+    if (dns.isBlank()) return ""
+    val j = runCatching { JSONObject(dns) }.getOrNull() ?: return ""
+    val servers = j.optJSONArray("servers") ?: return dns
+    if (servers.length() != 1) return dns
+    val server = servers.getJSONObject(0)
+    val address = server.optString("address")
+    return when {
+        address.startsWith("udp://") && server.optString("via").isBlank() -> address.removePrefix("udp://")
+        address.startsWith("tls://") -> address.removePrefix("tls://")
+        else -> dns
+    }
+}
+
+internal fun dnsFromInput(
+    text: String,
+    resolve: (String) -> String? = { host ->
+        runCatching { java.net.InetAddress.getAllByName(host).firstOrNull()?.hostAddress }.getOrNull()
+    },
+): String? {
+    val value = text.trim()
+    if (value.isEmpty()) return null
+    if (value.startsWith("{")) return runCatching {
+        val j = JSONObject(boundedJson(value))
+        require(j.getJSONArray("servers").length() >= 1)
+        j.toString()
+    }.getOrNull()
+    val ipv4 = value.matches(Regex("""\d{1,3}(\.\d{1,3}){3}""")) && value.split('.').all { it.toInt() in 0..255 }
+    val ipv6 = ':' in value && value.matches(Regex("""[0-9a-fA-F:.]+""")) && value.count { it == ':' } >= 2
+    if (ipv4 || ipv6) {
+        val endpoint = if (ipv6) "udp://[$value]" else "udp://$value"
+        return JSONObject().put("servers", JSONArray().put(JSONObject().put("tag", "default").put("address", endpoint))).toString()
+    }
+    if (!value.matches(Regex("""[0-9A-Za-z]([0-9A-Za-z.-]{0,251}[0-9A-Za-z])?""")) || '.' !in value) return null
+    val bootstrap = resolve(value) ?: return null
+    return JSONObject().put("servers", JSONArray().put(JSONObject().put("tag", "default")
+        .put("address", "tls://$value").put("bootstrap", bootstrap).put("via", "proxy"))).toString()
 }
 
 @Composable fun DnsPanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
-    val defaults = """{"servers":[{"tag":"default","address":"lyris://proxy"}]}"""
     var choice by remember { mutableStateOf(dnsChoice(p.dns)) }
-    var text by remember { mutableStateOf(p.dns.ifBlank { defaults }) }
-    val valid = choice != "custom" || remember(text) {
-        runCatching { JSONObject(boundedJson(text)).getJSONArray("servers") }.isSuccess
+    var text by remember { mutableStateOf(dnsCustomText(p.dns)) }
+    val prepared = remember(choice, text) {
+        when (choice) {
+            "dns_auto" -> AUTO_DNS
+            "dns_host" -> HOST_DNS
+            else -> dnsFromInput(text)
+        }
     }
     Panel(t("域名解析", "DNS"), dismiss, onApply = {
-        model.save(completed = dismiss) { it.copy(dns = dnsValue(choice, text.trim())) }
-    }, enabled = valid) {
-        Choices(listOf("dns_auto", "dns_system", "custom"), choice) { choice = it }
+        model.save(completed = dismiss) { it.copy(dns = if (choice == "dns_auto") "" else requireNotNull(prepared)) }
+    }, enabled = prepared != null) {
+        Choices(listOf("dns_auto", "dns_custom", "dns_host"), choice) { choice = it }
         when (choice) {
-            "dns_auto" -> Hint(if (p.domainDns) {
-                t("自动选择。接管时使用 FakeIP 按域名分流：国内直连，国外经节点。",
-                    "Automatic. Intercepted modes use FakeIP and split by domain: China direct, foreign via the node.")
-            } else {
-                t("自动选择。通过代理解析域名。", "Automatic. Resolve names through the proxy.")
-            })
-            "dns_system" -> Hint(t("使用系统 DNS，可能暴露查询域名。", "Uses the system resolver, which may see your queries."))
+            "dns_auto" -> Hint(t("自动使用谷歌 DNS（8.8.8.8），经当前代理查询。",
+                "Uses Google DNS (8.8.8.8) through the active proxy."))
+            "dns_host" -> Hint(t("使用系统（Host）DNS，可能暴露查询域名，按 IP 分流。",
+                "Uses the host resolver, which may see your queries and routes by IP."))
             else -> {
-                Hint(t("JSON 配置，通常无需修改。", "JSON configuration; normally no change is needed."))
-                JsonField(text, { text = it }, "JSON")
-                if (!valid) Hint(t("DNS 配置不是有效的 JSON。", "DNS settings must be valid JSON."), true)
+                OutlinedTextField(text, { if (it.length <= 253) text = it }, Modifier.fillMaxWidth(),
+                    singleLine = true, label = { Text(t("IP 或 DoT 域名", "IP or DoT hostname")) },
+                    placeholder = { Text("223.5.5.5 / dns.google") })
+                Hint(t("填写 IP 使用普通 DNS；填写域名使用 DoT（经代理连接）。",
+                    "An IP uses plain DNS; a hostname uses DoT through the proxy."))
+                if (text.isNotBlank() && prepared == null) {
+                    Hint(t("无法识别该地址或无法解析 DoT 域名。", "Unrecognized address or the DoT hostname cannot be resolved."), true)
+                }
             }
         }
     }
