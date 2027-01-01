@@ -1,3 +1,18 @@
+# 0.4.12 验证记录
+
+- 基线 ea1917a（0.4.11）。在独立网络命名空间用 tests/web_h3_blackhole.py 中继模拟已认证 H3 突然失去 UDP，旧版当前请求 9.00 秒后重置。新版 release 同一请求 2.14 秒经 H2 成功回显，下一请求 0.02 秒。已建立 H2 全部静默且无 FIN/RST 时，2.09 秒换连接成功。冷 H3 回退 4.15 秒。只验证新流建立，不能恢复已断开的字节流。
+- scripts/verify.sh 通过，Rust 117 项通过、5 项忽略。新增 H2 空闲流共享额度单测。tests/web_refusal.py 将元数据与首包合并写入，避免快速拒绝时两次写入间连接被关闭，仍验证逐流拒绝次数及后续可用性。Root guard.sock 模拟入口、FakeIP、出口 DNS、TCP/UDP 回显在 h2、h3、https 下通过。
+- Linux x86_64 同机隔离 VPN TUN，客户端与服务端同时切换。tests/vpn.py 设 LYRIS_VPN_DOMAIN=1、LYRIS_VPN_PRESET=performance、LYRIS_VPN_BENCH=1、LYRIS_VPN_BENCH_MIB=16、LYRIS_TEST_DOWNLOAD=1。前三轮旧版先测，后三轮新版先测。每轮 5 次取中位数，表内为 6 轮中位数和范围（Mbps）。未加入公网延迟或丢包。
+
+| 项目 | 0.4.11 | 0.4.12 |
+|---|---:|---:|
+| h2 echo | 1026.28 (744–1590) | 801.84 (531–1785) |
+| h2 download | 2473.86 (1537–5649) | 2894.18 (1000–5027) |
+| h3 echo | 454.91 (235–661) | 436.24 (244–617) |
+| h3 download | 1166.53 (604–1462) | 1140.24 (711–1393) |
+
+H2 下载中位数提高但回显下降，H3 两项略降。轮间波动大，不能据此认定实际速率提升。未连接 Android 实机，未验证公网吞吐与手机内核实际接管。
+
 # 0.4.11 验证记录
 
 - 回退后传输层代码与 0.4.8（提交 7b403fc）完全一致：H2 `initial_window_size=16 MiB`、`initial_connection_window_size=32 MiB`，原生 QUIC 单连接；删除 `tests/quic_tcp_pool.py` 并恢复 `scripts/verify.sh` 与 CI 步骤。

@@ -22,6 +22,9 @@ pub const EXPORT: &[u8] = b"EXPORTER-Channel-Binding";
 // attempt inside that budget so an H3 stream timeout can be classified and
 // the pool can switch to H2 before the caller cancels this future.
 pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(9);
+// Both servers acknowledge POST headers before resolving or dialing the
+// destination. Bound that exchange separately, leaving time for one recovery.
+const HEADER_BUDGET: Duration = Duration::from_secs(2);
 const H3_ESTABLISH_BUDGET: Duration = Duration::from_secs(4);
 #[derive(Debug)]
 struct HttpRefused(u16);
@@ -243,8 +246,10 @@ impl tokio::io::AsyncWrite for H2Body {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         }
         let want = buf.len().min(256 * 1024);
+        // A reservation belongs to this stream until used or released.
+        // Idle small writers must not pin 256 KiB each of connection credit.
         if self.tx.capacity() < want {
-            self.tx.reserve_capacity(256 * 1024);
+            self.tx.reserve_capacity(want);
         }
         let cap = if self.tx.capacity() > 0 {
             self.tx.capacity()
@@ -252,7 +257,7 @@ impl tokio::io::AsyncWrite for H2Body {
             match std::task::ready!(self.tx.poll_capacity(cx)) {
                 Some(Ok(n)) if n > 0 => n,
                 Some(Ok(_)) => {
-                    self.tx.reserve_capacity(256 * 1024);
+                    self.tx.reserve_capacity(want);
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
@@ -419,6 +424,7 @@ struct Session {
     sender: Sender,
     binding: [u8; 32],
     keepalive: Arc<SessionKeepalive>,
+    last_headers: std::sync::Mutex<Instant>,
     active: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Session {
@@ -434,6 +440,7 @@ impl Session {
             sender,
             binding,
             keepalive: Arc::new(SessionKeepalive { task, conn }),
+            last_headers: std::sync::Mutex::new(Instant::now()),
             active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
@@ -479,6 +486,7 @@ impl Session {
                     tx.send_data(frame, false)?;
                 }
                 let resp = resp.await?;
+                *self.last_headers.lock().unwrap() = Instant::now();
                 if resp.status() != http::StatusCode::OK {
                     return Err(HttpRefused(resp.status().as_u16()).into());
                 }
@@ -869,7 +877,7 @@ impl Pool {
         node: &Node,
         settings: &lyris::fec::Settings,
         tls: Arc<rustls::ClientConfig>,
-        mut req: Request,
+        req: Request,
     ) -> Result<Stream> {
         enum Flow {
             Opened(Stream),
@@ -878,7 +886,6 @@ impl Pool {
         }
         let deadline = Instant::now() + OPEN_BUDGET;
         for attempt in 0..2 {
-            let retry = (attempt == 0).then(|| req.clone());
             let session = timeout_at(
                 deadline,
                 self.session(node, settings, tls.clone(), true, deadline),
@@ -889,8 +896,12 @@ impl Pool {
             // broken or timed-out stream may retire the session, otherwise one
             // unreachable destination forces every concurrent flow to
             // re-handshake behind the pool lock.
+            let started = Instant::now();
+            let mut waiting_headers = true;
             let flow = match timeout_at(deadline, async {
-                let mut stream = session.request("/stream", None, Some(&req)).await?;
+                let mut stream =
+                    timeout(HEADER_BUDGET, session.request("/stream", None, Some(&req))).await??;
+                waiting_headers = false;
                 let reply: wire::Reply = wire::get(&mut stream).await?;
                 Ok::<(Stream, u16), anyhow::Error>((stream, reply.code))
             })
@@ -932,12 +943,30 @@ impl Pool {
                                 cache.fallback_h3(&self.stats);
                             }
                             drop(cache);
-                            if let Some(retry) = retry
-                                && Instant::now() < deadline
-                            {
-                                req = retry;
+                            if Instant::now() < deadline {
                                 continue;
                             }
+                        }
+                    }
+                    // TCP can stay ESTABLISHED for minutes after a silent
+                    // path failure. Discard unresponsive pooled H2 connections
+                    // from selection, preserving concurrent successes and live
+                    // streams. Never retry a destination failure or payload.
+                    let silent = waiting_headers && err.is::<tokio::time::error::Elapsed>();
+                    if !is_h3 && waiting_headers && (silent || !alive) && !err.is::<HttpRefused>() {
+                        let mut cache = self.state.lock().await;
+                        if cache.sessions.iter().any(|s| Arc::ptr_eq(s, &session)) {
+                            cache.sessions.retain(|s| {
+                                !Arc::ptr_eq(s, &session)
+                                    && (!silent || *s.last_headers.lock().unwrap() >= started)
+                            });
+                            if silent {
+                                cache.expanding = tokio::task::JoinSet::new();
+                            }
+                        }
+                        drop(cache);
+                        if attempt == 0 && Instant::now() < deadline {
+                            continue;
                         }
                     }
                     if !alive {
@@ -995,5 +1024,42 @@ async fn authenticated_flow_sends_control_before_headers_and_checks_status() -> 
     assert_eq!(session.active.load(std::sync::atomic::Ordering::Relaxed), 0);
     drop(session);
     server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_h2_writer_leaves_connection_credit_for_its_neighbor() -> Result<()> {
+    use anyhow::Context;
+    // Default 65535-byte connection window, no WINDOW_UPDATE. A single
+    // one-byte write used to reserve the entire remaining window.
+    let (client, server) = tokio::io::duplex(8192);
+    let (sender, driver) = h2::client::handshake(client).await?;
+    let client_task = tokio::spawn(driver);
+    let server_task = tokio::spawn(async move {
+        let mut h2 = h2::server::handshake(server).await?;
+        let mut streams = Vec::new();
+        while let Some(next) = h2.accept().await {
+            let (req, mut respond) = next?;
+            let tx = respond.send_response(http::Response::new(()), false)?;
+            streams.push((req, tx));
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    timeout(Duration::from_secs(2), async {
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut s = sender.clone().ready().await?;
+            let req = http::Request::post("https://vpn.test/stream").body(())?;
+            let (response, tx) = s.send_request(req, false)?;
+            let mut pipe = h2_pipe(tx, response.await?.into_body());
+            pipe.write_all(b"x").await?;
+            held.push(pipe);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("idle stream starved adjacent writer")??;
+    client_task.abort();
+    server_task.abort();
     Ok(())
 }

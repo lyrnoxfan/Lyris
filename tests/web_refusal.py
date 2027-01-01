@@ -103,8 +103,8 @@ def run(tmp, stack):
                 s.settimeout(6)
                 s.connect(str(guard))
                 origin = json.dumps(dict(dest=f"{ip}:{port_target}", uid=10001, udp=False)).encode()
-                s.sendall(bytes([2]) + struct.pack("!I", len(origin)) + origin)
-                s.sendall(payload)
+                # A fast refusal can close the bridge between two writes.
+                s.sendall(bytes([2]) + struct.pack("!I", len(origin)) + origin + payload)
                 if port_target == closed_port:
                     try:
                         assert s.recv(64) == b"", "closed target must not return payload"
