@@ -1,3 +1,12 @@
+# 0.4.9 验证记录
+
+- 新增 `web::h2_windows_cover_multi_gigabit_bdp_with_margin`：验证半窗口（32 MiB）下 50ms RTT 支持 ≥5 Gbps（实测理论 5.37 Gbps，为千兆 5 倍余量）、连接窗口 ≥2 倍流窗口。
+- 同机严格 A/B（只改 H2 `initial_window_size` 与 `initial_connection_window_size`，其余参数完全不动；原生 Rust 多线程 TCP 延迟中继模拟 RTT，服务端绑核 0,1、客户端 2,3、负载 4，每次前预热至核频率稳定 2361 MHz）：
+  - 单流下载：RTT 40ms 1729→4410 Mbps，80ms 987→3527 Mbps，120ms 678→2462 Mbps。
+  - 单流上传：RTT 40ms 1686→3753 Mbps，80ms 1007→3266 Mbps，120ms 671→2319 Mbps。
+  - 4 流下载 RTT 80ms：3704→6464 Mbps；4 流上传 RTT 120ms：2938→6175 Mbps。
+- 试验后未采纳的改动已还原：`tune_tcp_buffers` 4MB→32MB（无收益，固定窗口不在 socket 层）、H3 MTU 探测开启与池上限 3→6（略降）。H3 单流本地回环基线约 2.2 Gbps。
+
 # 0.4.8 验证记录
 
 - 新增 `tunnel::dial_budget_replies_before_flow_budget_and_maps_elapsed_to_timeout`：断言 `DIAL_BUDGET(8s)+1s <= OPEN_BUDGET(9s)` 且 `DIAL_BUDGET < SETUP(10s)`，并验证超时预算耗尽返回 `io::ErrorKind::TimedOut` 而非 `Refused`。

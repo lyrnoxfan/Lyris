@@ -370,9 +370,9 @@ pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
         h2::server::Builder::new()
             .max_concurrent_streams(max_tasks)
             .max_header_list_size(16384)
-            .initial_window_size(16 << 20)
+            .initial_window_size(crate::web::H2_STREAM_WINDOW)
             .max_frame_size(256 * 1024)
-            .initial_connection_window_size(32 << 20)
+            .initial_connection_window_size(crate::web::H2_CONNECTION_WINDOW)
             .max_send_buffer_size(4 * 1024 * 1024)
             .handshake(io),
     )

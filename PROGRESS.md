@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.4.9：HTTP/2 流窗口 16→64 MiB、连接窗口 32→128 MiB（客户端与服务端共用常量）。真机 0.4.8 诊断确认 Root 与 VPN 可用、DNS 计数准确；用户实测链路 TCP 约 450 Mbps、H3/UDP 近 700 Mbps。本地回环证明协议栈单核非瓶颈（H2 单流回环 4+ Gbps），瓶颈在旧 H2 半窗口阈值下有效窗口仅 ~10 MiB 导致速度随 RTT 反比受限。基线调试期间发现并清理了遗留孤儿测试进程导致的吞吐干扰，所有新基准固定绑核并预热到频率稳定（2361 MHz）。
 - 0.4.8：`connect_tcp` 和出口 TCP/UDP 目标拨号统一 8 秒内部预算（`DIAL_BUDGET`），先于 HTTPS 流 9 秒预算和 `SETUP` 10 秒到期；`connect_tcp` 超时映射为 `io TimedOut`，出口回单流 code 6，避免客户端 9s 提前掐流。真机 0.4.6 诊断确认 `root_dns_sent` 146/146 与查询一致（0.4.4 为 0），TCP 61 次失败=29 refused+32 timeout 全部归类，剩余失败集中在出口建连。
 - 0.4.7：出口拨号拒绝码细分 DNS(4)/策略(5)/超时(6)/目标拒绝(7)，旧客户端仍按逐流拒绝处理；Root TCP/UDP 统计和 Android 诊断导出区分这几类失败（含本地直连与路由 block）。CI 插件与依赖解析统一走 `LYRIS_MAVEN_REPO`（Google Maven Central 镜像）修复主分支插件解析失败，并补全配置阶段错误注解。
 - 0.4.6：修正冷启动和超时场景下的 H3 回退计数，防止旧会话报错影响新连接池。0.4.5 的 Linux CI 使用普通 UID 连接 Root guard，Android CI 下载 Robolectric 时收到 HTTP 429，均未发布。保留该标签，后续版本沿用双栈修复。
