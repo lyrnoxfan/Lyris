@@ -7,6 +7,12 @@
   - 4 流下载 RTT 80ms：3704→6464 Mbps；4 流上传 RTT 120ms：2938→6175 Mbps。
 - 试验后未采纳的改动已还原：`tune_tcp_buffers` 4MB→32MB（无收益，固定窗口不在 socket 层）、H3 MTU 探测开启与池上限 3→6（略降）。H3 单流本地回环基线约 2.2 Gbps。
 
+### 基准更正（后续轮次补充）
+
+- 上文 1729/987/678 → 4410/3527/2462 Mbps 等对比来自带 `thread::sleep` 节拍的 TCP 延迟中继；后续用零睡眠忙轮询中继（RTT 实测标定误差 <0.7ms，客户端/服务端/Python/中继绑核完全不重叠）复测时，原始 16/32 MiB 窗口在 RTT 0/40/80/120 ms 的单流吞吐中位数为 3265/2861/2328/2015 Mbps，64/128 MiB 窗口为 2904/2680/2075/1883 Mbps。即旧窗口本身在干净链路下并不构成 450 Mbps 级限制，先前倍数不可作为公网提速依据；0.4.9 保留的窗口改动仅作为流控上限放宽，不改变协议兼容性，真机效果以用户实测为准。
+- 新增可选基准 `vpn::tun_throughput_bench::socketpair_tun_h2_proxy_speed`（`--ignored` 手动运行，自起服务端与 TCP 目标、带子进程/临时目录自动清理，支持 `LYRIS_BENCH_BIN`、`LYRIS_BENCH_SERVER_PORT`、`LYRIS_BENCH_NODE_ADDR` 环境变量接入外部中继）。严格 Clippy 通过。
+- GSO/GRO 保留且支持多客户端 NAT 映射的 UDP 中继逐段独立丢包测试（H3 TCP 流）：RTT 20ms 丢包 0% 单流约 2.02 Gbps；RTT 60ms 丢包 1% 下 BBR 单流中位 1034 Mbps、Cubic 803 Mbps、NewReno 1004 Mbps，因此未更改 QUIC 拥塞算法与 MTU/池参数。
+
 # 0.4.8 验证记录
 
 - 新增 `tunnel::dial_budget_replies_before_flow_budget_and_maps_elapsed_to_timeout`：断言 `DIAL_BUDGET(8s)+1s <= OPEN_BUDGET(9s)` 且 `DIAL_BUDGET < SETUP(10s)`，并验证超时预算耗尽返回 `io::ErrorKind::TimedOut` 而非 `Refused`。

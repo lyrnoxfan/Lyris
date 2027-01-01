@@ -1077,4 +1077,311 @@ mod tun_throughput_bench {
         rt.block_on(run_download("VPN socketpair download"))?;
         Ok(())
     }
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // End-to-end VPN stack through a real H2 exit. Run after `cargo build --release`:
+    // cargo test --offline --release socketpair_tun_h2_proxy_speed -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "opt-in VPN-over-H2 proxy throughput benchmark; no kernel TUN needed"]
+    fn socketpair_tun_h2_proxy_speed() -> Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .enable_all()
+            .build()?;
+        rt.block_on(run_vpn_h2_proxy())
+    }
+
+    async fn run_vpn_h2_proxy() -> Result<()> {
+        let bin = std::env::var("LYRIS_BENCH_BIN")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("target/release/lyris"));
+        let bin = std::fs::canonicalize(&bin).with_context(|| {
+            format!(
+                "server binary {} missing; run cargo build --release first",
+                bin.display()
+            )
+        })?;
+        let dir = std::env::temp_dir().join(format!(
+            "lyris-vpn-h2-bench-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _dir_guard = DirGuard(dir.clone());
+        let service = dir.join("service");
+        let fixed_sp = std::env::var("LYRIS_BENCH_SERVER_PORT")
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok());
+        let sp = tokio::net::TcpListener::bind(("127.0.0.1", fixed_sp.unwrap_or(0))).await?;
+        let sp_port = sp.local_addr()?.port();
+        drop(sp);
+        let addr = format!("127.0.0.1:{sp_port}");
+        let status = std::process::Command::new(&bin)
+            .args([
+                "init",
+                "--dir",
+                service.to_str().unwrap(),
+                "--listen",
+                &addr,
+                "--addr",
+                &format!("localhost:{sp_port}"),
+                "--server-name",
+                "localhost",
+                "--allow-private",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        ensure!(status.success(), "lyris init failed");
+        let status = std::process::Command::new(&bin)
+            .args(["users", "add", "bench", "--dir", service.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        ensure!(status.success(), "users add failed");
+        let ca = service.join("site.pem");
+        let ok = std::process::Command::new("openssl")
+            .current_dir(&service)
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                "site.key",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost",
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
+                "-days",
+                "1",
+                "-out",
+                "site.pem",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        ensure!(ok.success(), "openssl site cert failed");
+        std::fs::write(
+            service.join("index.html"),
+            b"<!doctype html><title>B</title>",
+        )?;
+        let server_conf = service.join("server.json");
+        let mut scfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&server_conf)?)?;
+        scfg["max_connections"] = serde_json::json!(1024);
+        scfg["web"] = serde_json::json!({
+            "domain": "localhost", "chain": "site.pem", "private_key": "site.key", "index": "index.html"
+        });
+        std::fs::write(&server_conf, serde_json::to_vec(&scfg)?)?;
+        let server_proc = ChildGuard(
+            std::process::Command::new(&bin)
+                .current_dir(&service)
+                .args(["server", "server.json"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if tokio::net::TcpStream::connect(("127.0.0.1", sp_port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "server did not listen"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        // Safe before App opens TLS connections; this ignored test runs alone.
+        unsafe { std::env::set_var("LYRIS_WEB_CA", &ca) };
+
+        // Local download blast target.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let target_port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let block = vec![0x5au8; 262144];
+                    loop {
+                        if s.write_all(&block).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let node_json: serde_json::Value = {
+            let profile: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(service.join("bench.json"))?)?;
+            let mut n = profile["nodes"][0].clone();
+            n["transport"] = serde_json::json!("h2");
+            if let Ok(addr) = std::env::var("LYRIS_BENCH_NODE_ADDR") {
+                n["addr"] = serde_json::json!(addr);
+            }
+            n
+        };
+        let free_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let listen_addr = free_tcp.local_addr()?.to_string();
+        drop(free_tcp);
+        let app_cfg = serde_json::json!({
+            "listen": listen_addr, "mode": "proxy", "preset": "performance",
+            "transparent": false, "max_connections": 1024, "nodes": [node_json],
+        });
+        let app = App::new(serde_json::from_value(app_cfg)?, crate::stats::Stats::new())?;
+        let (_tx, state) = tokio::sync::watch::channel(app);
+        let mut fds = [0i32; 2];
+        unsafe {
+            ensure!(
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                    fds.as_mut_ptr()
+                ) == 0,
+                "socketpair"
+            );
+        }
+        let tun_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let peer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let peer_async = unsafe { tokio::io::unix::AsyncFd::register(peer)? };
+        let workers = start(state, tun_fd)?;
+
+        let src_ip = [10, 77, 0, 2];
+        let host_ip = [127, 0, 0, 1];
+        let sport = 45679u16;
+        let syn = segment(
+            src_ip,
+            host_ip,
+            sport,
+            target_port,
+            1000,
+            0,
+            0x02,
+            65535,
+            true,
+            &[],
+        );
+        rustix::io::write(peer_async.get_ref(), &syn)?;
+        let mut buf = vec![0u8; MTU + 64];
+        let client_next = 1001u32;
+        let mut expected = 0u32;
+        let mut established = false;
+        let mut total_bytes = 0u64;
+        let mut measured_from = None::<std::time::Instant>;
+        let mut measured_bytes = 0u64;
+        let mut window_end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < window_end {
+            let mut ready =
+                timeout(std::time::Duration::from_secs(10), peer_async.readable()).await??;
+            let mut got_any = false;
+            for _ in 0..64 {
+                let read =
+                    ready.try_io(|s| rustix::io::read(s.get_ref(), &mut buf).map_err(Into::into));
+                let n = match read {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => break,
+                };
+                if n < 40 {
+                    continue;
+                }
+                got_any = true;
+                let ihl = (buf[0] & 15) as usize * 4;
+                let thl = (buf[ihl + 12] >> 4) as usize * 4;
+                let flags = buf[ihl + 13];
+                let seq = u32::from_be_bytes(buf[ihl + 4..ihl + 8].try_into().unwrap());
+                if !established {
+                    if flags & 0x12 == 0x12 {
+                        expected = seq.wrapping_add(1);
+                        established = true;
+                        let ack = segment(
+                            src_ip,
+                            host_ip,
+                            sport,
+                            target_port,
+                            client_next,
+                            expected,
+                            0x10,
+                            65535,
+                            false,
+                            &[],
+                        );
+                        rustix::io::write(peer_async.get_ref(), &ack)?;
+                    }
+                    continue;
+                }
+                if flags & 0x04 != 0 || flags & 0x01 != 0 {
+                    continue;
+                }
+                let payload_len = n.saturating_sub(ihl + thl);
+                if payload_len > 0 && seq == expected {
+                    expected = expected.wrapping_add(payload_len as u32);
+                    total_bytes += payload_len as u64;
+                    if let Some(t0) = measured_from {
+                        measured_bytes += payload_len as u64;
+                        if t0.elapsed() >= std::time::Duration::from_secs(4) {
+                            break;
+                        }
+                    } else if total_bytes >= 32 * 1024 * 1024 {
+                        measured_from = Some(std::time::Instant::now());
+                        window_end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                    }
+                }
+            }
+            if got_any && established {
+                let ack = segment(
+                    src_ip,
+                    host_ip,
+                    sport,
+                    target_port,
+                    client_next,
+                    expected,
+                    0x10,
+                    65535,
+                    false,
+                    &[],
+                );
+                rustix::io::write(peer_async.get_ref(), &ack)?;
+            }
+            if let Some(t0) = measured_from
+                && t0.elapsed() >= std::time::Duration::from_secs(4)
+            {
+                break;
+            }
+        }
+        let t0 = measured_from.context("flow never warmed up")?;
+        let secs = t0.elapsed().as_secs_f64();
+        let mbps = measured_bytes as f64 * 8.0 / secs / 1e6;
+        println!(
+            "VPN TUN over H2 proxy single-flow: {measured_bytes} bytes in {secs:.3}s = {mbps:.1} Mbps"
+        );
+        drop(workers);
+        drop(server_proc);
+        Ok(())
+    }
 }
