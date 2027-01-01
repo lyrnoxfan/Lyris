@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.4.6：修正冷启动和超时场景下的 H3 回退计数，防止旧会话报错影响新连接池。0.4.5 的 Linux CI 使用普通 UID 连接 Root guard，Android CI 下载 Robolectric 时收到 HTTP 429，均未发布。保留该标签，后续版本沿用双栈修复。
 - 0.4.5：出口和直连保留双栈迟到的 DNS 查询。H2 Root FakeIP 回环在 0.4.4 重置，新版成功回显。修正桥接 DNS 发送计数、TCP 内层超时分类和 H3 测试中继的多连接回程。后续核查真实设备上的出口失败原因、UDP 回程与 VPN 吞吐。
 - 0.4.4：修复 H3 回退超时竞态（Pool 内部 9s 截止/4s H3 建连认证、冷启动 `/session` 失败回退 H2、回退时取消并过滤预热 H3 任务）、`auto` 模式 QUIC HELLO 3s 超时并回退 TCP、Root DNS 查询上限 10s→20s、C 桥接 DNS 瞬时发送错误重试；新增 `web_h3_blackhole.py`、`quic_hello_stall.py` 与 10.5s DNS ignored 回归。修正 0.4.3 changelog 中 connected fd=-1 的错误根因描述（真实问题是 unconnected raw 回包）。
 - 0.4.1：修复 Root 下 bpf2socks 缺 `--dns-enhancement` 导致 DNS 绕过与 FakeIP 失效；Root 默认 DNS 改用 IPv4-only，避免依赖设备 IPv6 token 路由；HTTPS V2 HTTP/3 初始 MTU 改为 1200，手动 `h3` 与 `https` 在握手或流失败时自动回退 H2 并重试当前流。真机效果待用户复测。

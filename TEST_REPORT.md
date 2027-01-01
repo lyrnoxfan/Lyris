@@ -1,4 +1,10 @@
-# 0.4.5 验证记录
+# 0.4.6 验证记录
+
+- 完整 `scripts/verify.sh`（含严格 Clippy 和全部 Python 回环脚本）退出码 0。`web_h3_blackhole.py` 新增 `h3_fallbacks` 计数断言：修复前核心冷启动切到 H2 但计数为 0 触发断言失败，修复后冷启动计数为 1，热超时下一流走 H2 后仍为 1。
+- Linux CI 将 `web_refusal.py` 改在 `unshare --user --map-root-user` 中运行，不改动宿主机 UID 映射或 guard 检查。Android CI 仅为 `nativeruntime-dist-compat` 与 Robolectric 运行时资源指定 Google Maven Central 镜像，已核对 HTTP 200、SHA-1 与 SHA-512 校验文件。
+- 0.4.6（versionCode 40）ARM64 release 核心、Android Debug/Release 构建、40 项单测（0 失败、0 跳过）、Lint 与 Debug APK 签名校验、原生一致性、16 KiB 对齐均通过。
+
+# 0.4.5（未发布）验证记录
 
 - `scripts/verify.sh` 全部通过，默认 Rust 测试 114 项通过、4 项忽略。补充的第八候选回补用例和严格 Clippy 通过。ARM64 交叉编译、Android Debug / Release 构建、40 项单测、Lint 和 Debug APK 的签名、原生文件一致性与 16 KiB 对齐检查通过。
 - `tests/web_refusal.py` 在本地通过 Root IPC 查询 FakeIP，再经 H2 请求该地址。出口 DNS 先答 `::1`，200 ms 后在原请求上答 `127.0.0.1`，仅后者有监听。0.4.4 返回 `ConnectionResetError`，0.4.5 完成回显。H2、H3、HTTPS 各连续拒绝 12 条流后仍能复用会话。Linux 双架构发布流程执行此回归。

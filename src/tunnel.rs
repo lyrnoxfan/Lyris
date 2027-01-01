@@ -1054,7 +1054,7 @@ impl Peer {
         ServerName::try_from(node.server_name.clone())?;
         let tls = identity::client_tls(&node.ca, Some(&node))?;
         Ok(Self {
-            web: Default::default(),
+            web: crate::web::Pool::new(stats.clone()),
             node,
             settings,
             stats,
@@ -1214,7 +1214,7 @@ impl Peer {
     }
     async fn open(&self, request: Option<Request>) -> Result<(Stream, Option<Arc<Mux>>)> {
         if crate::web::selected(&self.node) {
-            let (stream, fell_back) = self
+            let stream = self
                 .web
                 .open(
                     &self.node,
@@ -1223,9 +1223,6 @@ impl Peer {
                     request.context("web flow")?,
                 )
                 .await?;
-            if fell_back {
-                self.stats.h3_fallbacks.fetch_add(1, Relaxed);
-            }
             return Ok((stream, None));
         }
         if self.node.transport != "tcp" {

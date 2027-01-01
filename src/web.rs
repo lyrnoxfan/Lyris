@@ -639,9 +639,9 @@ fn pool_limit(use_h2: bool, settings: &lyris::fec::Settings) -> usize {
     }
 }
 
-#[derive(Default)]
 pub struct Pool {
     state: Mutex<PoolState>,
+    stats: Arc<crate::stats::Stats>,
 }
 
 #[derive(Default)]
@@ -659,7 +659,11 @@ impl PoolState {
                     .retry_h3
                     .is_some_and(|until| until > tokio::time::Instant::now()))
     }
-    fn fallback_h3(&mut self) {
+    fn fallback_h3(&mut self, stats: &crate::stats::Stats) {
+        // Count the switch even if the triggering flow has no time to retry.
+        stats
+            .h3_fallbacks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
         self.sessions.retain(|s| matches!(s.sender, Sender::H2(_)));
         // In-flight pre-warm handshakes were started for H3. Never let one
@@ -669,10 +673,10 @@ impl PoolState {
 }
 #[tokio::test]
 async fn cooldown_switches_https_and_h3_to_h2_until_network_change() {
-    let pool = Pool::default();
+    let pool = Pool::new(crate::stats::Stats::new());
     {
         let mut state = pool.state.lock().await;
-        state.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+        state.fallback_h3(&pool.stats);
         assert!(state.use_h2("https"));
         assert!(state.use_h2("h3"));
         assert!(state.use_h2("h2"));
@@ -690,6 +694,12 @@ fn web_open_deadline_precedes_caller_setup_timeout() {
     assert!(H3_ESTABLISH_BUDGET < OPEN_BUDGET);
 }
 impl Pool {
+    pub fn new(stats: Arc<crate::stats::Stats>) -> Self {
+        Self {
+            state: Mutex::default(),
+            stats,
+        }
+    }
     pub async fn clear(&self) {
         *self.state.lock().await = PoolState::default();
     }
@@ -803,13 +813,13 @@ impl Pool {
                     }
                     Ok(Err(err)) => {
                         tracing::debug!(%err, "H3 session failed; retrying H2");
-                        cache.fallback_h3();
+                        cache.fallback_h3(&self.stats);
                         timeout_at(deadline, Self::establish(node, settings, tls.clone(), true))
                             .await??
                     }
                     Err(_) => {
                         tracing::debug!("H3 session setup timed out; retrying H2");
-                        cache.fallback_h3();
+                        cache.fallback_h3(&self.stats);
                         timeout_at(deadline, Self::establish(node, settings, tls.clone(), true))
                             .await??
                     }
@@ -860,7 +870,7 @@ impl Pool {
         settings: &lyris::fec::Settings,
         tls: Arc<rustls::ClientConfig>,
         mut req: Request,
-    ) -> Result<(Stream, bool)> {
+    ) -> Result<Stream> {
         enum Flow {
             Opened(Stream),
             Refused(u16),
@@ -903,7 +913,7 @@ impl Pool {
                 }
             };
             match flow {
-                Flow::Opened(stream) => return Ok((stream, attempt > 0)),
+                Flow::Opened(stream) => return Ok(stream),
                 Flow::Refused(code) => return Err(wire::Refused(code).into()),
                 Flow::Broken(err) => {
                     // Retire a dead session. A still-running H2 driver whose
@@ -916,7 +926,11 @@ impl Pool {
                         // generation and retry over a clean H2 session.
                         if attempt == 0 {
                             let mut cache = self.state.lock().await;
-                            cache.fallback_h3();
+                            // A concurrent error or network change may already
+                            // have retired this session and started a new pool.
+                            if cache.sessions.iter().any(|s| Arc::ptr_eq(s, &session)) {
+                                cache.fallback_h3(&self.stats);
+                            }
                             drop(cache);
                             if let Some(retry) = retry
                                 && Instant::now() < deadline

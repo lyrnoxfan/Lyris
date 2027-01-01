@@ -164,6 +164,13 @@ def run(tmp, stack):
             except (OSError, EOFError) as exc:
                 return type(exc).__name__, None, exc
 
+    def summary(guard):
+        with socket.socket(socket.AF_UNIX) as control:
+            control.settimeout(3)
+            control.connect(str(guard.with_name("control.sock")))
+            control.sendall(b"summary\n")
+            return json.loads(control.makefile("rb").readline())
+
     # 1) QUIC handshake completes, but the H3 control/auth packets are cut off.
     #    The cold pool must retire H3 and complete this flow over H2.
     relay = Relay(stack, sp, allow_c2s=8, allow_s2c=16)
@@ -173,6 +180,8 @@ def run(tmp, stack):
     elapsed = time.monotonic() - started
     assert status == "ok" and data == b"hello", (status, data)
     assert relay.tcp_accepts > 0, "H3 session failure did not fall back to H2"
+    cold = summary(guard)["h3_fallbacks"]
+    assert cold == 1, ("cold fallback count", cold)
     assert elapsed < 7, f"cold H3 fallback took {elapsed:.2f}s"
     print(f"PASS H3 session blackhole falls back to stream over H2 ({elapsed:.2f}s)", flush=True)
 
@@ -189,18 +198,16 @@ def run(tmp, stack):
     elapsed = time.monotonic() - started
     assert status in ("ConnectionResetError", "EOFError", "BrokenPipeError"), status
     assert 8.5 < elapsed < 10.5, f"H3 stream timeout classification took {elapsed:.2f}s"
-    with socket.socket(socket.AF_UNIX) as control:
-        control.settimeout(3)
-        control.connect(str(guard.with_name("control.sock")))
-        control.sendall(b"summary\n")
-        summary = json.loads(control.makefile("rb").readline())
-        assert summary["root_tcp_timeout"] == 1 and summary["root_tcp_refused"] == 0
+    hot = summary(guard)
+    assert hot["root_tcp_timeout"] == 1 and hot["root_tcp_refused"] == 0
+    assert hot["h3_fallbacks"] == 1, ("stream fallback count", hot["h3_fallbacks"])
     started = time.monotonic()
     status, data, _ = root_tcp(guard)
     elapsed2 = time.monotonic() - started
     assert status == "ok" and data == b"hello", (status, data)
     assert relay.tcp_accepts > 0, "H3 stream timeout did not switch the pool to H2"
     assert elapsed2 < 2, f"H2 fallback flow took {elapsed2:.2f}s"
+    assert summary(guard)["h3_fallbacks"] == 1
     print(f"PASS H3 stream blackhole retires H3 in {elapsed:.2f}s and switches to H2 ({elapsed2:.2f}s)", flush=True)
 
 

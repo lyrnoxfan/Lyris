@@ -11,8 +11,8 @@ android {
         applicationId = "org.lyris.client"
         minSdk = 29
         targetSdk = 37
-        versionCode = 39
-        versionName = "0.4.5"
+        versionCode = 40
+        versionName = "0.4.6"
         ndk { abiFilters += "arm64-v8a" }
     }
     buildTypes {
@@ -35,7 +35,8 @@ android {
     testOptions {
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
-            it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+            it.systemProperty("robolectric.dependency.repo.url",
+                System.getenv("LYRIS_ROBOLECTRIC_REPO") ?: "https://repo.maven.apache.org/maven2")
             it.maxHeapSize = "2500m"
         }
     }
