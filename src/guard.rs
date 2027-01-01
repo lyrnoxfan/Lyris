@@ -202,24 +202,48 @@ fn failure_kind(err: &anyhow::Error) -> FailureKind {
 
 fn tcp_failure(stats: &crate::stats::Stats, err: &anyhow::Error) {
     stats.root_tcp_failures.fetch_add(1, Relaxed);
-    match failure_kind(err) {
+    let kind = failure_kind(err);
+    match kind {
         FailureKind::Refused => &stats.root_tcp_refused,
         FailureKind::Timeout => &stats.root_tcp_timeout,
         FailureKind::Dns => &stats.root_tcp_dns,
         FailureKind::Blocked => &stats.root_tcp_blocked,
-        FailureKind::Other => return,
+        FailureKind::Other => &stats.root_tcp_other,
     }
     .fetch_add(1, Relaxed);
+    if kind == FailureKind::Timeout {
+        if err
+            .downcast_ref::<wire::Refused>()
+            .is_some_and(|r| r.0 == 6)
+        {
+            stats.root_tcp_exit_timeout.fetch_add(1, Relaxed);
+        } else {
+            stats.root_tcp_local_timeout.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 fn udp_failure(stats: &crate::stats::Stats, err: &anyhow::Error) {
     stats.root_udp_failures.fetch_add(1, Relaxed);
-    match failure_kind(err) {
+    let kind = failure_kind(err);
+    match kind {
         FailureKind::Refused => &stats.root_udp_refused,
         FailureKind::Timeout => &stats.root_udp_timeout,
-        FailureKind::Dns | FailureKind::Blocked | FailureKind::Other => return,
+        FailureKind::Dns => &stats.root_udp_dns,
+        FailureKind::Blocked => &stats.root_udp_blocked,
+        FailureKind::Other => &stats.root_udp_other,
     }
     .fetch_add(1, Relaxed);
+    if kind == FailureKind::Timeout {
+        if err
+            .downcast_ref::<wire::Refused>()
+            .is_some_and(|r| r.0 == 6)
+        {
+            stats.root_udp_exit_timeout.fetch_add(1, Relaxed);
+        } else {
+            stats.root_udp_local_timeout.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 #[tokio::test]
@@ -253,17 +277,40 @@ async fn root_tcp_classifies_nested_timeouts_and_peer_refusals() {
     tcp_failure(&stats, &wire::Refused(4).into());
     tcp_failure(&stats, &wire::Refused(5).into());
     tcp_failure(&stats, &wire::Refused(6).into());
-    assert_eq!(stats.root_tcp_failures.load(Relaxed), 10);
-    assert_eq!(stats.root_tcp_timeout.load(Relaxed), 3);
+    tcp_failure(
+        &stats,
+        &std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+    );
+    udp_failure(&stats, &wire::Refused(6).into());
+    udp_failure(
+        &stats,
+        &std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+    );
+    udp_failure(&stats, &crate::tunnel::ResolveFailed.into());
+    udp_failure(&stats, &crate::tunnel::RestrictedDestination.into());
+    udp_failure(
+        &stats,
+        &std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
+    );
+    assert_eq!(stats.root_tcp_failures.load(Relaxed), 11);
+    assert_eq!(stats.root_tcp_timeout.load(Relaxed), 4);
     assert_eq!(stats.root_tcp_refused.load(Relaxed), 3);
     assert_eq!(stats.root_tcp_dns.load(Relaxed), 2);
     assert_eq!(stats.root_tcp_blocked.load(Relaxed), 1);
+    assert_eq!(stats.root_tcp_exit_timeout.load(Relaxed), 1);
+    assert_eq!(stats.root_tcp_local_timeout.load(Relaxed), 3);
+    assert_eq!(stats.root_tcp_other.load(Relaxed), 1);
     udp_failure(&stats, &wire::Refused(7).into());
     udp_failure(&stats, &wire::Refused(6).into());
     udp_failure(&stats, &wire::Refused(4).into());
-    assert_eq!(stats.root_udp_failures.load(Relaxed), 3);
+    assert_eq!(stats.root_udp_failures.load(Relaxed), 8);
     assert_eq!(stats.root_udp_refused.load(Relaxed), 1);
-    assert_eq!(stats.root_udp_timeout.load(Relaxed), 1);
+    assert_eq!(stats.root_udp_timeout.load(Relaxed), 3);
+    assert_eq!(stats.root_udp_exit_timeout.load(Relaxed), 2);
+    assert_eq!(stats.root_udp_local_timeout.load(Relaxed), 1);
+    assert_eq!(stats.root_udp_dns.load(Relaxed), 2);
+    assert_eq!(stats.root_udp_blocked.load(Relaxed), 1);
+    assert_eq!(stats.root_udp_other.load(Relaxed), 1);
 }
 
 async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: State) -> Result<()> {

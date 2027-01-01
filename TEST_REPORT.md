@@ -1,3 +1,10 @@
+# 0.4.11 验证记录
+
+- 回退后传输层代码与 0.4.8（提交 7b403fc）完全一致：H2 `initial_window_size=16 MiB`、`initial_connection_window_size=32 MiB`，原生 QUIC 单连接；删除 `tests/quic_tcp_pool.py` 并恢复 `scripts/verify.sh` 与 CI 步骤。
+- 本轮补充计数后重新完整跑完：`scripts/verify.sh` 返回 0（Rust 39+65+11+1 项通过、3 项 ignored；严格 Clippy、全部 Python 回环与 Linux install 测试通过）。ARM64 Android 核心交叉编译成功；Gradle `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` BUILD SUCCESSFUL；`verify-apk.sh` 通过 Debug APK 的包名/版本/离线资源/ARM64 ELF/16 KiB 对齐检查。Gradle 本地 Release 输出为 unsigned APK，正式签名与发布哈希需由 CI publisher 核验，尚未推送/发布。
+- 新增 Root TCP/UDP 诊断子计数：把出口回传 code 6（`root_*_exit_timeout`）、Root core 本地建流 deadline timeout（`root_*_local_timeout`）、UDP DNS/策略失败及此前未细分 I/O/协议错误（`root_*_other`）分开，同时保留旧总计数；源码单测覆盖各类。Android 状态与导出同步展示，实际验证待运行。
+- 真机证据（用户附件）：`lyris-diagnostic_19.json`（0.4.10 h2 Root）45 秒，`root_tcp_opened=26`、`root_tcp_failures=18`（13 timeout/1 refused/1 DNS/3 未归类），rx 97,639 B、`fakeip_misses=6`；另有 `root_udp_failures=7`（4 timeout/3 未归类）与 DNS failures=0。`lyris-diagnostic_18.json`（0.4.10 h3 Root）67 秒，TCP opened=148、failures=15（11 refused/2 timeout/1 DNS/1 blocked），rx 1,050,441,060 B，`h3_fallbacks=1`、DNS failures=8。现有统计不能区分 H2 客户端建流超时与出口目标拨号 timeout，不足以确认传输层根因。
+
 # 0.4.10 验证记录
 
 - 新增 `tunnel::mux_pool_limits_follow_preset_window` 和 `tests/quic_tcp_pool.py`：后者通过多客户端 UDP NAT 统计客户端源端口数，4 条并发 `quic` TCP 流在旧单连接代码上只产生 1 个源端口而失败（红），在新池化代码上精确使用 4 条 QUIC 连接，随后 8 条顺序流全部复用 4 条连接不增长（绿）。

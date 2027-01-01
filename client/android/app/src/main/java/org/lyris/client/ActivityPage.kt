@@ -145,6 +145,11 @@ internal fun report(p: Profile, state: EngineState, events: List<Event>, now: Lo
         .put("root_tcp_refused", stat.rootTcpRefused).put("root_tcp_timeout", stat.rootTcpTimeout)
         .put("root_tcp_dns", stat.rootTcpDns).put("root_tcp_blocked", stat.rootTcpBlocked)
         .put("root_udp_refused", stat.rootUdpRefused).put("root_udp_timeout", stat.rootUdpTimeout)
+        .put("root_tcp_exit_timeout", stat.rootTcpExitTimeout)
+        .put("root_tcp_local_timeout", stat.rootTcpLocalTimeout).put("root_tcp_other", stat.rootTcpOther)
+        .put("root_udp_exit_timeout", stat.rootUdpExitTimeout)
+        .put("root_udp_local_timeout", stat.rootUdpLocalTimeout).put("root_udp_other", stat.rootUdpOther)
+        .put("root_udp_dns", stat.rootUdpDns).put("root_udp_blocked", stat.rootUdpBlocked)
         .put("root_udp_opened", stat.rootUdpOpened).put("root_udp_failures", stat.rootUdpFailures)
         .put("root_uid_rejected", stat.rootUidRejected)
         .put("bridge_loop_rejections", stat.bridgeLoopRejections)
@@ -245,8 +250,16 @@ internal fun report(p: Profile, state: EngineState, events: List<Event>, now: Lo
                     " · " + (stat.rootTcpOpened ?: dash) + " / " + (stat.rootTcpFailures ?: dash))
                 Hint(t("TCP 被拒 / 超时", "TCP refused / timed out") +
                     " · " + (stat.rootTcpRefused ?: dash) + " / " + (stat.rootTcpTimeout ?: dash))
+                Hint(t("TCP 出口拨号超时 / 本地建流超时 / 其他", "TCP exit dial timeout / local setup timeout / other") +
+                    " · " + (stat.rootTcpExitTimeout ?: dash) + " / " +
+                    (stat.rootTcpLocalTimeout ?: dash) + " / " + (stat.rootTcpOther ?: dash))
                 Hint(t("UDP 出站成功 / 失败", "UDP opens / failures") +
                     " · " + (stat.rootUdpOpened ?: dash) + " / " + (stat.rootUdpFailures ?: dash))
+                Hint(t("UDP 出口超时 / 本地超时 / DNS / 策略拦截 / 其他", "UDP exit timeout / local timeout / DNS / policy / other") +
+                    " · " + (stat.rootUdpExitTimeout ?: dash) + " / " +
+                    (stat.rootUdpLocalTimeout ?: dash) + " / " +
+                    (stat.rootUdpDns ?: dash) + " / " + (stat.rootUdpBlocked ?: dash) + " / " +
+                    (stat.rootUdpOther ?: dash))
                 Hint(t("自环拦截 / 身份缺失", "Loop / identity rejections") +
                     " · " + (stat.bridgeLoopRejections ?: dash) + " / " + (stat.rootUidRejected ?: dash))
                 Hint(t("失效合成地址", "Stale synthetic addresses") + " · " + (stat.fakeipMisses ?: dash))

@@ -486,12 +486,20 @@ impl App {
         data["h3_fallbacks"] = s.h3_fallbacks.load(Relaxed).into();
         data["root_tcp_refused"] = s.root_tcp_refused.load(Relaxed).into();
         data["root_tcp_timeout"] = s.root_tcp_timeout.load(Relaxed).into();
+        data["root_tcp_exit_timeout"] = s.root_tcp_exit_timeout.load(Relaxed).into();
+        data["root_tcp_local_timeout"] = s.root_tcp_local_timeout.load(Relaxed).into();
+        data["root_tcp_other"] = s.root_tcp_other.load(Relaxed).into();
         data["root_tcp_dns"] = s.root_tcp_dns.load(Relaxed).into();
         data["root_tcp_blocked"] = s.root_tcp_blocked.load(Relaxed).into();
         data["root_udp_opened"] = s.root_udp_opened.load(Relaxed).into();
         data["root_udp_failures"] = s.root_udp_failures.load(Relaxed).into();
         data["root_udp_refused"] = s.root_udp_refused.load(Relaxed).into();
         data["root_udp_timeout"] = s.root_udp_timeout.load(Relaxed).into();
+        data["root_udp_exit_timeout"] = s.root_udp_exit_timeout.load(Relaxed).into();
+        data["root_udp_local_timeout"] = s.root_udp_local_timeout.load(Relaxed).into();
+        data["root_udp_dns"] = s.root_udp_dns.load(Relaxed).into();
+        data["root_udp_blocked"] = s.root_udp_blocked.load(Relaxed).into();
+        data["root_udp_other"] = s.root_udp_other.load(Relaxed).into();
         data["root_uid_rejected"] = s.root_uid_rejected.load(Relaxed).into();
         data["fakeip_misses"] = s.fakeip_misses.load(Relaxed).into();
         if vpn {

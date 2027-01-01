@@ -62,6 +62,11 @@ data class Reading(
     val h3Fallbacks: Long? = null,
     val rootTcpDns: Long? = null, val rootTcpBlocked: Long? = null,
     val rootUdpRefused: Long? = null, val rootUdpTimeout: Long? = null,
+    val rootTcpExitTimeout: Long? = null, val rootTcpLocalTimeout: Long? = null,
+    val rootTcpOther: Long? = null,
+    val rootUdpExitTimeout: Long? = null, val rootUdpLocalTimeout: Long? = null,
+    val rootUdpDns: Long? = null, val rootUdpBlocked: Long? = null,
+    val rootUdpOther: Long? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
         val sent = j.getLong("tx")
@@ -104,14 +109,18 @@ data class Reading(
             j.counter("root_dns_sent"), j.counter("root_tcp_opened"), j.counter("root_tcp_failures"),
             resets,
             j.counter("quic_sent"), j.counter("quic_cwnd"), j.counter("quic_mtu"), j.counter("quic_min_rtt"),
-            j.counter("root_tcp_refused"), j.counter("root_tcp_timeout"),
+             j.counter("root_tcp_refused"), j.counter("root_tcp_timeout"),
             j.counter("root_udp_opened"), j.counter("root_udp_failures"),
             j.counter("root_uid_rejected"), j.counter("bridge_loop_rejections"),
             j.counter("fakeip_misses"),
             j.valueOrNull("root_driver"),
             ConnectionQuality.read(j, time, if (continuous && resets == networkResets) quality else null),
-            j.counter("h3_fallbacks"), j.counter("root_tcp_dns"), j.counter("root_tcp_blocked"),
-            j.counter("root_udp_refused"), j.counter("root_udp_timeout"))
+             j.counter("h3_fallbacks"), j.counter("root_tcp_dns"), j.counter("root_tcp_blocked"),
+             j.counter("root_udp_refused"), j.counter("root_udp_timeout"),
+             j.counter("root_tcp_exit_timeout"), j.counter("root_tcp_local_timeout"),
+             j.counter("root_tcp_other"), j.counter("root_udp_exit_timeout"),
+             j.counter("root_udp_local_timeout"), j.counter("root_udp_dns"),
+             j.counter("root_udp_blocked"), j.counter("root_udp_other"))
     }
 }
 

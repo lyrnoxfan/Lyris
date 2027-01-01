@@ -18,13 +18,6 @@ use tokio::{
 };
 
 pub const EXPORT: &[u8] = b"EXPORTER-Channel-Binding";
-// Flow-control credit is released as the application reads. With h2's
-// half-window threshold a 16 MiB stream window leaves only ~8-10 MiB usable
-// before waiting on WINDOW_UPDATE, capping a single flow to window/RTT.
-// 64 MiB per stream and 128 MiB per connection cover multi-gigabit links up to
-// high RTTs. Values are flow-control ceilings, not preallocated buffers.
-pub(crate) const H2_STREAM_WINDOW: u32 = 64 << 20;
-pub(crate) const H2_CONNECTION_WINDOW: u32 = 128 << 20;
 // Callers bound one connection setup with `SETUP`. Keep the whole web flow
 // attempt inside that budget so an H3 stream timeout can be classified and
 // the pool can switch to H2 before the caller cancels this future.
@@ -547,9 +540,9 @@ async fn h2_connect(addr: &str, host: &str) -> Result<Session> {
         .1
         .export_keying_material([0; 32], EXPORT, Some(&[]))?;
     let (sender, driver) = h2::client::Builder::new()
-        .initial_window_size(H2_STREAM_WINDOW)
+        .initial_window_size(16 << 20)
         .max_frame_size(256 * 1024)
-        .initial_connection_window_size(H2_CONNECTION_WINDOW)
+        .initial_connection_window_size(32 << 20)
         .max_send_buffer_size(4 * 1024 * 1024)
         .max_header_list_size(16384)
         .handshake(tls)
@@ -699,19 +692,6 @@ async fn cooldown_switches_https_and_h3_to_h2_until_network_change() {
 fn web_open_deadline_precedes_caller_setup_timeout() {
     assert!(OPEN_BUDGET < SETUP);
     assert!(H3_ESTABLISH_BUDGET < OPEN_BUDGET);
-}
-
-#[test]
-fn h2_windows_cover_multi_gigabit_bdp_with_margin() {
-    // Even at the half-window release point (0.5 * 64 MiB = 32 MiB), a 50 ms
-    // RTT yields ~5.37 Gbps (5x margin over gigabit); connection window must
-    // also fit several active streams.
-    let stream_window = std::hint::black_box(H2_STREAM_WINDOW);
-    let conn_window = std::hint::black_box(H2_CONNECTION_WINDOW);
-    let half_stream_bytes = f64::from(stream_window) * 0.5;
-    let supported_bps = half_stream_bytes * 8.0 / 0.05;
-    assert!(supported_bps >= 5_000_000_000.0, "{supported_bps}");
-    assert!(conn_window >= 2 * stream_window);
 }
 impl Pool {
     pub fn new(stats: Arc<crate::stats::Stats>) -> Self {

@@ -15,7 +15,6 @@ python3 tests/web.py
 python3 tests/web_refusal.py
 python3 tests/web_h3_blackhole.py
 python3 tests/quic_hello_stall.py
-python3 tests/quic_tcp_pool.py
 python3 tests/client_chain.py
 bash tests/device_check.sh
 python3 tests/lifecycle.py
