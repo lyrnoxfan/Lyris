@@ -60,6 +60,8 @@ data class Reading(
     val rootDriver: String? = null,
     val quality: ConnectionQuality? = null,
     val h3Fallbacks: Long? = null,
+    val rootTcpDns: Long? = null, val rootTcpBlocked: Long? = null,
+    val rootUdpRefused: Long? = null, val rootUdpTimeout: Long? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
         val sent = j.getLong("tx")
@@ -108,7 +110,8 @@ data class Reading(
             j.counter("fakeip_misses"),
             j.valueOrNull("root_driver"),
             ConnectionQuality.read(j, time, if (continuous && resets == networkResets) quality else null),
-            j.counter("h3_fallbacks"))
+            j.counter("h3_fallbacks"), j.counter("root_tcp_dns"), j.counter("root_tcp_blocked"),
+            j.counter("root_udp_refused"), j.counter("root_udp_timeout"))
     }
 }
 

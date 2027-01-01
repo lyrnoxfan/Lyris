@@ -143,6 +143,8 @@ internal fun report(p: Profile, state: EngineState, events: List<Event>, now: Lo
         .put("root_sessions", stat.rootSessions).put("root_dns_queries", stat.rootDnsQueries)
         .put("root_dns_failures", stat.rootDnsFailures)
         .put("root_tcp_refused", stat.rootTcpRefused).put("root_tcp_timeout", stat.rootTcpTimeout)
+        .put("root_tcp_dns", stat.rootTcpDns).put("root_tcp_blocked", stat.rootTcpBlocked)
+        .put("root_udp_refused", stat.rootUdpRefused).put("root_udp_timeout", stat.rootUdpTimeout)
         .put("root_udp_opened", stat.rootUdpOpened).put("root_udp_failures", stat.rootUdpFailures)
         .put("root_uid_rejected", stat.rootUidRejected)
         .put("bridge_loop_rejections", stat.bridgeLoopRejections)

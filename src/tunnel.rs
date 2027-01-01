@@ -210,6 +210,26 @@ fn node_endpoints_never_use_the_synthetic_pool() {
 
 // Only socket setup may race. Never duplicate an application write, UDP
 // payload or authentication, and check every batch before dialing any of it.
+// Per-flow failure causes that an exit can report back without breaking the
+// shared transport session.
+#[derive(Debug)]
+pub struct ResolveFailed;
+impl std::fmt::Display for ResolveFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DNS resolution failed")
+    }
+}
+impl std::error::Error for ResolveFailed {}
+
+#[derive(Debug)]
+pub struct RestrictedDestination;
+impl std::fmt::Display for RestrictedDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("restricted destination")
+    }
+}
+impl std::error::Error for RestrictedDestination {}
+
 pub(crate) async fn dial_target<T, F: Future<Output = Result<T>>>(
     dns: &lyris::dns::Dns,
     target: &Target,
@@ -218,7 +238,10 @@ pub(crate) async fn dial_target<T, F: Future<Output = Result<T>>>(
 ) -> Result<T> {
     let (ips, pending) = match target.host.parse() {
         Ok(ip) => (vec![ip], None),
-        Err(_) => dns.resolve_for_dial(&target.host).await?,
+        Err(_) => dns
+            .resolve_for_dial(&target.host)
+            .await
+            .map_err(|err| err.context(ResolveFailed))?,
     };
     dial_families(ips, pending, target.port, allowed, open).await
 }
@@ -231,10 +254,12 @@ async fn dial_families<T, F: Future<Output = Result<T>>>(
     open: impl Fn(Vec<SocketAddr>) -> F,
 ) -> Result<T> {
     let addresses = |ips: Vec<_>, limit| -> Result<Vec<_>> {
-        ensure!(
-            !ips.is_empty() && ips.iter().copied().all(&allowed),
-            "restricted destination"
-        );
+        if ips.is_empty() {
+            return Err(ResolveFailed.into());
+        }
+        if !ips.iter().copied().all(&allowed) {
+            return Err(RestrictedDestination.into());
+        }
         Ok(ips
             .into_iter()
             .take(limit)

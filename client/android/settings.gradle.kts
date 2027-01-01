@@ -1,6 +1,7 @@
 pluginManagement {
     repositories {
         google { content { includeGroupByRegex("com\\.android.*"); includeGroupByRegex("androidx.*"); includeGroupByRegex("com\\.google.*") } }
+        System.getenv("LYRIS_MAVEN_REPO")?.let { mirror -> maven(mirror) }
         mavenCentral()
         gradlePluginPortal()
     }
@@ -8,9 +9,7 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        System.getenv("LYRIS_ROBOLECTRIC_REPO")?.let { mirror ->
-            maven(mirror) { content { includeModule("org.robolectric", "nativeruntime-dist-compat") } }
-        }
+        System.getenv("LYRIS_MAVEN_REPO")?.let { mirror -> maven(mirror) }
         google { content { includeGroupByRegex("com\\.android.*"); includeGroupByRegex("androidx.*"); includeGroupByRegex("com\\.google.*") } }
         mavenCentral()
     }

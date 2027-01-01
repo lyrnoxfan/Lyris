@@ -17,7 +17,7 @@ log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 if ! ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug 2>&1 | tee "$log"; then
     if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-        awk '/^e: file:| FAILED$|Exception at .*kt:|Error: |AssertionError at |^Execution failed for task/ {
+        awk '/^e: file:| FAILED$|Exception at .*kt:|Error: |AssertionError at |^Execution failed for task|^\* What went wrong:|^> Could not|^Plugin \[id:/ {
             gsub(/%/, "%25")
             gsub(/\r/, "%0D")
             print "::error::" substr($0, 1, 240)

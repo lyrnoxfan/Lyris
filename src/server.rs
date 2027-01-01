@@ -23,6 +23,38 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+// Exit dial outcomes reported as per-flow Reply codes. Non-zero codes other
+// than 2/3 remain ordinary per-flow refusals for older clients and preserve
+// shared sessions; code 3 stays the generic fallback for old clients.
+fn refusal_code(err: &anyhow::Error, timed_out: bool) -> u16 {
+    if let Some(r) = err.downcast_ref::<wire::Refused>()
+        && (2..=7).contains(&r.0)
+    {
+        return r.0;
+    }
+    if err.is::<crate::tunnel::RestrictedDestination>() {
+        return 5;
+    }
+    if err.is::<crate::tunnel::ResolveFailed>() {
+        return 4;
+    }
+    if timed_out
+        || err.is::<tokio::time::error::Elapsed>()
+        || err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    {
+        return 6;
+    }
+    if err
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+    {
+        return 7;
+    }
+    3
+}
+
 fn public(a: IpAddr) -> bool {
     match a.to_canonical() {
         IpAddr::V4(v) => {
@@ -460,7 +492,8 @@ impl Service {
                 // refusals, never a broken outer session.
                 let remote = match timeout(SETUP, self.tcp(target, hops)).await {
                     Ok(Ok(remote)) => remote,
-                    Ok(Err(_)) | Err(_) => return refuse(&mut s, 3).await,
+                    Ok(Err(err)) => return refuse(&mut s, refusal_code(&err, false)).await,
+                    Err(_) => return refuse(&mut s, 6).await,
                 };
                 wire::send(&mut s, &ok).await?;
                 copy(s, remote, &account.stats, Some(&account.budget)).await
@@ -483,7 +516,8 @@ impl Service {
             Request::Udp { target, hops, id } if hops < 8 => {
                 let mut upstream = match timeout(SETUP, self.udp(target, hops)).await {
                     Ok(Ok(upstream)) => upstream,
-                    Ok(Err(_)) | Err(_) => return refuse(&mut s, 3).await,
+                    Ok(Err(err)) => return refuse(&mut s, refusal_code(&err, false)).await,
+                    Err(_) => return refuse(&mut s, 6).await,
                 };
                 let mut client = if let Some(m) = mux {
                     m.accept(id, s, &ok).await?
@@ -706,6 +740,30 @@ pub async fn run(file: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::client::DNS_RESERVE;
+
+    #[tokio::test]
+    async fn refusal_code_separates_dns_policy_timeout_and_refused_targets() {
+        let dns = anyhow::Error::from(crate::tunnel::ResolveFailed).context("dial target");
+        assert_eq!(refusal_code(&dns, false), 4);
+        assert_eq!(
+            refusal_code(&crate::tunnel::RestrictedDestination.into(), false),
+            5
+        );
+        let elapsed = timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        let timeout = anyhow::Error::from(elapsed);
+        assert_eq!(refusal_code(&timeout, false), 6);
+        assert_eq!(refusal_code(&anyhow::anyhow!("other"), true), 6);
+        let refused =
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                .context("connect");
+        assert_eq!(refusal_code(&refused, false), 7);
+        assert_eq!(refusal_code(&wire::Refused(2).into(), false), 2);
+        assert_eq!(refusal_code(&wire::Refused(7).into(), false), 7);
+        assert_eq!(refusal_code(&wire::Refused(99).into(), false), 3);
+        assert_eq!(refusal_code(&anyhow::anyhow!("reset"), false), 3);
+    }
 
     #[tokio::test]
     async fn dns_survives_udp_saturation_and_reload() -> Result<()> {

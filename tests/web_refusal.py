@@ -136,6 +136,8 @@ def run(tmp, stack):
         after = control()
         refused = after["root_tcp_refused"] - before["root_tcp_refused"]
         timed_out = after["root_tcp_timeout"] - before["root_tcp_timeout"]
+        assert after.get("root_tcp_dns", 0) == before.get("root_tcp_dns", 0), (transport, after, before)
+        assert after.get("root_tcp_blocked", 0) == before.get("root_tcp_blocked", 0)
         h3_fell_back = after.get("h3_fallbacks", 0) - before.get("h3_fallbacks", 0)
         assert refused == 12 and timed_out == 0, (transport, refused, timed_out)
         assert h3_fell_back == 0, (transport, "refusals triggered H3->H2 fallback", h3_fell_back)

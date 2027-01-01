@@ -1,3 +1,8 @@
+# 0.4.7 验证记录
+
+- 新增 `server::tests::refusal_code_separates_dns_policy_timeout_and_refused_targets` 并扩展 `guard::root_tcp_classifies_nested_timeouts_and_peer_refusals`：覆盖 code 2–7 映射、嵌套 context、本地 `ConnectionRefused`/`ConnectionReset`、DNS/策略标记和 UDP 分类。严格 Clippy 和 `tests/web_refusal.py`（含 `root_tcp_dns`/`root_tcp_blocked` 不随端口拒绝增长）通过。
+- 诊断导出在原有字段基础上追加 4 个可选计数，旧核心 JSON 缺这些键时导出为 `null`。插件镜像与 Robolectric 镜像均用 `LYRIS_MAVEN_REPO`，已验证 Google 镜像上的插件标记 POM 返回 200 且 SHA-1/SHA-512 校验文件齐全。
+
 # 0.4.6 验证记录
 
 - 完整 `scripts/verify.sh`（含严格 Clippy 和全部 Python 回环脚本）退出码 0。`web_h3_blackhole.py` 新增 `h3_fallbacks` 计数断言：修复前核心冷启动切到 H2 但计数为 0 触发断言失败，修复后冷启动计数为 1，热超时下一流走 H2 后仍为 1。

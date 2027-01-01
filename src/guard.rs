@@ -158,17 +158,68 @@ pub async fn serve(path: &str, state: State) -> Result<()> {
     }
 }
 
-fn tcp_failure(stats: &crate::stats::Stats, err: &anyhow::Error) {
-    stats.root_tcp_failures.fetch_add(1, Relaxed);
-    if err.is::<wire::Refused>() {
-        stats.root_tcp_refused.fetch_add(1, Relaxed);
-    } else if err.is::<tokio::time::error::Elapsed>()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureKind {
+    Refused,
+    Timeout,
+    Dns,
+    Blocked,
+    Other,
+}
+
+fn failure_kind(err: &anyhow::Error) -> FailureKind {
+    // Codes 4..7 are specific exit dial outcomes; codes 2/3 from older
+    // servers stay in the historical refusal bucket.
+    if let Some(r) = err.downcast_ref::<wire::Refused>() {
+        return match r.0 {
+            4 => FailureKind::Dns,
+            5 => FailureKind::Blocked,
+            6 => FailureKind::Timeout,
+            _ => FailureKind::Refused,
+        };
+    }
+    if err.is::<crate::tunnel::ResolveFailed>() {
+        return FailureKind::Dns;
+    }
+    if err.is::<crate::tunnel::RestrictedDestination>() {
+        return FailureKind::Blocked;
+    }
+    if err.is::<tokio::time::error::Elapsed>()
         || err
             .downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
     {
-        stats.root_tcp_timeout.fetch_add(1, Relaxed);
+        return FailureKind::Timeout;
     }
+    if err
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+    {
+        return FailureKind::Refused;
+    }
+    FailureKind::Other
+}
+
+fn tcp_failure(stats: &crate::stats::Stats, err: &anyhow::Error) {
+    stats.root_tcp_failures.fetch_add(1, Relaxed);
+    match failure_kind(err) {
+        FailureKind::Refused => &stats.root_tcp_refused,
+        FailureKind::Timeout => &stats.root_tcp_timeout,
+        FailureKind::Dns => &stats.root_tcp_dns,
+        FailureKind::Blocked => &stats.root_tcp_blocked,
+        FailureKind::Other => return,
+    }
+    .fetch_add(1, Relaxed);
+}
+
+fn udp_failure(stats: &crate::stats::Stats, err: &anyhow::Error) {
+    stats.root_udp_failures.fetch_add(1, Relaxed);
+    match failure_kind(err) {
+        FailureKind::Refused => &stats.root_udp_refused,
+        FailureKind::Timeout => &stats.root_udp_timeout,
+        FailureKind::Dns | FailureKind::Blocked | FailureKind::Other => return,
+    }
+    .fetch_add(1, Relaxed);
 }
 
 #[tokio::test]
@@ -190,9 +241,29 @@ async fn root_tcp_classifies_nested_timeouts_and_peer_refusals() {
         &stats,
         &std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
     );
-    assert_eq!(stats.root_tcp_failures.load(Relaxed), 4);
-    assert_eq!(stats.root_tcp_timeout.load(Relaxed), 2);
-    assert_eq!(stats.root_tcp_refused.load(Relaxed), 1);
+    tcp_failure(
+        &stats,
+        &std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
+    );
+    tcp_failure(&stats, &wire::Refused(7).into());
+    tcp_failure(
+        &stats,
+        &anyhow::Error::from(crate::tunnel::ResolveFailed).context("dial"),
+    );
+    tcp_failure(&stats, &wire::Refused(4).into());
+    tcp_failure(&stats, &wire::Refused(5).into());
+    tcp_failure(&stats, &wire::Refused(6).into());
+    assert_eq!(stats.root_tcp_failures.load(Relaxed), 10);
+    assert_eq!(stats.root_tcp_timeout.load(Relaxed), 3);
+    assert_eq!(stats.root_tcp_refused.load(Relaxed), 3);
+    assert_eq!(stats.root_tcp_dns.load(Relaxed), 2);
+    assert_eq!(stats.root_tcp_blocked.load(Relaxed), 1);
+    udp_failure(&stats, &wire::Refused(7).into());
+    udp_failure(&stats, &wire::Refused(6).into());
+    udp_failure(&stats, &wire::Refused(4).into());
+    assert_eq!(stats.root_udp_failures.load(Relaxed), 3);
+    assert_eq!(stats.root_udp_refused.load(Relaxed), 1);
+    assert_eq!(stats.root_udp_timeout.load(Relaxed), 1);
 }
 
 async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: State) -> Result<()> {
@@ -278,7 +349,7 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
                     flow
                 }
                 Err(err) => {
-                    app.stats.root_udp_failures.fetch_add(1, Relaxed);
+                    udp_failure(&app.stats, &err);
                     return Err(err);
                 }
             };

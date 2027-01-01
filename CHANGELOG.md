@@ -1,3 +1,9 @@
+# 0.4.7
+
+- 出口拨号失败按原因回不同单流拒绝码：DNS 解析失败（4）、地址策略拒绝（5）、连接超时（6）、目标端口拒绝（7），配额和跳数仍是 2。所有非 0 码仍是逐流拒绝，不拆共享会话；兼容旧客户端，旧服务端回 3 时客户端按原口径统计。
+- Root 诊断新增 `root_tcp_dns`、`root_tcp_blocked`、`root_udp_refused`、`root_udp_timeout`，并计入客户端直连的目标拒绝、路由拦截和解析失败，Android 导出诊断同步带上这些字段。直连或服务端把目标拒绝和 DNS/策略失败混在一个「refused」里的歧义减少。
+- Android 插件与依赖解析统一支持 `LYRIS_MAVEN_REPO` 镜像，CI 指向 Google 的 Maven Central 镜像，避开 Maven Central 对共享 runner IP 的限流。`build.sh` 错误注解现在也覆盖配置阶段失败原因。
+
 # 0.4.6
 
 - 包含 0.4.5 的双栈拨号和 Root 诊断修复。0.4.5 构建未发布，使用代理时请将 Android 客户端和负责解析域名的出口服务端一起升级到 0.4.6。
