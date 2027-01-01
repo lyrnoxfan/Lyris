@@ -5,7 +5,7 @@
 - Root bridge UDP 首包预算成功后才创建映射和 worker；重载/丢包计数按固定 IPC 扩展限频报告。DNS framed 接收仍受总字节预算约束，在普通队列饱和时可借用独立且有限的 DNS 字节预算。回归覆盖 FIFO、满队列丢弃、结束队列重开和预留释放。
 - VPN TUN 及 bridge 变更保持单一 Root bpf2socks 数据面。socketpair 下载基准收听 `127.0.0.1` 且只接受一条测试连接；单次 64 MiB 数据验证字节内容。该数字是本机协议栈/CPU 指标，不能代表真机或公网吞吐。
 - Rust：`cargo fmt --all -- --check`、离线 locked strict Clippy 和完整 `cargo test --locked --offline` 通过（39 library + 55 binary + 11 FEC + 1 erasure tests；另 3 个 opt-in cases ignored）。`scripts/verify.sh` 退出码 0；其 e2e、web、DNS、chain、churn、schema、安装/卸载等回环集成组全部通过。最后一次 `offer_dns` 队列路由调整后，`tests/dns_pipeline.py` 再连续三轮通过。
-- Android：AArch64 Release core 交叉构建，Gradle `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` 成功，另以 `--rerun-tasks` 强制重跑单元测试成功；APK 检查确认 ARM64 核心/bridge 与本轮产物逐字节一致、离线资源完整、16 KiB 对齐、无 WX LOAD。Debug APK SHA-256：`40dbccd037e89eba8da33043678629df8055dc379021b6dba5b85a1855618597`；Debug Android 测试证书 SHA-256：`737dd4940066a60c9b32f35ab6607ad9a85f77e759249efd94db9505272277d3`。Release 构建产物未签名，不能安装。
+- Android：AArch64 Release core 交叉构建，Gradle `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` 成功，另以 `--rerun-tasks` 强制重跑单元测试成功；APK 检查确认 ARM64 核心/bridge 与本轮产物逐字节一致、离线资源完整、16 KiB 对齐、无 WX LOAD。正式发布 APK 经 CI 正式签名；下载后核验 Release SHA256SUMS、签名指纹 `0e9647591dca8ea8c1c1af866435f2aacb1a486758feaabed7b70d0154db1dda` 与 16 KiB 对齐。发布 APK SHA-256：`1e46d22258befe7b585c3434adc8cead586536eea9adc9c6b55d62219d0d8c39`。本机 Debug APK SHA-256：`40dbccd037e89eba8da33043678629df8055dc379021b6dba5b85a1855618597`；Debug 测试证书与正式版不同。本机构建的 Release APK 未签名。
 - 同机 Release socketpair TUN，2 workers、64 MiB，每次校验接收全部内容均为预设字节，三轮 **5373.6 / 5573.0 / 5274.4 Mbps**。这是本地环回协议栈与 CPU 指示，和 Android/ISP/公网速度无直接推断关系。
 
 # main（0.3.21 之后，VPN 限速与 Root 数据面修复）验证记录

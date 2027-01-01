@@ -1,6 +1,6 @@
 # 开发状态 · Working state
 
-- 0.4.0 发布中：服务端、核心与 Root bridge 的独立 DNS 余量及热重载复用；VPN TUN 分协议有界调度/背压；Root bpf2socks 有界 UDP 桥接和只含聚合计数的健康 IPC；Android 连接质量诊断。TCP/UDP 满载 DNS、重载与名额释放测试三轮通过；完整 `scripts/verify.sh`、Rust strict Clippy 与全 Rust 测试通过；ARM64 交叉构建、Debug/Release 打包及 APK 内嵌二进制、签名/16 KiB 对齐校验通过；Android 单测强制重跑通过。Release APK 正式签名与 CI 发布由 `v0.4.0` 标签工作流完成。本机 socketpair 数据不得外推到 Android/公网。
+- 0.4.0：已发布。服务端、核心与 Root bridge 的独立 DNS 余量及热重载复用；VPN TUN 分协议有界调度/背压；Root bpf2socks 有界 UDP 桥接和只含聚合计数的健康 IPC；Android 连接质量诊断。TCP/UDP 满载 DNS、重载与名额释放测试三轮通过；完整 `scripts/verify.sh`、Rust strict Clippy 与全 Rust 测试通过；ARM64 交叉构建、Android 单测、正式签名和 Release 资产校验全部通过。本机 socketpair 数据不得外推到 Android/公网。
 - 0.3.30：IPv6 helper listener option denied/unsupported 显示专用 guard_ipv6，避免在仍存在 IPv6 网络但透明 socket 权限缺失时无声降级；Android stage whitelist 同步覆盖。
 - 0.3.29 准备中：IPv4-only fallback 仅在 IPv6 family 不存在时触发；IPv6 socket option 权限/协议错误显式报错，避免活跃 IPv6 network 下静默漏接管。
 - 0.3.28 准备中：IPv6 capability probe 补测 bpf2socks UDP listener 的 IPV6_TRANSPARENT / IPV6_RECVPKTINFO；仅在 helper 真正具备 listener 所需能力时启用 IPv6 bridge。
