@@ -108,6 +108,16 @@ impl Pool {
             .filter(move |p| via == "proxy" || via == p.node.name)
     }
 }
+// Auto mode may spend up to three seconds proving the QUIC path unresponsive
+// before dialing TCP. Leave room for the TCP handshake and HELLO instead of
+// letting the caller's timeout cancel the fallback mid-flight.
+fn peer_budget(node: &config::Node) -> Duration {
+    if node.transport == "auto" {
+        SETUP + Duration::from_secs(3)
+    } else {
+        SETUP
+    }
+}
 #[async_trait::async_trait]
 impl DnsRelay for Pool {
     async fn exchange(&self, via: &str, wire: &[u8]) -> Result<Vec<u8>> {
@@ -117,7 +127,7 @@ impl DnsRelay for Pool {
             return timeout(SETUP, chain.dns(wire)).await?;
         }
         for n in self.candidates(via) {
-            if let Ok(Ok(res)) = timeout(SETUP, n.dns(wire, 0)).await {
+            if let Ok(Ok(res)) = timeout(peer_budget(&n.node), n.dns(wire, 0)).await {
                 return Ok(res);
             }
         }
@@ -131,7 +141,7 @@ impl DnsRelay for Pool {
             return Ok(Box::new(timeout(SETUP, chain.tcp(target)).await??));
         }
         for n in self.candidates(via) {
-            if let Ok(Ok(stream)) = timeout(SETUP, n.tcp(target.clone(), 0)).await {
+            if let Ok(Ok(stream)) = timeout(peer_budget(&n.node), n.tcp(target.clone(), 0)).await {
                 return Ok(Box::new(stream));
             }
         }
@@ -364,7 +374,7 @@ impl App {
         // refused this destination, timed out or never answered.
         let mut last = None;
         for p in self.pool.candidates(&via) {
-            match timeout(SETUP, p.tcp(t.clone(), 0)).await {
+            match timeout(peer_budget(&p.node), p.tcp(t.clone(), 0)).await {
                 Ok(Ok(stream)) => {
                     live.peer(&p.node.name);
                     return Ok((stream, live));
@@ -392,7 +402,7 @@ impl App {
         }
         let mut last = None;
         for p in self.pool.candidates(&via) {
-            match timeout(SETUP, p.udp(t.clone(), 0)).await {
+            match timeout(peer_budget(&p.node), p.udp(t.clone(), 0)).await {
                 Ok(Ok(sock)) => {
                     live.peer(&p.node.name);
                     return Ok((sock, live));

@@ -1,6 +1,16 @@
+# 0.4.4 验证记录
+
+- H3 回退端到端（UDP 中继在指定包数后丢包、TCP 同端口转发到真实 HTTPS V2 服务）：0.4.3 基线 `tests/web_h3_blackhole.py` 冷启动首流在 10 秒失败；0.4.4 冷启动 `/session` 阶段黑洞 4.1 秒内经 H2 成功，已建立 H3 会话后全部 UDP 丢弃时首个流 9.0 秒分类并退休 H3，下一流 0.15 秒经 H2 成功。
+- QUIC HELLO 黑洞：0.4.3 基线 probe 10 秒超时且没有 TCP 连接；0.4.4 3 次重复均 3.1 秒回退 TCP 成功（中继计数允许 4 个客户端 UDP 包后丢弃，TCP 接受 1 条）。
+- C DNS 回包重试：注入连续两次 `EAGAIN`，旧补丁返回 -1 丢包，新补丁最多 4 次短 poll 重试后回包送达（connected/unconnected 均通过）；IPv6 回环 token 实 socket 测试仍通过。桥接 `build-bridge.sh` 以 NDK shim 完整 `-Wall -Wextra -Werror` 重编译通过。
+- Root DNS 预算：`root_dns_waits_for_configured_timeout_past_ten_seconds`（10.5 秒后回包）ignored 专项运行通过；默认 `cargo test`、strict Clippy、`scripts/verify.sh` 退出码 0。
+- 更正 0.4.3 的 C DNS 说明：固定上游 connected 分支本来已使用 listener + `IP_PKTINFO`，真实问题是 unconnected raw 源地址伪造；0.4.3 shell 测试的 `CONN=` 被 `getenv()` 视为非空，误把 connected 路径计为失败。
+- Android：AArch64 Release core 交叉构建，Gradle `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` 成功；`verify-apk.sh` 确认核心与本轮产物逐字节一致、桥接库为含重试补丁的 AArch64 16 KiB 对齐产物、无 WX LOAD。本机核心 SHA-256 `1b94d4d888619d7b43bd7ac13a3043050b0208743573b6ee385ad0c78ff97d8c`，Debug APK SHA-256 `7f564c214891b0c7be000ea1999ed74511e12299281466119a4ca8484597faf7`。
+- 限制：仍无 Android 真机内核 eBPF/KernelSU 环境，Root 真机需安装 0.4.4 复测；本轮所有回退/超时数据均来自本机回环真实进程与 socket。
+
 # 0.4.3 验证记录
 
-- C 桥接对照实验（编译上游 `core/flow_metadata.h` 与 `dns/relay.c` 在真实 Linux UDP socket 上测试）：原版 connected UDP DNS 回包因 `fd=-1` 全部超时丢失，非 connected UDP 回包发回环客户端也因伪造源被丢弃；补丁后两者均送达且源为 `token_addr:bridgePort`。`build-bridge.sh` 已本地从固定 commit `e95363c` 完整编译链接通过（`-Wall -Wextra -Werror`），更新后的 `libbpf2socks.so` 与源码包已生成。
+- C 桥接对照实验（编译上游 `core/flow_metadata.h` 与 `dns/relay.c` 在真实 Linux UDP socket 上测试；0.4.4 更正）：上游 `e95363c` connected 分支实际走 listener+`IP_PKTINFO`，可通过；非 connected 分支走 raw 伪造源地址路径失败。0.4.3 测试环境变量 `CONN=` 被 `getenv()` 当作非空，曾把 connected 误判为丢失。补丁统一走 listener+`IP_PKTINFO` 后两类送达且源为 `token_addr:bridgePort`；`build-bridge.sh` 本地完整 `-Wall -Wextra -Werror` 编译通过。
 - H2 拒绝帧 A/B：用未修改的 0.4.2（commit `f7803fd`）编译的二进制运行 `tests/web_refusal.py` 立即失败（`refused=0`）；0.4.3 二进制在 `h2`、`h3`、`https` 下连续 12 次不可达目标全部返回 `Refused`（`root_tcp_timeout=0`、`h3_fallbacks` 增量为 0），后续正常流量通过。h2 crate 源码与独立探针验证：`drop without shutdown` 丢 DATA 发 CANCEL，`drop with shutdown` 干净送达完整 JSON + EOF。
 - DNS 回归：生产 `dns_datagrams` 在 >1 秒空闲后同一通道继续应答，上游超时时返回带原查询 ID 的 SERVFAIL；`cargo test`、`clippy -D warnings`、完整 `scripts/verify.sh` 均退出码 0。
 - 限制：仍没有 Android 真机内核 eBPF/KernelSU 环境可直接在此执行；Root 真机行为需用户在设备安装 0.4.3 后实测。

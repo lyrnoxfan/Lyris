@@ -14,10 +14,15 @@ use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::Mutex,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 pub const EXPORT: &[u8] = b"EXPORTER-Channel-Binding";
+// Callers bound one connection setup with `SETUP`. Keep the whole web flow
+// attempt inside that budget so an H3 stream timeout can be classified and
+// the pool can switch to H2 before the caller cancels this future.
+const OPEN_BUDGET: Duration = Duration::from_secs(9);
+const H3_ESTABLISH_BUDGET: Duration = Duration::from_secs(4);
 #[derive(Debug)]
 struct HttpRefused(u16);
 impl std::fmt::Display for HttpRefused {
@@ -654,6 +659,13 @@ impl PoolState {
                     .retry_h3
                     .is_some_and(|until| until > tokio::time::Instant::now()))
     }
+    fn fallback_h3(&mut self) {
+        self.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+        self.sessions.retain(|s| matches!(s.sender, Sender::H2(_)));
+        // In-flight pre-warm handshakes were started for H3. Never let one
+        // publish an H3 session into the pool after the fallback was chosen.
+        self.expanding = tokio::task::JoinSet::new();
+    }
 }
 #[tokio::test]
 async fn cooldown_switches_https_and_h3_to_h2_until_network_change() {
@@ -672,6 +684,11 @@ async fn cooldown_switches_https_and_h3_to_h2_until_network_change() {
     pool.clear().await;
     assert!(!pool.state.lock().await.use_h2("https"));
 }
+#[test]
+fn web_open_deadline_precedes_caller_setup_timeout() {
+    assert!(OPEN_BUDGET < SETUP);
+    assert!(H3_ESTABLISH_BUDGET < OPEN_BUDGET);
+}
 impl Pool {
     pub async fn clear(&self) {
         *self.state.lock().await = PoolState::default();
@@ -681,19 +698,13 @@ impl Pool {
         settings: &lyris::fec::Settings,
         tls: Arc<rustls::ClientConfig>,
         use_h2: bool,
-    ) -> Result<(Arc<Session>, bool)> {
-        let mut fell_back = false;
+    ) -> Result<Arc<Session>> {
         let session = if use_h2 {
             h2_connect(&node.addr, &node.server_name).await?
+        } else if matches!(node.transport.as_str(), "https" | "h3") {
+            h3_connect(node, settings).await?
         } else {
-            match h3_connect(node, settings).await {
-                Ok(s) => s,
-                Err(_) if matches!(node.transport.as_str(), "https" | "h3") => {
-                    fell_back = true;
-                    h2_connect(&node.addr, &node.server_name).await?
-                }
-                Err(e) => return Err(e),
-            }
+            bail!("unsupported web transport")
         };
         let key = identity::digest(identity::decode(&node.cert)?);
         let stream = session.request("/session", Some(&key), None).await?;
@@ -711,7 +722,7 @@ impl Pool {
         // The authenticated acknowledgement is final. The peer may already
         // have closed this control stream before our TLS close_notify.
         let _ = auth.shutdown().await;
-        Ok((Arc::new(session), fell_back))
+        Ok(Arc::new(session))
     }
     fn pick(cache: &mut PoolState) -> Arc<Session> {
         let len = cache.sessions.len();
@@ -740,8 +751,9 @@ impl Pool {
             let settings = settings.clone();
             let tls = tls.clone();
             cache.expanding.spawn(async move {
-                let (session, _) =
-                    timeout(SETUP, Self::establish(&node, &settings, tls, use_h2)).await??;
+                let deadline = Instant::now() + OPEN_BUDGET;
+                let session =
+                    timeout_at(deadline, Self::establish(&node, &settings, tls, use_h2)).await??;
                 Ok(session)
             });
         }
@@ -752,27 +764,63 @@ impl Pool {
         settings: &lyris::fec::Settings,
         tls: Arc<rustls::ClientConfig>,
         scale: bool,
+        deadline: Instant,
     ) -> Result<Arc<Session>> {
         use std::sync::atomic::Ordering::Relaxed;
         let mut cache = self.state.lock().await;
+        let want_h2 = cache.use_h2(&node.transport);
         // Only this generation owns these handshakes. Clearing the pool
         // cancels unfinished jobs and drops their unpublished sessions.
         while let Some(done) = cache.expanding.try_join_next() {
             if let Ok(Ok(session)) = done {
+                if want_h2 && matches!(session.sender, Sender::H3(_)) {
+                    continue;
+                }
                 cache.sessions.push(session);
             }
         }
         cache.sessions.retain(|s| !s.keepalive.task.is_finished());
-        let want_h2 = cache.use_h2(&node.transport);
+        if want_h2 {
+            cache.sessions.retain(|s| matches!(s.sender, Sender::H2(_)));
+        }
         if cache.sessions.is_empty() {
             cache.expanding = tokio::task::JoinSet::new();
             // Serialize the first handshake. No active connection means a
             // burst of cold flows must not all bypass the pool size limit.
-            let (session, fell_back) =
-                Self::establish(node, settings, tls.clone(), want_h2).await?;
-            if fell_back {
-                cache.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
-            }
+            let session = if want_h2 {
+                timeout_at(deadline, Self::establish(node, settings, tls.clone(), true)).await??
+            } else if matches!(node.transport.as_str(), "https" | "h3") {
+                let h3_deadline = deadline.min(Instant::now() + H3_ESTABLISH_BUDGET);
+                let attempt = timeout_at(
+                    h3_deadline,
+                    Self::establish(node, settings, tls.clone(), false),
+                )
+                .await;
+                match attempt {
+                    Ok(Ok(session)) => {
+                        cache.retry_h3 = None;
+                        session
+                    }
+                    Ok(Err(err)) => {
+                        tracing::debug!(%err, "H3 session failed; retrying H2");
+                        cache.fallback_h3();
+                        timeout_at(deadline, Self::establish(node, settings, tls.clone(), true))
+                            .await??
+                    }
+                    Err(_) => {
+                        tracing::debug!("H3 session setup timed out; retrying H2");
+                        cache.fallback_h3();
+                        timeout_at(deadline, Self::establish(node, settings, tls.clone(), true))
+                            .await??
+                    }
+                }
+            } else {
+                timeout_at(
+                    deadline,
+                    Self::establish(node, settings, tls.clone(), false),
+                )
+                .await??
+            };
             let is_h2 = matches!(session.sender, Sender::H2(_));
             cache.sessions.push(session.clone());
             // Pre-warm companion connections on real traffic so multi-stream
@@ -802,7 +850,8 @@ impl Pool {
         settings: &lyris::fec::Settings,
         tls: Arc<rustls::ClientConfig>,
     ) -> Result<()> {
-        timeout(SETUP, self.session(node, settings, tls, false)).await??;
+        let deadline = Instant::now() + OPEN_BUDGET;
+        timeout(SETUP, self.session(node, settings, tls, false, deadline)).await??;
         Ok(())
     }
     pub async fn open(
@@ -817,15 +866,20 @@ impl Pool {
             Refused(u16),
             Broken(anyhow::Error),
         }
+        let deadline = Instant::now() + OPEN_BUDGET;
         for attempt in 0..2 {
             let retry = (attempt == 0).then(|| req.clone());
-            let session = timeout(SETUP, self.session(node, settings, tls.clone(), true)).await??;
+            let session = timeout_at(
+                deadline,
+                self.session(node, settings, tls.clone(), true, deadline),
+            )
+            .await??;
             // A refusal answers this one request: the destination or the peer's
             // own capacity is the problem, not the shared session. Only a
             // broken or timed-out stream may retire the session, otherwise one
             // unreachable destination forces every concurrent flow to
             // re-handshake behind the pool lock.
-            let flow = match timeout(SETUP, async {
+            let flow = match timeout_at(deadline, async {
                 let mut stream = session.request("/stream", None, Some(&req)).await?;
                 let reply: wire::Reply = wire::get(&mut stream).await?;
                 Ok::<(Stream, u16), anyhow::Error>((stream, reply.code))
@@ -860,11 +914,11 @@ impl Pool {
                         // generation and retry over a clean H2 session.
                         if attempt == 0 {
                             let mut cache = self.state.lock().await;
-                            cache.sessions.retain(|s| matches!(s.sender, Sender::H2(_)));
-                            cache.retry_h3 =
-                                Some(tokio::time::Instant::now() + Duration::from_secs(15));
+                            cache.fallback_h3();
                             drop(cache);
-                            if let Some(retry) = retry {
+                            if let Some(retry) = retry
+                                && Instant::now() < deadline
+                            {
                                 req = retry;
                                 continue;
                             }

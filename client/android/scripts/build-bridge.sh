@@ -30,11 +30,14 @@ src = p.read_text()
 start_anchor = "static int ensure_dns_raw_reply_socket(struct bpf2socks_udp_state *state, int family) {"
 end_anchor = "void bpf2socks_udp_dns_handle_upstream("
 assert src.count(start_anchor) == 1 and src.count(end_anchor) == 1, "unexpected bpf2socks dns/relay.c layout"
-replacement = r'''/* Lyris: deliver flow-metadata DNS replies from the local listener with IP_PKTINFO
- * (token source IP, bridgePort source port). The listener socket is valid and
- * loopback-local: upstream bpf2socks commit passed binding->reply_fd (-1) to
- * sendmmsg here, and raw-socket replies spoofed original_dst toward loopback
- * clients where martian/rp_filter rules can drop them. */
+replacement = r'''#include <poll.h>
+
+/* Lyris: deliver flow-metadata DNS replies from the local listener with IP_PKTINFO
+ * (token source IP, bridgePort source port). Upstream sent unconnected DNS
+ * replies through a raw socket spoofing original_dst toward loopback clients,
+ * where martian/rp_filter rules can drop them. The connected branch already
+ * used this listener path; keep both on it and retry the transient send
+ * failures that the batch helper cannot queue without a real UDP session. */
 static int send_dns_response_to_client(
     struct bpf2socks_udp_state *state,
     struct bpf2socks_bridge_worker *worker,
@@ -73,12 +76,24 @@ static int send_dns_response_to_client(
         return -1;
     }
 
-    struct bpf2socks_udp_downlink_batch batch;
-    bpf2socks_udp_downlink_batch_init(&batch);
-    if (bpf2socks_udp_downlink_batch_queue(NULL, &batch, worker, &session, &binding, message, reply_listener_fd, true) < 0) {
-        return -1;
+    for (unsigned int attempt = 0U; attempt < 4U; ++attempt) {
+        struct bpf2socks_udp_downlink_batch batch;
+        bpf2socks_udp_downlink_batch_init(&batch);
+        if (bpf2socks_udp_downlink_batch_queue(NULL, &batch, worker, &session, &binding, message, reply_listener_fd, true) < 0) {
+            return -1;
+        }
+        if (bpf2socks_udp_downlink_batch_flush(NULL, &batch, worker) == 0) return 0;
+        int saved = errno;
+        if (saved != EAGAIN && saved != EWOULDBLOCK && saved != ENOBUFS && saved != EINTR) {
+            errno = saved;
+            return -1;
+        }
+        struct pollfd pfd = {.fd = reply_listener_fd, .events = POLLOUT, .revents = 0};
+        (void)poll(&pfd, 1, 2);
+        errno = saved;
     }
-    return bpf2socks_udp_downlink_batch_flush(NULL, &batch, worker);
+    errno = EAGAIN;
+    return -1;
 }
 
 '''
@@ -87,7 +102,7 @@ p.write_text(src[:s0] + replacement + src[e0:])
 PY
 cat > LYRIS.txt <<INFO
 bpf2socks https://github.com/Asterisk4Magisk/bpf2socks commit $commit
-This separate executable is GPLv3. See LICENSE. Lyris changes: TC filter identifiers and loopback IP_PKTINFO DNS replies.
+This separate executable is GPLv3. See LICENSE. Lyris changes: TC filter identifiers and loopback IP_PKTINFO DNS replies with bounded transient-send retries.
 Build on Linux with Android NDK r29 and ANDROID_NDK_HOME set.
 make android ABI=arm64-v8a ANDROID_API=29 ANDROID_LDFLAGS=-Wl,-z,max-page-size=16384
 Output is build/android/arm64-v8a/libbpf2socks.so. Run separately as described in README.md.

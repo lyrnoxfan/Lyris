@@ -1,6 +1,14 @@
+# 0.4.4
+
+- 修复 HTTPS V2/HTTP3→HTTP2 回退与超时竞态：此前 `Pool::open` 自身的 10 秒流超时晚于调用方的 10 秒外层超时，外层取消导致超时分支永远不执行——H3 流黑洞时不退役会话、不设置 `retry_h3`，每个流都重复卡死；H3 握手成功但 `/session` 或设备 TLS 认证失败时直接报错、完全不回退 H2；后台上一次预热握手也可能在冷却期重新塞入 H3 会话。现在整次 Web 流尝试使用 9 秒内部截止（H3 建连+认证最多 4 秒），失败立即写入 `retry_h3`（15 秒）并取消在途预热、过滤完成结果；冷启动 H3 会话失败回退 H2，流超时优先于外层预算分类。新增 `tests/web_h3_blackhole.py`：H3 会话黑洞 4.1 秒内经 H2 成功，已建立 H3 流黑洞在 9 秒被分类并退休、下一流 0.15 秒经 H2 成功；0.4.3 基线首流 10 秒失败且流黑洞后第二流仍失败。
+- 修复 `auto` 模式 QUIC 握手成功后 HELLO 黑洞：此前 HELLO 无超时，外层 10 秒超时直接取消 `Peer::connect`，既不设置 15 秒 `retry_after` 也不回退 TCP，后续每流重复卡同一条黑洞 QUIC 路径。现在 HELLO 有 3 秒独立超时，超时后记录 QUIC 冷却并返回可识别的 `TimedOut`，由 `auto` 回退 TCP；auto 节点单次外层预算放宽到 13 秒给回退留出余量。新增 `tests/quic_hello_stall.py`（UDP 中继放行握手后丢 HELLO，TCP 正常转发）：0.4.3 基线 10 秒超时失败，0.4.4 3.1 秒回退 TCP 成功，重复三次一致。
+- Root DNS 单次查询等待上限从 10 秒提高到 20 秒，与默认 15 秒隧道 DNS 上游预算及其它 DNS 入口一致，避免慢上游本可在 10–15 秒内成功却被提前 SERVFAIL；新增 10.5 秒延迟响应回归（默认忽略，按需运行）。
+- 桥接 C 补丁的 DNS 回包在 `EAGAIN`/`EWOULDBLOCK`/`ENOBUFS`/`EINTR` 时不再一次性丢弃：`state=NULL` 的 batch flush 无法进入普通 UDP 重试队列，现对本地监听 socket 做最多 4 次短 `poll(POLLOUT, 2ms)` 重试。注入两次 `EAGAIN` 的测试下，0.4.3 补丁返回 -1，0.4.4 重试后回包送达。
+- 更正 0.4.3 的说明：固定上游 `e95363c` 的 connected UDP DNS 分支本来就走 listener + `IP_PKTINFO`，真实 socket 测试可通过；真正的问题是 unconnected UDP DNS 的 raw socket 伪造源地址路径。0.4.3 的 shell 测试把 `CONN=` 传入 `getenv()` 后仍视为非空，导致把 connected 路径也误判为丢失。补丁统一两类都走 listener + `IP_PKTINFO` 仍然必要，但不存在“connected 固定传 fd=-1”的上游缺陷。
+
 # 0.4.3
 
-- 修复 Root 下 DNS 回包被桥接进程丢弃的核心原因（上游 `bpf2socks` C 代码缺陷，`build-bridge.sh` 源码补丁并在 CI 重新编译 `libbpf2socks.so`）：上游 `bridge/udp/dns/relay.c` 的 connected UDP DNS 回包分支把 `-1` 当作 socket fd 传给 `sendmmsg`（`EBADF`），导致 connected UDP DNS 回包全部丢失；非 connected UDP DNS 走 `IP_HDRINCL` raw socket 伪造公网 DNS 源 IP 发往本机回环客户端，易被 `rp_filter`/martian 规则丢弃。补丁统一从本地监听 socket 以 `IP_PKTINFO`（token 源 IP、`bridgePort` 源端口）回包。实测同一真实 socket 测试下原版两类回包均超时丢失、补丁后均送达。
+- 修复 Root 下非 connected UDP DNS 回包：上游 `bridge/udp/dns/relay.c` 的该分支使用 `IP_HDRINCL` raw socket 伪造公网 DNS 源 IP 发往本机回环客户端，易被 `rp_filter`/martian 规则丢弃；connected 分支上游本来已使用 listener + `IP_PKTINFO`。`build-bridge.sh` 源码补丁将两类统一为从本地监听 socket 以 `IP_PKTINFO`（token 源 IP、`bridgePort` 源端口）回包。真实 socket 测试确认 unconnected 原版失败、补丁后发送成功。
 - 修复 HTTPS V2 拒绝应答被 H2 丢弃引发整会话重连风暴：服务端在配额满（`code: 2`）、目标连接失败或超时（`code: 3`）发送 `Reply` 后未 `shutdown` 就 drop 流，h2 会发出 `RST_STREAM(CANCEL)` 并清空排队的 DATA（h2 驱动未 flush，`H2Body::poll_flush` 为空实现），客户端收不到拒绝帧而当成传输损坏剔除共享会话（H3 还整体切到 H2）。现在所有拒绝路径（含目标解析/连接失败与超时）都发送对应 code 并干净关闭写半流；`Pool::open` 对逐流拒绝（`Refused`）与 HTTP 503 不淘汰健康会话，H2 会话仅在驱动任务已结束时才从池中移除。A/B 对照：0.4.2 二进制 12 次拒绝收到 0 次拒绝应答；0.4.3 在 `h2`/`h3`/`https` 下均精确返回 12 次 `Refused` 且 `h3_fallbacks` 为 0。
 - Root DNS 通道稳定性：核心 `dns_datagrams` 空闲超时由 1 秒改为与桥接一致的 120 秒（消除 C 端永久 DNS 通道与核心短命 Unix 流的重建竞态），上游超时时回 SERVFAIL 而非静默丢弃；桥接 DNS 上游断开后自动重连一次并补发当前查询（有界重开次数防风暴）。
 - 状态接口、诊断页与导出报告新增 `h3_fallbacks`（HTTP/3 回退 HTTP/2 次数），`scripts/verify.sh` 新增 `tests/web_refusal.py` 端到端回归。

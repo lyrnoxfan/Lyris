@@ -999,30 +999,49 @@ impl Peer {
         .await?;
         if let Some((conn, ep)) = established {
             let mux = Mux::new(conn, self.settings.clone(), self.stats.clone(), Some(ep));
-            let mut h = mux.stream().await?;
             // Stream zero is always HELLO. After 1-RTT TLS authentication,
             // enqueue the first operation on stream four before waiting for
             // HELLO. The server validates HELLO before accepting stream four.
             // No application bytes or 0-RTT credentials are sent here.
-            wire::send(
-                &mut h,
-                &Request::Hello {
-                    version: 1,
-                    datagram: true,
-                },
-            )
-            .await?;
-            let pending = if let Some(req) = request {
-                let mut first = mux.stream().await?;
-                wire::send(&mut first, req).await?;
-                Some(first)
-            } else {
-                None
+            let hello = timeout(Duration::from_secs(3), async {
+                let mut h = mux.stream().await?;
+                wire::send(
+                    &mut h,
+                    &Request::Hello {
+                        version: 1,
+                        datagram: true,
+                    },
+                )
+                .await?;
+                let pending = if let Some(req) = request {
+                    let mut first = mux.stream().await?;
+                    wire::send(&mut first, req).await?;
+                    Some(first)
+                } else {
+                    None
+                };
+                ensure!(
+                    wire::reply(&mut h).await?.datagram,
+                    "missing datagram support"
+                );
+                Ok::<_, anyhow::Error>(pending)
+            })
+            .await;
+            let pending = match hello {
+                Ok(Ok(pending)) => pending,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    if self.node.transport == "auto" {
+                        *self.retry_after.lock().unwrap() =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(15));
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "QUIC HELLO timed out",
+                    )
+                    .into());
+                }
             };
-            ensure!(
-                wire::reply(&mut h).await?.datagram,
-                "missing datagram support"
-            );
             self.stats
                 .rtt_ms
                 .store(mux.conn.rtt().as_millis() as u64, Relaxed);

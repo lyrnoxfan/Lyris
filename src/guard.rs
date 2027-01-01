@@ -310,7 +310,10 @@ async fn dns_datagrams(
                 // bpf2socks reuses its DNS UDP channel across idle periods.
                 // Answer SERVFAIL on timeout instead of dropping silently.
                 pending.push(async move {
-                    Ok::<Vec<u8>, anyhow::Error>(match timeout(SETUP, dns.query_udp(&q)).await {
+                    // Match the tunnel DNS budget and the other DNS entry points:
+                    // the configured upstream timeout can be 15s, so a 10s cap
+                    // here aborted queries that could still succeed.
+                    Ok::<Vec<u8>, anyhow::Error>(match timeout(SETUP * 2, dns.query_udp(&q)).await {
                         Ok(Ok(answer)) => answer,
                         _ => dns_servfail(&q),
                     })
@@ -363,6 +366,43 @@ async fn slow_dns_does_not_block_next_question() -> Result<()> {
     result??;
     assert_eq!(stats.root_dns_queries.load(Relaxed), 2);
     assert_eq!(stats.root_dns_failures.load(Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "waits 10.5s to cover the old ten-second Root DNS cap"]
+async fn root_dns_waits_for_configured_timeout_past_ten_seconds() -> Result<()> {
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let config = serde_json::json!({
+        "servers":[{"tag":"local","address":format!("udp://{}",upstream.local_addr()?)}],
+        "timeout_ms": 15000,
+    });
+    let dns = lyris::dns::Dns::new(serde_json::from_value(config)?)?;
+    let (mut client, guard) = UnixStream::pair()?;
+    let stats = crate::stats::Stats::new();
+    let task = tokio::spawn(async move { dns_datagrams(guard, &dns, &stats).await });
+    let req =
+        b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04slow\x04test\x00\x00\x01\x00\x01";
+    let check = async {
+        wire::write(&mut client, req).await?;
+        let mut packet = [0u8; 512];
+        let (n, src) = timeout(Duration::from_secs(2), upstream.recv_from(&mut packet)).await??;
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        packet[2] |= 0x80;
+        packet[3] = 0;
+        upstream.send_to(&packet[..n], src).await?;
+        let answer = timeout(Duration::from_secs(3), wire::read(&mut client, 4096)).await??;
+        assert_eq!(&answer[..2], &[0, 1]);
+        assert_eq!(
+            answer[3] & 15,
+            0,
+            "slow valid answer must not become SERVFAIL"
+        );
+        Ok::<(), anyhow::Error>(())
+    };
+    let result = timeout(Duration::from_secs(15), check).await;
+    task.abort();
+    result??;
     Ok(())
 }
 
