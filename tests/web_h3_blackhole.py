@@ -8,10 +8,10 @@ normally to the same server port. Two cases are covered:
 """
 import json
 import os
+import select
 import socket
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -39,7 +39,6 @@ class Relay:
         stack.callback(self.tcp.close)
         self.stop = threading.Event()
         stack.callback(self.stop.set)
-        self.peer = None
         self.c2s = 0
         self.s2c = 0
         self.tcp_accepts = 0
@@ -47,25 +46,32 @@ class Relay:
         threading.Thread(target=self._tcp, daemon=True).start()
 
     def _udp(self):
-        self.udp.settimeout(0.1)
-        while not self.stop.is_set():
-            try:
-                data, peer = self.udp.recvfrom(65535)
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            if self.drop_udp:
-                continue
-            if peer == self.target:
-                if self.peer and self.s2c < self.allow_s2c:
-                    self.s2c += 1
-                    self.udp.sendto(data, self.peer)
-            else:
-                self.peer = peer
-                if self.c2s < self.allow_c2s:
-                    self.c2s += 1
-                    self.udp.sendto(data, self.target)
+        # A pre-warmed QUIC connection can send while the first flow is
+        # waiting for its echo. Preserve each client's return path.
+        routes = {}
+        clients = {}
+        with ExitStack() as stack:
+            while not self.stop.is_set():
+                try:
+                    ready, _, _ = select.select([self.udp, *clients], [], [], 0.1)
+                    for src in ready:
+                        data, peer = src.recvfrom(65535)
+                        if self.drop_udp:
+                            continue
+                        if src is self.udp and self.c2s < self.allow_c2s:
+                            if peer not in routes:
+                                upstream = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                                upstream.connect(self.target)
+                                routes[peer] = upstream
+                                clients[upstream] = peer
+                            self.c2s += 1
+                            routes[peer].send(data)
+                        elif src is not self.udp and self.s2c < self.allow_s2c:
+                            self.s2c += 1
+                            self.udp.sendto(data, clients[src])
+                except (OSError, ValueError):
+                    if not self.stop.is_set():
+                        raise
 
     def _tcp(self):
         self.tcp.settimeout(0.1)
@@ -176,13 +182,19 @@ def run(tmp, stack):
     relay = Relay(stack, sp)
     guard = make_client(tmp / "stream", relay)
     status, data, _ = root_tcp(guard)
-    assert status == "ok" and data == b"hello" and relay.tcp_accepts == 0
+    assert status == "ok" and data == b"hello" and relay.tcp_accepts == 0, (status, data, relay.tcp_accepts)
     relay.drop_udp = True
     started = time.monotonic()
     status, _, _ = root_tcp(guard)
     elapsed = time.monotonic() - started
     assert status in ("ConnectionResetError", "EOFError", "BrokenPipeError"), status
     assert 8.5 < elapsed < 10.5, f"H3 stream timeout classification took {elapsed:.2f}s"
+    with socket.socket(socket.AF_UNIX) as control:
+        control.settimeout(3)
+        control.connect(str(guard.with_name("control.sock")))
+        control.sendall(b"summary\n")
+        summary = json.loads(control.makefile("rb").readline())
+        assert summary["root_tcp_timeout"] == 1 and summary["root_tcp_refused"] == 0
     started = time.monotonic()
     status, data, _ = root_tcp(guard)
     elapsed2 = time.monotonic() - started

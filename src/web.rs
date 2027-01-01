@@ -898,7 +898,9 @@ impl Pool {
                     Flow::Refused(503)
                 }
                 Ok(Err(err)) => Flow::Broken(err),
-                Err(_) => Flow::Broken(anyhow::anyhow!("HTTPS flow setup timed out")),
+                Err(err) => {
+                    Flow::Broken(anyhow::Error::new(err).context("HTTPS flow setup timed out"))
+                }
             };
             match flow {
                 Flow::Opened(stream) => return Ok((stream, attempt > 0)),

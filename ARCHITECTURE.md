@@ -47,7 +47,9 @@ flowchart LR
 
 1. 客户端创建私有 Unix 套接字。Root 守护进程检查 UID、对端凭据和隧道接口冲突，选择空闲路由标记并写入 IPv6 token 策略路由，随后启动独立的 bpf2socks 子进程。Root 模式只保留 bpf2socks，不支持 TPROXY、Root TUN 或网络共享。
 2. 只在 Root 拥有的目录写入类型化计划。Android 用 `/data/adb/lyris`，Linux 用 `/run/lyris`。每次会话有随机链名与代号，先落盘再启动监护。只在所有地址族完成 PREROUTING 和策略路由后，为本地 OUTPUT 挂接规则。Root 与应用 UID、回环和部分特殊地址绕开接管。热点转发不在范围内。
-3. bpf2socks 通过 cgroup/socket eBPF 在回环 token 地址上保留原目的和内核 UID，桥接进程以 PROXY v2 + TLV `0xe0` 认证并交给核心。核心的 `guard.sock` 协议仍只接受 kind 1（健康通道）和 kind 2（原目的、UID 与数据流）；53 端口进入 DNS。UID 来自 eBPF，不扫描 `/proc`。内核不支持 cgroup/BPF 时启动失败并回滚，不切换其他实现。
+3. bpf2socks 通过 cgroup/socket eBPF 在回环 token 地址上保留原目的和内核 UID，桥接进程以 PROXY v2 + TLV `0xe0` 认证并交给核心。`guard.sock` 接受 kind 1（旧健康通道）、2（原目的、UID 与数据流）和 5（扩展健康通道）。53 端口进入 DNS。UID 来自 eBPF，不扫描 `/proc`。内核不支持 cgroup/BPF 时启动失败并回滚，不切换其他实现。
+   - 扩展健康通道的就绪字节为 3，网络变更为 4。0.4.5 的报告为 34 字节，依次为事件 7、IPv6 标志、四个大端 `u64`（队列丢包、流拒绝、自环拦截、UDP DNS 回包发送）。核心仍接受缺少最后一项的 26 字节事件 6。请一起升级本机守护与核心。远程协议不变。
+   - 核心按会话累计 `root_dns_sent` 增量，桥接有变更时每秒最多上报一次。旧守护或首次上报前读数可能为零，断开前未上报部分可能漏计。此计数只确认内核接受了发往本机 C 中继的完整数据报，应用收包仍需另行验证。
 4. 正常停止、控制连接断开或安装失败触发精确回退。监护进程通过管道 EOF 识别主进程退出，使用锁和代号核对残留计划。清理失败时保留记录。紧急恢复参见 [Android 指南](client/android/README.md)。守护与监护同时被系统终止时，可能仍需手动恢复。不会改写 SELinux，也不会清空系统防火墙。
 
 ## English implementation notes

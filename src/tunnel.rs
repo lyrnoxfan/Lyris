@@ -208,6 +208,72 @@ fn node_endpoints_never_use_the_synthetic_pool() {
     assert!(real_endpoints(Vec::new(), 443).is_err());
 }
 
+// Only socket setup may race. Never duplicate an application write, UDP
+// payload or authentication, and check every batch before dialing any of it.
+pub(crate) async fn dial_target<T, F: Future<Output = Result<T>>>(
+    dns: &lyris::dns::Dns,
+    target: &Target,
+    allowed: impl Fn(std::net::IpAddr) -> bool,
+    open: impl Fn(Vec<SocketAddr>) -> F,
+) -> Result<T> {
+    let (ips, pending) = match target.host.parse() {
+        Ok(ip) => (vec![ip], None),
+        Err(_) => dns.resolve_for_dial(&target.host).await?,
+    };
+    dial_families(ips, pending, target.port, allowed, open).await
+}
+
+async fn dial_families<T, F: Future<Output = Result<T>>>(
+    ips: Vec<std::net::IpAddr>,
+    pending: Option<lyris::dns::PendingFamily<'_>>,
+    port: u16,
+    allowed: impl Fn(std::net::IpAddr) -> bool,
+    open: impl Fn(Vec<SocketAddr>) -> F,
+) -> Result<T> {
+    let addresses = |ips: Vec<_>, limit| -> Result<Vec<_>> {
+        ensure!(
+            !ips.is_empty() && ips.iter().copied().all(&allowed),
+            "restricted destination"
+        );
+        Ok(ips
+            .into_iter()
+            .take(limit)
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
+    };
+    let Some(mut pending) = pending else {
+        return open(addresses(ips, 8)?).await;
+    };
+    let mut first = addresses(ips, 8)?;
+    let spare = (first.len() == 8).then(|| first.pop().unwrap());
+    let remaining = 8 - first.len();
+    let primary = open(first);
+    tokio::pin!(primary);
+    let late_addresses = |late: Result<Vec<_>>| match late {
+        Ok(ips) => addresses(ips, remaining).map(Some),
+        Err(_) => Ok(spare.map(|addr| vec![addr])),
+    };
+    tokio::select! {
+        biased;
+        result = &mut primary => match result {
+            Ok(socket) => Ok(socket),
+            Err(err) => match late_addresses(pending.await)? {
+                Some(addrs) => open(addrs).await,
+                None => Err(err),
+            },
+        },
+        late = &mut pending => {
+            let Some(addrs) = late_addresses(late)? else { return primary.await };
+            let fallback = open(addrs);
+            tokio::pin!(fallback);
+            tokio::select! {
+                result = &mut primary => match result { Ok(socket) => Ok(socket), Err(_) => fallback.await },
+                result = &mut fallback => match result { Ok(socket) => Ok(socket), Err(_) => primary.await },
+            }
+        }
+    }
+}
+
 // Race only TCP handshakes, never authentication or application bytes.
 // The caller has already applied address policy and owns the overall timeout.
 pub(crate) async fn connect_tcp(addrs: &[SocketAddr]) -> Result<TcpStream> {
@@ -300,6 +366,63 @@ async fn quic_skips_a_stall_but_stops_on_authentication_failure() -> Result<()> 
         .await
         .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_family_respects_policy_budget_and_first_success() -> Result<()> {
+    let first: std::net::IpAddr = "2001:db8::1".parse()?;
+    let late: std::net::IpAddr = "192.0.2.1".parse()?;
+    let attempts = std::cell::Cell::new(0);
+    let stalled = |addrs: Vec<SocketAddr>| {
+        attempts.set(attempts.get() + addrs.len());
+        async move {
+            if addrs[0].ip() == first {
+                std::future::pending::<()>().await;
+            }
+            Ok(addrs[0].ip())
+        }
+    };
+    let race = dial_families(
+        vec![first; 12],
+        Some(Box::pin(async { Ok(vec![late; 4]) })),
+        443,
+        |_| true,
+        stalled,
+    );
+    assert_eq!(timeout(Duration::from_secs(1), race).await??, late);
+    assert_eq!(attempts.get(), 8);
+    let restricted = dial_families(
+        vec![first],
+        Some(Box::pin(async { Ok(vec![late]) })),
+        443,
+        |ip| ip != late,
+        stalled,
+    );
+    assert!(timeout(Duration::from_secs(1), restricted).await?.is_err());
+    assert_eq!(attempts.get(), 9);
+    let success = dial_families(
+        vec![first],
+        Some(Box::pin(std::future::pending())),
+        443,
+        |_| true,
+        |a| async move { Ok(a[0].ip()) },
+    );
+    assert_eq!(timeout(Duration::from_secs(1), success).await??, first);
+    let mut full = vec![first; 7];
+    let eighth = "2001:db8::8".parse()?;
+    full.push(eighth);
+    let recovered = dial_families(
+        full,
+        Some(Box::pin(async { anyhow::bail!("no A records") })),
+        443,
+        |_| true,
+        |batch| async move {
+            anyhow::ensure!(batch.len() == 1, "first seven failed");
+            Ok(batch[0].ip())
+        },
+    );
+    assert_eq!(recovered.await?, eighth);
     Ok(())
 }
 

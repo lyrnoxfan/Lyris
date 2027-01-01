@@ -681,6 +681,7 @@ async fn udp_loop(
                 };
                 senders.insert(key, tx);
                 let (udp, opt, token) = (udp.clone(), opt.clone(), token.clone());
+                let metrics = metrics.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
                     let run = async {
@@ -720,7 +721,11 @@ async fn udp_loop(
                                         }
                                     };
                                     reopen_streak = 0;
-                                    udp.send_to(&reply_buf[..prefix_len + n], from).await?;
+                                    let sent = udp.send_to(&reply_buf[..prefix_len + n], from).await?;
+                                    if dns && sent == prefix_len + n {
+                                        // Kernel accepted the reply for the local C relay.
+                                        metrics.sent_dns();
+                                    }
                                     last_active = tokio::time::Instant::now();
                                 }
                                 _ = sweep.tick() => if last_active.elapsed() >= IDLE { break },
@@ -875,12 +880,13 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         });
 
+        let metrics = Arc::new(Metrics::default());
         let udp_srv = tokio::spawn(udp_loop(
             Arc::new(udp_listener),
             opt.clone(),
             limit.clone(),
             token_arr.clone(),
-            Arc::new(Metrics::default()),
+            metrics.clone(),
         ));
 
         // 1) Invalid token must be rejected on TCP.
@@ -946,6 +952,7 @@ mod tests {
             assert_eq!(&reply[rlen..n], vec![i; 1100]);
         }
 
+        assert_eq!(metrics.dns_sent(), 32);
         udp_srv.abort();
         ipc_task.await??;
         let _ = fs::remove_dir_all(&dir);

@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.4.5：出口和直连保留双栈迟到的 DNS 查询。H2 Root FakeIP 回环在 0.4.4 重置，新版成功回显。修正桥接 DNS 发送计数、TCP 内层超时分类和 H3 测试中继的多连接回程。后续核查真实设备上的出口失败原因、UDP 回程与 VPN 吞吐。
 - 0.4.4：修复 H3 回退超时竞态（Pool 内部 9s 截止/4s H3 建连认证、冷启动 `/session` 失败回退 H2、回退时取消并过滤预热 H3 任务）、`auto` 模式 QUIC HELLO 3s 超时并回退 TCP、Root DNS 查询上限 10s→20s、C 桥接 DNS 瞬时发送错误重试；新增 `web_h3_blackhole.py`、`quic_hello_stall.py` 与 10.5s DNS ignored 回归。修正 0.4.3 changelog 中 connected fd=-1 的错误根因描述（真实问题是 unconnected raw 回包）。
 - 0.4.1：修复 Root 下 bpf2socks 缺 `--dns-enhancement` 导致 DNS 绕过与 FakeIP 失效；Root 默认 DNS 改用 IPv4-only，避免依赖设备 IPv6 token 路由；HTTPS V2 HTTP/3 初始 MTU 改为 1200，手动 `h3` 与 `https` 在握手或流失败时自动回退 H2 并重试当前流。真机效果待用户复测。
 - 0.4.0：已发布。服务端、核心与 Root bridge 的独立 DNS 余量及热重载复用；VPN TUN 分协议有界调度/背压；Root bpf2socks 有界 UDP 桥接和只含聚合计数的健康 IPC；Android 连接质量诊断。TCP/UDP 满载 DNS、重载与名额释放测试三轮通过；完整 `scripts/verify.sh`、Rust strict Clippy 与全 Rust 测试通过；ARM64 交叉构建、Android 单测、正式签名和 Release 资产校验全部通过。本机 socketpair 数据不得外推到 Android/公网。

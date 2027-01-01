@@ -53,6 +53,7 @@ pub struct BridgeStatus {
     pub queue_drops: u64,
     pub flow_refusals: u64,
     pub loop_rejections: u64,
+    pub dns_sent: Option<u64>,
 }
 struct Flow {
     id: u64,

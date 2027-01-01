@@ -390,29 +390,21 @@ impl Service {
             .cloned()
             .context("unauthorized")
     }
-    async fn resolve(&self, t: &Target) -> Result<Vec<SocketAddr>> {
-        let ips = if let Ok(ip) = t.host.parse() {
-            vec![ip]
-        } else {
-            self.dns.resolve(&t.host).await?
-        };
-        ensure!(
-            !ips.is_empty() && ips.iter().all(|ip| self.cfg.allow_private || public(*ip)),
-            "restricted destination"
-        );
-        Ok(ips
-            .into_iter()
-            .take(8)
-            .map(|ip| SocketAddr::new(ip, t.port))
-            .collect())
+    fn allowed(&self, ip: IpAddr) -> bool {
+        self.cfg.allow_private || public(ip)
     }
     async fn tcp(&self, t: Target, hops: u8) -> Result<Stream> {
         let t = Target::new(t.host, t.port)?;
         if let Some(n) = &self.next {
             return n.tcp(t, hops + 1).await;
         }
-        let addrs = self.resolve(&t).await?;
-        let s = crate::tunnel::connect_tcp(&addrs).await?;
+        let s = crate::tunnel::dial_target(
+            &self.dns,
+            &t,
+            |ip| self.allowed(ip),
+            |addrs| async move { crate::tunnel::connect_tcp(&addrs).await },
+        )
+        .await?;
         s.set_nodelay(true)?;
         Ok(Box::new(s))
     }
@@ -421,7 +413,13 @@ impl Service {
         if let Some(n) = &self.next {
             return n.udp(t, hops + 1).await;
         }
-        Packet::direct(&self.resolve(&t).await?).await
+        crate::tunnel::dial_target(
+            &self.dns,
+            &t,
+            |ip| self.allowed(ip),
+            |addrs| async move { Packet::direct(&addrs).await },
+        )
+        .await
     }
     async fn process(
         &self,

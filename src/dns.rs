@@ -33,6 +33,8 @@ use upstream::Endpoint;
 pub trait DnsStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> DnsStream for T {}
 pub type BoxDnsStream = Box<dyn DnsStream>;
+pub type PendingFamily<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>>;
 
 /// True for an address this process hands out as a synthetic lease. A proxy
 /// node endpoint must never resolve into this pool: in Root mode such a
@@ -745,10 +747,19 @@ impl Dns {
     }
 
     pub async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>> {
+        Ok(self.resolve_for_dial(host).await?.0)
+    }
+
+    /// Keep the slower Auto lookup alive for socket setup. Dropping the
+    /// returned future cancels it without spawning detached resolver work.
+    pub async fn resolve_for_dial(
+        &self,
+        host: &str,
+    ) -> Result<(Vec<IpAddr>, Option<PendingFamily<'_>>)> {
         let synthetic;
         let host = if let Ok(ip) = host.parse::<IpAddr>() {
             match self.reverse(ip)? {
-                None => return Ok(vec![ip]),
+                None => return Ok((vec![ip], None)),
                 Some(name) => {
                     synthetic = name;
                     &synthetic
@@ -762,15 +773,22 @@ impl Dns {
         let ipv4 = self.family(name.clone(), RecordType::A);
         let ipv6 = self.family(name, RecordType::AAAA);
         let (first, second) = match self.config.strategy {
-            Strategy::Ipv4Only => return ipv4.await,
-            Strategy::Ipv6Only => return ipv6.await,
+            Strategy::Ipv4Only => return Ok((ipv4.await?, None)),
+            Strategy::Ipv6Only => return Ok((ipv6.await?, None)),
             Strategy::Ipv4First => tokio::join!(ipv4, ipv6),
             Strategy::Ipv6First => tokio::join!(ipv6, ipv4),
             Strategy::Auto => {
-                tokio::pin!(ipv4, ipv6);
-                tokio::select! {
-                    result=&mut ipv4=>if result.is_ok(){(result,timeout(Duration::from_millis(75),ipv6).await.unwrap_or_else(|e|Err(e.into())))}else{return ipv6.await},
-                    result=&mut ipv6=>if result.is_ok(){(result,timeout(Duration::from_millis(75),ipv4).await.unwrap_or_else(|e|Err(e.into())))}else{return ipv4.await},
+                let (mut ipv4, mut ipv6) = (Box::pin(ipv4), Box::pin(ipv6));
+                let (first, mut other) = tokio::select! {
+                    result = &mut ipv4 => (result, ipv6),
+                    result = &mut ipv6 => (result, ipv4),
+                };
+                let Ok(ips) = first else {
+                    return Ok((other.await?, None));
+                };
+                match timeout(Duration::from_millis(75), &mut other).await {
+                    Ok(second) => (Ok(ips), second),
+                    Err(_) => return Ok((ips, Some(other))),
                 }
             }
         };
@@ -788,7 +806,7 @@ impl Dns {
         }
         ips.extend(rest);
         ensure!(!ips.is_empty(), "no available DNS addresses");
-        Ok(ips)
+        Ok((ips, None))
     }
 }
 

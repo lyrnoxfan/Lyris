@@ -339,24 +339,16 @@ impl App {
         );
         Ok((t, out, live))
     }
-    async fn direct(&self, t: &Target) -> Result<Vec<SocketAddr>> {
-        let ips = if let Ok(ip) = t.host.parse() {
-            vec![ip]
-        } else {
-            self.dns.resolve(&t.host).await?
-        };
-        ensure!(!ips.is_empty(), "no address");
-        Ok(ips
-            .into_iter()
-            .take(8)
-            .map(|ip| SocketAddr::new(ip, t.port))
-            .collect())
-    }
     pub async fn tcp(&self, t: Target, inbound: &str, uid: Option<u32>) -> Result<(Stream, Live)> {
         let (t, via, live) = self.route(t, "tcp", inbound, uid)?;
         if via == "direct" {
-            let addrs = self.direct(&t).await?;
-            let sock = crate::tunnel::connect_tcp(&addrs).await?;
+            let sock = crate::tunnel::dial_target(
+                &self.dns,
+                &t,
+                |_| true,
+                |addrs| async move { crate::tunnel::connect_tcp(&addrs).await },
+            )
+            .await?;
             sock.set_nodelay(true)?;
             return Ok((Box::new(sock), live));
         }
@@ -380,7 +372,7 @@ impl App {
                     return Ok((stream, live));
                 }
                 Ok(Err(err)) => last = Some(err),
-                Err(_) => last = Some(anyhow::anyhow!("TCP setup timed out")),
+                Err(err) => last = Some(anyhow::Error::new(err).context("TCP setup timed out")),
             }
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("no TCP route")))
@@ -388,7 +380,14 @@ impl App {
     pub async fn udp(&self, t: Target, inbound: &str, uid: Option<u32>) -> Result<(Packet, Live)> {
         let (t, via, live) = self.route(t, "udp", inbound, uid)?;
         if via == "direct" {
-            return Ok((Packet::direct(&self.direct(&t).await?).await?, live));
+            let packet = crate::tunnel::dial_target(
+                &self.dns,
+                &t,
+                |_| true,
+                |addrs| async move { Packet::direct(&addrs).await },
+            )
+            .await?;
+            return Ok((packet, live));
         }
         if let Some(up) = self.cfg.upstreams.get(&via) {
             return Ok((inbound::upstream_udp(up, &t).await?, live));
@@ -408,7 +407,7 @@ impl App {
                     return Ok((sock, live));
                 }
                 Ok(Err(err)) => last = Some(err),
-                Err(_) => last = Some(anyhow::anyhow!("UDP setup timed out")),
+                Err(err) => last = Some(anyhow::Error::new(err).context("UDP setup timed out")),
             }
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("no UDP route")))

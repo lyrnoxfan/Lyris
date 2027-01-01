@@ -158,6 +158,43 @@ pub async fn serve(path: &str, state: State) -> Result<()> {
     }
 }
 
+fn tcp_failure(stats: &crate::stats::Stats, err: &anyhow::Error) {
+    stats.root_tcp_failures.fetch_add(1, Relaxed);
+    if err.is::<wire::Refused>() {
+        stats.root_tcp_refused.fetch_add(1, Relaxed);
+    } else if err.is::<tokio::time::error::Elapsed>()
+        || err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    {
+        stats.root_tcp_timeout.fetch_add(1, Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn root_tcp_classifies_nested_timeouts_and_peer_refusals() {
+    let stats = crate::stats::Stats::new();
+    let elapsed = timeout(Duration::ZERO, std::future::pending::<()>())
+        .await
+        .unwrap_err();
+    tcp_failure(
+        &stats,
+        &anyhow::Error::new(elapsed).context("TCP setup timed out"),
+    );
+    tcp_failure(
+        &stats,
+        &std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+    );
+    tcp_failure(&stats, &wire::Refused(3).into());
+    tcp_failure(
+        &stats,
+        &std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
+    );
+    assert_eq!(stats.root_tcp_failures.load(Relaxed), 4);
+    assert_eq!(stats.root_tcp_timeout.load(Relaxed), 2);
+    assert_eq!(stats.root_tcp_refused.load(Relaxed), 1);
+}
+
 async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: State) -> Result<()> {
     match timeout(SETUP, local.read_u8()).await?? {
         kind @ (1 | health::EXTENDED) => {
@@ -173,18 +210,27 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
             drop(app);
             let changes = tokio::sync::Notify::new();
             let incoming = async {
+                // Guard totals restart on reconnect. Keep the public counter
+                // on the same core lifetime as root_dns_queries.
+                let mut reported = 0;
                 while let Ok(event) = local.read_u8().await {
                     match event {
                         4 => {
                             state.borrow().invalidate_network();
                             changes.notify_one();
                         }
-                        health::REPORT if kind == health::EXTENDED => {
+                        health::REPORT | health::REPORT_DNS if kind == health::EXTENDED => {
                             let Ok(Ok(report)) =
-                                timeout(SETUP, health::read_report(&mut local)).await
+                                timeout(SETUP, health::read_report(&mut local, event)).await
                             else {
                                 break;
                             };
+                            if let Some(sent) = report.dns_sent
+                                && sent > reported
+                            {
+                                stats.root_dns_sent.fetch_add(sent - reported, Relaxed);
+                                reported = sent;
+                            }
                             *stats.bridge.lock().unwrap() = Some(report);
                         }
                         _ => break,
@@ -218,21 +264,10 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
         (false, 53) => app.dns_tcp(Box::new(local)).await,
         (true, 53) => dns_datagrams(local, &app.dns, &app.stats).await,
         (false, _) => {
-            let result = timeout(SETUP * 2, app.tcp(t, "tproxy", origin.uid)).await;
-            match &result {
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    app.stats.root_tcp_failures.fetch_add(1, Relaxed);
-                    if err.downcast_ref::<wire::Refused>().is_some() {
-                        app.stats.root_tcp_refused.fetch_add(1, Relaxed);
-                    }
-                }
-                Err(_) => {
-                    app.stats.root_tcp_failures.fetch_add(1, Relaxed);
-                    app.stats.root_tcp_timeout.fetch_add(1, Relaxed);
-                }
-            }
-            let (up, live) = result??;
+            let (up, live) = timeout(SETUP * 2, app.tcp(t, "tproxy", origin.uid))
+                .await
+                .unwrap_or_else(|err| Err(err.into()))
+                .inspect_err(|err| tcp_failure(&app.stats, err))?;
             app.stats.root_tcp_opened.fetch_add(1, Relaxed);
             server::transfer(Box::new(local), up, &live).await
         }
@@ -301,10 +336,6 @@ async fn dns_datagrams(
         tokio::select! {
             q = channel.recv_owned(&mut scratch, 4096), if pending.len() < 8 => {
                 let q = q?;
-                if q == [1] {
-                    stats.root_dns_sent.fetch_add(1, Relaxed);
-                    return Ok(());
-                }
                 if !(12..=4096).contains(&q.len()) { continue; }
                 stats.root_dns_queries.fetch_add(1, Relaxed);
                 // bpf2socks reuses its DNS UDP channel across idle periods.
@@ -349,6 +380,8 @@ async fn slow_dns_does_not_block_next_question() -> Result<()> {
         wire::write(&mut client, &req).await?;
         let mut packet = [0; 512];
         let (n, src) = upstream.recv_from(&mut packet).await?;
+        // Short client datagrams are neither delivery receipts nor EOF.
+        wire::write(&mut client, &[1]).await?;
         req[1] = 2;
         req[13..17].copy_from_slice(b"fast");
         wire::write(&mut client, &req).await?;
