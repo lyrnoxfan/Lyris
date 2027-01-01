@@ -134,7 +134,7 @@ internal fun report(p: Profile, state: EngineState, events: List<Event>, now: Lo
         .put("active", stat.active).put("lost_packets", stat.lost).put("recovered", stat.recovered)
         .put("rtt_ms", stat.rtt).put("rss_kib", stat.rss)
         .put("fec_sent", stat.fecSent).put("fec_skipped", stat.fecSkipped)
-        .put("quic_fallbacks", stat.quicFallbacks)
+        .put("quic_fallbacks", stat.quicFallbacks).put("h3_fallbacks", stat.h3Fallbacks)
         .put("tx_bytes", stat.tx).put("rx_bytes", stat.rx).put("cpu_ms", stat.cpuMs)
         .put("root_tcp_opened", stat.rootTcpOpened).put("root_tcp_failures", stat.rootTcpFailures)
         .put("network_resets", stat.networkResets)

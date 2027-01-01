@@ -11,8 +11,8 @@ android {
         applicationId = "org.lyris.client"
         minSdk = 29
         targetSdk = 37
-        versionCode = 36
-        versionName = "0.4.2"
+        versionCode = 37
+        versionName = "0.4.3"
         ndk { abiFilters += "arm64-v8a" }
     }
     buildTypes {

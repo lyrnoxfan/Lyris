@@ -380,7 +380,11 @@ pub(super) async fn tcp(sock: TcpStream, tls: Tls, state: State) -> Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            Some(_)=tasks.join_next()=>{},
+            Some(done)=tasks.join_next()=>{
+                if let Ok(Err(err)) = done {
+                    tracing::debug!(%err, "HTTP/2 web task ended");
+                }
+            },
             incoming=h2.accept()=>{
                 let Some((req,mut respond))=incoming.transpose()? else{break};
                 if tasks.len()>=max_tasks as usize{
@@ -428,7 +432,11 @@ pub(super) async fn quic(inc: quinn::Incoming, state: State) -> Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            Some(_)=tasks.join_next()=>{},
+            Some(done)=tasks.join_next()=>{
+                if let Ok(Err(err)) = done {
+                    tracing::debug!(%err, "HTTP/3 web task ended");
+                }
+            },
             incoming=conn.accept()=>{
                 let Some(resolver)=incoming? else{break};
                 let s=session.clone();

@@ -472,6 +472,7 @@ impl App {
             .saturating_sub(self.limit.available_permits())
             .into();
         data["flow_refusals"] = s.flow_refusals.load(Relaxed).into();
+        data["h3_fallbacks"] = s.h3_fallbacks.load(Relaxed).into();
         data["root_tcp_refused"] = s.root_tcp_refused.load(Relaxed).into();
         data["root_tcp_timeout"] = s.root_tcp_timeout.load(Relaxed).into();
         data["root_udp_opened"] = s.root_udp_opened.load(Relaxed).into();

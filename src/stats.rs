@@ -14,6 +14,7 @@ pub struct Stats {
     pub rx: AtomicU64,
     pub rtt_ms: AtomicU64,
     pub quic_fallbacks: AtomicU64,
+    pub h3_fallbacks: AtomicU64,
     pub fec_sent: AtomicU64,
     pub fec_skipped: AtomicU64,
     pub send_drops: AtomicU64,

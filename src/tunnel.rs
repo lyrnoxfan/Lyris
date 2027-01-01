@@ -1072,17 +1072,19 @@ impl Peer {
     }
     async fn open(&self, request: Option<Request>) -> Result<(Stream, Option<Arc<Mux>>)> {
         if crate::web::selected(&self.node) {
-            return Ok((
-                self.web
-                    .open(
-                        &self.node,
-                        &self.settings,
-                        self.tls.clone(),
-                        request.context("web flow")?,
-                    )
-                    .await?,
-                None,
-            ));
+            let (stream, fell_back) = self
+                .web
+                .open(
+                    &self.node,
+                    &self.settings,
+                    self.tls.clone(),
+                    request.context("web flow")?,
+                )
+                .await?;
+            if fell_back {
+                self.stats.h3_fallbacks.fetch_add(1, Relaxed);
+            }
+            return Ok((stream, None));
         }
         if self.node.transport != "tcp" {
             match self.connect(request.as_ref()).await {

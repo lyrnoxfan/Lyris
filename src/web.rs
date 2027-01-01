@@ -18,6 +18,14 @@ use tokio::{
 };
 
 pub const EXPORT: &[u8] = b"EXPORTER-Channel-Binding";
+#[derive(Debug)]
+struct HttpRefused(u16);
+impl std::fmt::Display for HttpRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP request refused ({})", self.0)
+    }
+}
+impl std::error::Error for HttpRefused {}
 // Keep the outer HTTP/3 path at the QUIC minimum. Paths that fragment or drop
 // larger UDP datagrams can complete the 1200-byte handshake and then black-hole
 // application streams at a larger initial MTU.
@@ -466,7 +474,9 @@ impl Session {
                     tx.send_data(frame, false)?;
                 }
                 let resp = resp.await?;
-                ensure!(resp.status() == 200, "HTTP request refused");
+                if resp.status() != http::StatusCode::OK {
+                    return Err(HttpRefused(resp.status().as_u16()).into());
+                }
                 Ok(h2_body_with(
                     tx,
                     resp.into_body(),
@@ -481,10 +491,10 @@ impl Session {
                 if let Some(frame) = initial {
                     stream.send_data(frame).await?;
                 }
-                ensure!(
-                    stream.recv_response().await?.status() == 200,
-                    "HTTP/3 request refused"
-                );
+                let status = stream.recv_response().await?.status();
+                if status != http::StatusCode::OK {
+                    return Err(HttpRefused(status.as_u16()).into());
+                }
                 Ok(h3_client_body(stream, guard, Some(self.keepalive.clone())))
             }
         }
@@ -801,7 +811,7 @@ impl Pool {
         settings: &lyris::fec::Settings,
         tls: Arc<rustls::ClientConfig>,
         mut req: Request,
-    ) -> Result<Stream> {
+    ) -> Result<(Stream, bool)> {
         enum Flow {
             Opened(Stream),
             Refused(u16),
@@ -824,32 +834,45 @@ impl Pool {
             {
                 Ok(Ok((stream, 0))) => Flow::Opened(stream),
                 Ok(Ok((_, code))) => Flow::Refused(code),
+                Ok(Err(err))
+                    if err
+                        .downcast_ref::<HttpRefused>()
+                        .is_some_and(|e| e.0 == 503) =>
+                {
+                    // Server-side stream capacity is full. The H2/H3 session
+                    // itself is healthy; refusing this flow must not retire it.
+                    Flow::Refused(503)
+                }
                 Ok(Err(err)) => Flow::Broken(err),
                 Err(_) => Flow::Broken(anyhow::anyhow!("HTTPS flow setup timed out")),
             };
             match flow {
-                Flow::Opened(stream) => return Ok(stream),
+                Flow::Opened(stream) => return Ok((stream, attempt > 0)),
                 Flow::Refused(code) => return Err(wire::Refused(code).into()),
                 Flow::Broken(err) => {
-                    // Stop routing new flows onto a session whose handshake or
-                    // stream stalled. Active streams hold their own
-                    // SessionKeepalive refs.
-                    let mut cache = self.state.lock().await;
-                    cache.sessions.retain(|s| !Arc::ptr_eq(s, &session));
-                    if matches!(session.sender, Sender::H3(_))
-                        && matches!(node.transport.as_str(), "https" | "h3")
-                    {
+                    // Retire a dead session. A still-running H2 driver whose
+                    // single stream failed keeps serving other flows.
+                    let alive = !session.keepalive.task.is_finished();
+                    let is_h3 = matches!(session.sender, Sender::H3(_));
+                    if is_h3 && matches!(node.transport.as_str(), "https" | "h3") {
                         // A reachable QUIC handshake can still deliver unusable
                         // DNS or application streams. Retire H3 for this
                         // generation and retry over a clean H2 session.
-                        cache.sessions.retain(|s| matches!(s.sender, Sender::H2(_)));
-                        cache.retry_h3 =
-                            Some(tokio::time::Instant::now() + Duration::from_secs(15));
-                        drop(cache);
-                        if let Some(retry) = retry {
-                            req = retry;
-                            continue;
+                        if attempt == 0 {
+                            let mut cache = self.state.lock().await;
+                            cache.sessions.retain(|s| matches!(s.sender, Sender::H2(_)));
+                            cache.retry_h3 =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(15));
+                            drop(cache);
+                            if let Some(retry) = retry {
+                                req = retry;
+                                continue;
+                            }
                         }
+                    }
+                    if !alive {
+                        let mut cache = self.state.lock().await;
+                        cache.sessions.retain(|s| !Arc::ptr_eq(s, &session));
                     }
                     return Err(err);
                 }
@@ -898,7 +921,7 @@ async fn authenticated_flow_sends_control_before_headers_and_checks_status() -> 
         .await?
         .err()
         .context("accepted refusal")?;
-    assert_eq!(err.to_string(), "HTTP request refused");
+    assert_eq!(err.downcast_ref::<HttpRefused>().map(|e| e.0), Some(403));
     assert_eq!(session.active.load(std::sync::atomic::Ordering::Relaxed), 0);
     drop(session);
     server.await??;

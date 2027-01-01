@@ -272,6 +272,20 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
     }
 }
 
+fn dns_servfail(query: &[u8]) -> Vec<u8> {
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    if let Ok(req) = Message::from_vec(query) {
+        let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+        resp.metadata.recursion_available = true;
+        resp.metadata.response_code = ResponseCode::ServFail;
+        resp.queries = req.queries;
+        if let Ok(data) = resp.to_vec() {
+            return data;
+        }
+    }
+    vec![0, 0, 0x81, 0x82, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
 // One socket can carry unrelated A, AAAA and HTTPS questions. Read frames
 // in a separate task so a completed answer never cancels a partial read.
 async fn dns_datagrams(
@@ -293,20 +307,24 @@ async fn dns_datagrams(
                 }
                 if !(12..=4096).contains(&q.len()) { continue; }
                 stats.root_dns_queries.fetch_add(1, Relaxed);
-                pending.push(async move { timeout(SETUP * 2, dns.query_udp(&q)).await });
+                // bpf2socks reuses its DNS UDP channel across idle periods.
+                // Answer SERVFAIL on timeout instead of dropping silently.
+                pending.push(async move {
+                    Ok::<Vec<u8>, anyhow::Error>(match timeout(SETUP, dns.query_udp(&q)).await {
+                        Ok(Ok(answer)) => answer,
+                        _ => dns_servfail(&q),
+                    })
+                });
             }
             Some(result) = pending.next(), if !pending.is_empty() => {
-                if let Ok(Ok(answer)) = result {
-                    // Count resolver errors, but NXDOMAIN is a valid negative reply.
+                if let Ok(answer) = result {
                     if !matches!(answer[3] & 15, 0 | 3) {
                         stats.root_dns_failures.fetch_add(1, Relaxed);
                     }
                     channel.send(&answer).await?;
-                } else {
-                    stats.root_dns_failures.fetch_add(1, Relaxed);
                 }
             }
-            _ = tokio::time::sleep(Duration::from_secs(1)), if pending.is_empty() => return Ok(()),
+            _ = tokio::time::sleep(IDLE), if pending.is_empty() => return Ok(()),
         }
     }
 }
@@ -389,4 +407,46 @@ async fn udp_handoff_reopens_path_without_losing_first_packet() -> Result<()> {
     .await;
     task.abort();
     result?
+}
+
+#[tokio::test]
+async fn dns_channel_survives_over_one_second_idle_and_answers_servfail_on_timeout() -> Result<()> {
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let config = serde_json::json!({
+        "servers":[{"tag":"local","address":format!("udp://{}",upstream.local_addr()?)}],
+        "timeout_ms": 400,
+    });
+    let dns = lyris::dns::Dns::new(serde_json::from_value(config)?)?;
+    let (mut client, guard) = UnixStream::pair()?;
+    let stats = crate::stats::Stats::new();
+    let task = tokio::spawn({
+        let stats = stats.clone();
+        async move { dns_datagrams(guard, &dns, &stats).await }
+    });
+    let req =
+        b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04slow\x04test\x00\x00\x01\x00\x01";
+    let check = async {
+        wire::write(&mut client, req).await?;
+        let mut packet = [0u8; 512];
+        let (n, src) = timeout(Duration::from_secs(2), upstream.recv_from(&mut packet)).await??;
+        packet[2] |= 0x80;
+        packet[3] = 0;
+        upstream.send_to(&packet[..n], src).await?;
+        let first = wire::read(&mut client, 4096).await?;
+        assert_eq!(first[3] & 15, 0);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        wire::write(&mut client, req).await?;
+        let second = timeout(Duration::from_secs(3), wire::read(&mut client, 4096)).await??;
+        assert_eq!(&second[..2], &[0, 1]);
+        assert_eq!(
+            second[3] & 15,
+            2,
+            "expected SERVFAIL for timed-out upstream"
+        );
+        Ok::<(), anyhow::Error>(())
+    };
+    let result = timeout(Duration::from_secs(6), check).await;
+    task.abort();
+    result??;
+    Ok(())
 }

@@ -543,6 +543,16 @@ async fn channel(
     Ok(s)
 }
 
+async fn open_bridge_upstream(opt: &Options, dest: SocketAddr, uid: Option<u32>) -> Result<Packet> {
+    let stream: crate::wire::Stream =
+        Box::new(timeout(SETUP, channel(opt, dest, true, uid)).await??);
+    Ok(if dest.port() == 53 {
+        Packet::framed_dns(stream)
+    } else {
+        Packet::framed(stream)
+    })
+}
+
 async fn read_tcp_header(tcp: &mut TcpStream, token: &[u8]) -> Result<FlowHeader> {
     let mut head = [0u8; 16];
     tcp.read_exact(&mut head).await?;
@@ -674,12 +684,7 @@ async fn udp_loop(
                 tasks.spawn(async move {
                     let _permit = permit;
                     let run = async {
-                        let framed = Box::new(timeout(SETUP, channel(&opt, hdr.dst, true, hdr.uid)).await??);
-                        let mut upstream = if hdr.dst.port() == 53 {
-                            Packet::framed_dns(framed)
-                        } else {
-                            Packet::framed(framed)
-                        };
+                        let mut upstream = open_bridge_upstream(&opt, hdr.dst, hdr.uid).await?;
                         let mut reply_buf = vec![0u8; FLOW_META_MAX_HEADER + 65535];
                         let prefix_len = encode_udp_reply_header(
                             &mut reply_buf,
@@ -690,11 +695,31 @@ async fn udp_loop(
                         let mut last_active = tokio::time::Instant::now();
                         let mut sweep = tokio::time::interval(Duration::from_secs(10));
                         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let mut reopen_streak = 0u8;
                         loop {
                             tokio::select! {
-                                Some(bytes) = rx.recv() => { last_active = tokio::time::Instant::now(); upstream.send(&bytes).await?; },
+                                Some(bytes) = rx.recv() => {
+                                    last_active = tokio::time::Instant::now();
+                                    if let Err(err) = upstream.send(&bytes).await {
+                                        if !dns { return Err(err); }
+                                        ensure!(reopen_streak < 3, "too many DNS upstream reopens");
+                                        reopen_streak += 1;
+                                        upstream = open_bridge_upstream(&opt, hdr.dst, hdr.uid).await?;
+                                        upstream.send(&bytes).await?;
+                                    }
+                                },
                                 n = upstream.recv(&mut reply_buf[prefix_len..]) => {
-                                    let n = n?;
+                                    let n = match n {
+                                        Ok(n) => n,
+                                        Err(err) if !dns => return Err(err),
+                                        Err(_) => {
+                                            ensure!(reopen_streak < 3, "too many DNS upstream reopens");
+                                            reopen_streak += 1;
+                                            upstream = open_bridge_upstream(&opt, hdr.dst, hdr.uid).await?;
+                                            continue;
+                                        }
+                                    };
+                                    reopen_streak = 0;
                                     udp.send_to(&reply_buf[..prefix_len + n], from).await?;
                                     last_active = tokio::time::Instant::now();
                                 }

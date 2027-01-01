@@ -1,3 +1,10 @@
+# 0.4.3 验证记录
+
+- C 桥接对照实验（编译上游 `core/flow_metadata.h` 与 `dns/relay.c` 在真实 Linux UDP socket 上测试）：原版 connected UDP DNS 回包因 `fd=-1` 全部超时丢失，非 connected UDP 回包发回环客户端也因伪造源被丢弃；补丁后两者均送达且源为 `token_addr:bridgePort`。`build-bridge.sh` 已本地从固定 commit `e95363c` 完整编译链接通过（`-Wall -Wextra -Werror`），更新后的 `libbpf2socks.so` 与源码包已生成。
+- H2 拒绝帧 A/B：用未修改的 0.4.2（commit `f7803fd`）编译的二进制运行 `tests/web_refusal.py` 立即失败（`refused=0`）；0.4.3 二进制在 `h2`、`h3`、`https` 下连续 12 次不可达目标全部返回 `Refused`（`root_tcp_timeout=0`、`h3_fallbacks` 增量为 0），后续正常流量通过。h2 crate 源码与独立探针验证：`drop without shutdown` 丢 DATA 发 CANCEL，`drop with shutdown` 干净送达完整 JSON + EOF。
+- DNS 回归：生产 `dns_datagrams` 在 >1 秒空闲后同一通道继续应答，上游超时时返回带原查询 ID 的 SERVFAIL；`cargo test`、`clippy -D warnings`、完整 `scripts/verify.sh` 均退出码 0。
+- 限制：仍没有 Android 真机内核 eBPF/KernelSU 环境可直接在此执行；Root 真机行为需用户在设备安装 0.4.3 后实测。
+
 # 0.4.2 验证记录
 
 - 单元：`web::` 共享会话只在流损坏/超时时淘汰；`wire::` 拒绝应答为类型化错误；`tunnel::` 节点地址过滤合成地址池且预算耗尽改为等待；`guard::` 桥接自环与健康报告帧（含自环计数）通过。Rust 二进制 58 项通过。

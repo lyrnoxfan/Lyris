@@ -1,3 +1,10 @@
+# 0.4.3
+
+- 修复 Root 下 DNS 回包被桥接进程丢弃的核心原因（上游 `bpf2socks` C 代码缺陷，`build-bridge.sh` 源码补丁并在 CI 重新编译 `libbpf2socks.so`）：上游 `bridge/udp/dns/relay.c` 的 connected UDP DNS 回包分支把 `-1` 当作 socket fd 传给 `sendmmsg`（`EBADF`），导致 connected UDP DNS 回包全部丢失；非 connected UDP DNS 走 `IP_HDRINCL` raw socket 伪造公网 DNS 源 IP 发往本机回环客户端，易被 `rp_filter`/martian 规则丢弃。补丁统一从本地监听 socket 以 `IP_PKTINFO`（token 源 IP、`bridgePort` 源端口）回包。实测同一真实 socket 测试下原版两类回包均超时丢失、补丁后均送达。
+- 修复 HTTPS V2 拒绝应答被 H2 丢弃引发整会话重连风暴：服务端在配额满（`code: 2`）、目标连接失败或超时（`code: 3`）发送 `Reply` 后未 `shutdown` 就 drop 流，h2 会发出 `RST_STREAM(CANCEL)` 并清空排队的 DATA（h2 驱动未 flush，`H2Body::poll_flush` 为空实现），客户端收不到拒绝帧而当成传输损坏剔除共享会话（H3 还整体切到 H2）。现在所有拒绝路径（含目标解析/连接失败与超时）都发送对应 code 并干净关闭写半流；`Pool::open` 对逐流拒绝（`Refused`）与 HTTP 503 不淘汰健康会话，H2 会话仅在驱动任务已结束时才从池中移除。A/B 对照：0.4.2 二进制 12 次拒绝收到 0 次拒绝应答；0.4.3 在 `h2`/`h3`/`https` 下均精确返回 12 次 `Refused` 且 `h3_fallbacks` 为 0。
+- Root DNS 通道稳定性：核心 `dns_datagrams` 空闲超时由 1 秒改为与桥接一致的 120 秒（消除 C 端永久 DNS 通道与核心短命 Unix 流的重建竞态），上游超时时回 SERVFAIL 而非静默丢弃；桥接 DNS 上游断开后自动重连一次并补发当前查询（有界重开次数防风暴）。
+- 状态接口、诊断页与导出报告新增 `h3_fallbacks`（HTTP/3 回退 HTTP/2 次数），`scripts/verify.sh` 新增 `tests/web_refusal.py` 端到端回归。
+
 # 0.4.2
 
 - HTTPS V2 共享会话不再因单个流被对端拒绝而整体重建：只有握手/流本身损坏或超时才淘汰会话，目的地不可达、容量拒绝等逐流应答保持会话可用，避免 Root 模式下大量并发流互相拖累成重连风暴。

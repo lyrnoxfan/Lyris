@@ -434,33 +434,35 @@ impl Service {
             code: 0,
             datagram: mux.is_some(),
         };
+        async fn refuse(s: &mut Stream, code: u16) -> Result<()> {
+            wire::send(
+                s,
+                &Reply {
+                    code,
+                    datagram: false,
+                },
+            )
+            .await?;
+            // On H2, wire::send only buffers DATA; dropping without END_STREAM
+            // schedules RST_STREAM(CANCEL) and discards the reply frame.
+            let _ = s.shutdown().await;
+            Ok(())
+        }
         let Some(_permits) = account.flows.acquire(&req, ok.datagram).and_then(|user| {
             self.flows
                 .acquire(&req, ok.datagram)
                 .map(|global| (user, global))
         }) else {
-            return wire::send(
-                &mut s,
-                &Reply {
-                    code: 2,
-                    datagram: false,
-                },
-            )
-            .await;
+            return refuse(&mut s, 2).await;
         };
         match req {
             Request::Hello { .. } => timeout(SETUP, wire::send(&mut s, &ok)).await?,
             Request::Tcp { target, hops } if hops < 8 => {
-                let upstream = timeout(SETUP, self.tcp(target, hops)).await?;
-                let Ok(remote) = upstream else {
-                    return wire::send(
-                        &mut s,
-                        &Reply {
-                            code: 3,
-                            datagram: false,
-                        },
-                    )
-                    .await;
+                // Target resolution/connect failures and timeouts are per-flow
+                // refusals, never a broken outer session.
+                let remote = match timeout(SETUP, self.tcp(target, hops)).await {
+                    Ok(Ok(remote)) => remote,
+                    Ok(Err(_)) | Err(_) => return refuse(&mut s, 3).await,
                 };
                 wire::send(&mut s, &ok).await?;
                 copy(s, remote, &account.stats, Some(&account.budget)).await
@@ -481,15 +483,9 @@ impl Service {
                 Ok(())
             }
             Request::Udp { target, hops, id } if hops < 8 => {
-                let Ok(mut upstream) = timeout(SETUP, self.udp(target, hops)).await? else {
-                    return wire::send(
-                        &mut s,
-                        &Reply {
-                            code: 3,
-                            datagram: false,
-                        },
-                    )
-                    .await;
+                let mut upstream = match timeout(SETUP, self.udp(target, hops)).await {
+                    Ok(Ok(upstream)) => upstream,
+                    Ok(Err(_)) | Err(_) => return refuse(&mut s, 3).await,
                 };
                 let mut client = if let Some(m) = mux {
                     m.accept(id, s, &ok).await?
@@ -510,16 +506,7 @@ impl Service {
                 }
                 Ok(())
             }
-            _ => {
-                wire::send(
-                    &mut s,
-                    &Reply {
-                        code: 2,
-                        datagram: false,
-                    },
-                )
-                .await
-            }
+            _ => refuse(&mut s, 2).await,
         }
     }
 }

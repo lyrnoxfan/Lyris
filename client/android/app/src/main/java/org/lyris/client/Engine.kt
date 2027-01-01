@@ -59,6 +59,7 @@ data class Reading(
     val fakeipMisses: Long? = null,
     val rootDriver: String? = null,
     val quality: ConnectionQuality? = null,
+    val h3Fallbacks: Long? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
         val sent = j.getLong("tx")
@@ -106,7 +107,8 @@ data class Reading(
             j.counter("root_uid_rejected"), j.counter("bridge_loop_rejections"),
             j.counter("fakeip_misses"),
             j.valueOrNull("root_driver"),
-            ConnectionQuality.read(j, time, if (continuous && resets == networkResets) quality else null))
+            ConnectionQuality.read(j, time, if (continuous && resets == networkResets) quality else null),
+            j.counter("h3_fallbacks"))
     }
 }
 
