@@ -67,6 +67,7 @@ data class Reading(
     val rootUdpExitTimeout: Long? = null, val rootUdpLocalTimeout: Long? = null,
     val rootUdpDns: Long? = null, val rootUdpBlocked: Long? = null,
     val rootUdpOther: Long? = null,
+    val webSessionTimeouts: Long? = null, val webHeaderTimeouts: Long? = null, val webReplyTimeouts: Long? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
         val sent = j.getLong("tx")
@@ -120,7 +121,8 @@ data class Reading(
              j.counter("root_tcp_exit_timeout"), j.counter("root_tcp_local_timeout"),
              j.counter("root_tcp_other"), j.counter("root_udp_exit_timeout"),
              j.counter("root_udp_local_timeout"), j.counter("root_udp_dns"),
-             j.counter("root_udp_blocked"), j.counter("root_udp_other"))
+             j.counter("root_udp_blocked"), j.counter("root_udp_other"),
+             j.counter("web_session_timeouts"), j.counter("web_header_timeouts"), j.counter("web_reply_timeouts"))
     }
 }
 

@@ -1,9 +1,11 @@
 """HTTP/3 session/flow black holes must fall back to HTTP/2 instead of hanging.
 
 A loopback UDP relay passes QUIC packets up to a limit while TCP forwards
-normally to the same server port. Three cases are covered:
+normally to the same server port. Five cases are covered:
   * cold H3 session stalls after the QUIC handshake -> H2 serves the first flow
   * an established H3 session loses app packets -> the same flow recovers via H2
+  * short stalls must not cause connection churn or duplicate opens
+  * a concurrent H2 burst survives the same pause in performance mode
   * silent TCP sessions are replaced on demand before the open deadline
 """
 import json
@@ -43,6 +45,7 @@ class Relay:
         self.s2c = 0
         self.tcp_accepts = 0
         self.drop_through = 0
+        self.pause_until = 0
         threading.Thread(target=self._udp, daemon=True).start()
         threading.Thread(target=self._tcp, daemon=True).start()
 
@@ -86,6 +89,7 @@ class Relay:
             self.tcp_accepts += 1
             try:
                 upstream = socket.create_connection(self.target, timeout=3)
+                upstream.settimeout(None)  # connect timeout must not terminate an idle relay
             except OSError:
                 client.close()
                 continue
@@ -95,6 +99,9 @@ class Relay:
     def _forward(self, source, dest, number):
         try:
             while data := source.recv(65536):
+                delay = self.pause_until - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
                 if number > self.drop_through:
                     dest.sendall(data)
         except OSError:
@@ -136,11 +143,11 @@ def run(tmp, stack):
     base_node = json.loads(cli("enroll", "-", data=uri))
     _, echo_port = bind(stack, socket.SOCK_STREAM)
 
-    def make_client(folder, relay, transport="https"):
+    def make_client(folder, relay, transport="https", preset="auto"):
         folder.mkdir()
         cp = port()
         save(folder / "client.json", {
-            "listen": f"{IP}:{cp}", "mode": "proxy",
+            "listen": f"{IP}:{cp}", "mode": "proxy", "preset": preset,
             "nodes": [{**base_node, "transport": transport, "addr": f"{IP}:{relay.rp}"}],
             "transparent": True, "guard": str(folder / "guard.sock"),
         })
@@ -210,7 +217,35 @@ def run(tmp, stack):
     assert summary(guard)["h3_fallbacks"] == 1
     print(f"PASS H3 stream blackhole retires H3 in {elapsed:.2f}s and switches to H2 ({elapsed2:.2f}s)", flush=True)
 
-    # 3) Freeze all existing TCP connections without a FIN or RST.
+    # Use a one-session preset to distinguish retries from prewarming.
+    relay = Relay(stack, sp)
+    guard = make_client(tmp / "slow", relay, "h2", "power")
+    assert root_tcp(guard)[:2] == ("ok", b"hello")
+    relay.pause_until = time.monotonic() + 2.7
+    assert root_tcp(guard, b"slow")[:2] == ("ok", b"slow")
+    assert relay.tcp_accepts == 1, ("healthy H2 connection discarded", relay.tcp_accepts)
+    assert summary(guard)["web_header_timeouts"] == 0
+    print("PASS HTTP/2 survives 2.7s pause without reconnect", flush=True)
+
+    # The performance pool can warm up to six independent connections.
+    from concurrent.futures import ThreadPoolExecutor
+
+    relay = Relay(stack, sp)
+    guard = make_client(tmp / "burst", relay, "h2", "performance")
+    assert root_tcp(guard)[:2] == ("ok", b"hello")
+    time.sleep(0.5)
+    relay.pause_until = time.monotonic() + 2.7
+    with ThreadPoolExecutor(34) as pool:
+        payloads = [f"flow-{i}".encode() for i in range(34)]
+        jobs = [pool.submit(root_tcp, guard, payload) for payload in payloads]
+        for job, payload in zip(jobs, payloads):
+            assert job.result()[:2] == ("ok", payload), (job.result()[0], payload)
+    report = summary(guard)
+    assert report["root_tcp_opened"] == 35 and report["root_tcp_failures"] == 0
+    assert relay.tcp_accepts <= 6 and report["web_header_timeouts"] == 0
+    print("PASS 34 concurrent Root H2 opens after a 2.7s pause", flush=True)
+
+    # 5) Freeze all existing TCP connections without a FIN or RST.
     relay = Relay(stack, sp)
     guard = make_client(tmp / "tcp", relay, "h2")
     assert root_tcp(guard)[:2] == ("ok", b"hello")
@@ -219,7 +254,8 @@ def run(tmp, stack):
     started = time.monotonic()
     assert root_tcp(guard, b"recover")[:2] == ("ok", b"recover")
     elapsed = time.monotonic() - started
-    assert elapsed < 5 and relay.tcp_accepts > relay.drop_through, elapsed
+    assert elapsed < 8 and relay.tcp_accepts > relay.drop_through, elapsed
+    assert summary(guard)["web_header_timeouts"] == 1
     assert summary(guard)["root_tcp_timeout"] == 0
     assert root_tcp(guard, b"next", 2)[:2] == ("ok", b"next")
     print(f"PASS silent HTTP/2 pool replaced in {elapsed:.2f}s", flush=True)

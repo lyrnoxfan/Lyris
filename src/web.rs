@@ -24,7 +24,9 @@ pub const EXPORT: &[u8] = b"EXPORTER-Channel-Binding";
 pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(9);
 // Both servers acknowledge POST headers before resolving or dialing the
 // destination. Bound that exchange separately, leaving time for one recovery.
-const HEADER_BUDGET: Duration = Duration::from_secs(2);
+const H3_HEADER_BUDGET: Duration = Duration::from_secs(2);
+const H2_HEADER_BUDGET: Duration = Duration::from_secs(5);
+const FLOW_BUDGET: Duration = Duration::from_secs(12);
 const H3_ESTABLISH_BUDGET: Duration = Duration::from_secs(4);
 #[derive(Debug)]
 struct HttpRefused(u16);
@@ -248,23 +250,27 @@ impl tokio::io::AsyncWrite for H2Body {
         let want = buf.len().min(256 * 1024);
         // A reservation belongs to this stream until used or released.
         // Idle small writers must not pin 256 KiB each of connection credit.
-        if self.tx.capacity() < want {
-            self.tx.reserve_capacity(want);
+        // Keep 0.4.11 lookahead for bulk writes across short input gaps.
+        let reserve = if want >= 8192 { 256 * 1024 } else { want };
+        // capacity() locks the whole h2 connection. Re-read only after
+        // changing our reservation, never three times for one ready write.
+        let mut cap = self.tx.capacity();
+        if cap < want {
+            self.tx.reserve_capacity(reserve);
+            cap = self.tx.capacity();
         }
-        let cap = if self.tx.capacity() > 0 {
-            self.tx.capacity()
-        } else {
-            match std::task::ready!(self.tx.poll_capacity(cx)) {
+        if cap == 0 {
+            cap = match std::task::ready!(self.tx.poll_capacity(cx)) {
                 Some(Ok(n)) if n > 0 => n,
                 Some(Ok(_)) => {
-                    self.tx.reserve_capacity(want);
+                    self.tx.reserve_capacity(reserve);
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
                 Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
                 None => return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
-            }
-        };
+            };
+        }
         let n = want.min(cap);
         self.tx
             .send_data(Bytes::copy_from_slice(&buf[..n]), false)
@@ -884,13 +890,24 @@ impl Pool {
             Refused(u16),
             Broken(anyhow::Error),
         }
-        let deadline = Instant::now() + OPEN_BUDGET;
+        let start = Instant::now();
+        let deadline = start + OPEN_BUDGET;
+        let hard_limit = start + FLOW_BUDGET;
         for attempt in 0..2 {
             let session = timeout_at(
                 deadline,
                 self.session(node, settings, tls.clone(), true, deadline),
             )
-            .await??;
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+            .inspect_err(|e| {
+                if e.is::<tokio::time::error::Elapsed>() {
+                    self.stats
+                        .web_session_timeouts
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })?;
             // A refusal answers this one request: the destination or the peer's
             // own capacity is the problem, not the shared session. Only a
             // broken or timed-out stream may retire the session, otherwise one
@@ -898,11 +915,20 @@ impl Pool {
             // re-handshake behind the pool lock.
             let started = Instant::now();
             let mut waiting_headers = true;
-            let flow = match timeout_at(deadline, async {
-                let mut stream =
-                    timeout(HEADER_BUDGET, session.request("/stream", None, Some(&req))).await??;
+            let header_budget = match session.sender {
+                Sender::H2(_) => H2_HEADER_BUDGET,
+                Sender::H3(_) => H3_HEADER_BUDGET,
+            };
+            // Queueing for authentication or recovering a stale connection
+            // must not consume the exit's entire eight-second dial budget.
+            let flow = match timeout_at(hard_limit, async {
+                let mut stream = timeout_at(
+                    deadline.min(started + header_budget),
+                    session.request("/stream", None, Some(&req)),
+                )
+                .await??;
                 waiting_headers = false;
-                let reply: wire::Reply = wire::get(&mut stream).await?;
+                let reply: wire::Reply = timeout(OPEN_BUDGET, wire::get(&mut stream)).await??;
                 Ok::<(Stream, u16), anyhow::Error>((stream, reply.code))
             })
             .await
@@ -927,6 +953,14 @@ impl Pool {
                 Flow::Opened(stream) => return Ok(stream),
                 Flow::Refused(code) => return Err(wire::Refused(code).into()),
                 Flow::Broken(err) => {
+                    if err.is::<tokio::time::error::Elapsed>() {
+                        let count = if waiting_headers {
+                            &self.stats.web_header_timeouts
+                        } else {
+                            &self.stats.web_reply_timeouts
+                        };
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // Retire a dead session. A still-running H2 driver whose
                     // single stream failed keeps serving other flows.
                     let alive = !session.keepalive.task.is_finished();
@@ -958,7 +992,9 @@ impl Pool {
                         if cache.sessions.iter().any(|s| Arc::ptr_eq(s, &session)) {
                             cache.sessions.retain(|s| {
                                 !Arc::ptr_eq(s, &session)
-                                    && (!silent || *s.last_headers.lock().unwrap() >= started)
+                                    && (!silent
+                                        || s.active.load(std::sync::atomic::Ordering::Relaxed) != 0
+                                        || *s.last_headers.lock().unwrap() >= started)
                             });
                             if silent {
                                 cache.expanding = tokio::task::JoinSet::new();

@@ -108,11 +108,12 @@ impl Pool {
             .filter(move |p| via == "proxy" || via == p.node.name)
     }
 }
-// Auto mode may spend up to three seconds proving the QUIC path unresponsive
+// Web flows have a 12s outer deadline including the exit reply. Native
+// auto mode may spend up to three seconds proving the QUIC path unresponsive
 // before dialing TCP. Leave room for the TCP handshake and HELLO instead of
 // letting the caller's timeout cancel the fallback mid-flight.
 fn peer_budget(node: &config::Node) -> Duration {
-    if node.transport == "auto" {
+    if node.transport == "auto" || crate::web::selected(node) {
         SETUP + Duration::from_secs(3)
     } else {
         SETUP
@@ -483,6 +484,9 @@ impl App {
             .saturating_sub(self.limit.available_permits())
             .into();
         data["flow_refusals"] = s.flow_refusals.load(Relaxed).into();
+        data["web_session_timeouts"] = s.web_session_timeouts.load(Relaxed).into();
+        data["web_header_timeouts"] = s.web_header_timeouts.load(Relaxed).into();
+        data["web_reply_timeouts"] = s.web_reply_timeouts.load(Relaxed).into();
         data["h3_fallbacks"] = s.h3_fallbacks.load(Relaxed).into();
         data["root_tcp_refused"] = s.root_tcp_refused.load(Relaxed).into();
         data["root_tcp_timeout"] = s.root_tcp_timeout.load(Relaxed).into();
