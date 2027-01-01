@@ -1,3 +1,8 @@
+# 0.4.10
+
+- 原生 `quic` 与 `auto`（走 QUIC 时）的 TCP 流改用小型 QUIC 连接池分担：quinn 每条 `Connection` 只有一个 `ConnectionDriver` 持锁处理状态机和加解密，旧版所有 TCP 流共用单条连接导致多流并发锁死在单核。现在 `window_mib >= 16`（如 `performance`/`auto` 预设）最多 4 条连接、`window_mib` 4–15 最多 2 条、`power` 预设（`window_mib <= 2`）仍为 1 条保持原行为。池按断连自动剔除重建，网络切换时清空；UDP 关联、DNS 与多跳主连接路径不变；`auto` 在 QUIC 超时仍按原逻辑回退 TCP。请同步升级出口服务端以获得服务端多连接接收带来的扩展收益（单端升级也兼容）。
+- 本地绑核预热基准（`performance` 预设）：`quic` 单流吞吐不变（约 2.2 Gbps），4 流中位数从 2267 Mbps 提升到 **4540 Mbps**（2.0 倍），8 流从 2148 Mbps 提升到 **4294 Mbps**（2.0 倍）。新增 `tests/quic_tcp_pool.py` 黑盒回归（旧版因单连接导致多流同端口而失败，新版通过）。
+
 # 0.4.9
 
 - 提升 HTTPS V2（`h2` / `https` 回退到 H2）高 RTT 吞吐：HTTP/2 流窗口从 16 MiB 提到 64 MiB、连接窗口从 32 MiB 提到 128 MiB（客户端与服务端同步）。h2 按半窗口阈值释放流量控制信用，旧 16 MiB 流窗口实际可用窗口只有约 8–10 MiB，把单流速度锁在 `窗口/RTT`（高 RTT 下只有几百 Mbps）。新窗口只改变流控上限，不预分配内存。

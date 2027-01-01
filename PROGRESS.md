@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.4.10：`quic`/`auto` 的原生 TCP 流增加有界 QUIC 连接池（performance/auto 4 条、balanced 2 条、power 1 条），消除多流挤在单条 `ConnectionDriver` 单核上的扩展瓶颈。本地同机绑核预热回环 4 流 2267→4540 Mbps、8 流 2148→4294 Mbps，单流不变。新增 `tests/quic_tcp_pool.py`（新旧二进制红绿验证通过）并接入 `scripts/verify.sh` 与 CI Linux 步骤。`src/vpn.rs` 补充自包含 `socketpair_tun_h2_proxy_speed` 可选基准，且已更正 0.4.9 早期失真延迟中继报告。
 - 0.4.9：HTTP/2 流窗口 16→64 MiB、连接窗口 32→128 MiB（客户端与服务端共用常量），协议兼容。**基准更正**：先前报告的「2.5–3.6 倍提升」来自使用 `sleep(2ms)` 的延迟中继节拍抖动伪影；改用零睡眠忙轮询、RTT 标定精确（设定 20/40/60ms 实测 40.3/80.3/120.5ms）且各进程核完全不重叠的中继后，干净无丢包链路下旧 16/32 MiB 窗口本身已达 3.27/2.86/2.33/2.02 Gbps（RTT 0/40/80/120 ms），64/128 MiB 窗口未带来增益（约低 5% 以内，链路波动范围）。后续吞吐基准不再引用旧的 2.5–3.6 倍数字。本地 Root `guard.sock` 单流 H2 达 4.6 Gbps，VPN socketpair 直连 6.8 Gbps，说明本地数据面非瓶颈。受控逐包丢包测试（GSO/GRO 保留 + 多客户端 NAT 中继）显示 H3 在 RTT 60ms+1% 丢包下 BBR 单流中位仍达 1034 Mbps（高于 Cubic 的 803 Mbps），`performance` 的 BBR 与 H3 池配置维持不动。
 - 0.4.8：`connect_tcp` 和出口 TCP/UDP 目标拨号统一 8 秒内部预算（`DIAL_BUDGET`），先于 HTTPS 流 9 秒预算和 `SETUP` 10 秒到期；`connect_tcp` 超时映射为 `io TimedOut`，出口回单流 code 6，避免客户端 9s 提前掐流。真机 0.4.6 诊断确认 `root_dns_sent` 146/146 与查询一致（0.4.4 为 0），TCP 61 次失败=29 refused+32 timeout 全部归类，剩余失败集中在出口建连。
 - 0.4.7：出口拨号拒绝码细分 DNS(4)/策略(5)/超时(6)/目标拒绝(7)，旧客户端仍按逐流拒绝处理；Root TCP/UDP 统计和 Android 诊断导出区分这几类失败（含本地直连与路由 block）。CI 插件与依赖解析统一走 `LYRIS_MAVEN_REPO`（Google Maven Central 镜像）修复主分支插件解析失败，并补全配置阶段错误注解。

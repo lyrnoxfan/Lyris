@@ -1,3 +1,9 @@
+# 0.4.10 验证记录
+
+- 新增 `tunnel::mux_pool_limits_follow_preset_window` 和 `tests/quic_tcp_pool.py`：后者通过多客户端 UDP NAT 统计客户端源端口数，4 条并发 `quic` TCP 流在旧单连接代码上只产生 1 个源端口而失败（红），在新池化代码上精确使用 4 条 QUIC 连接，随后 8 条顺序流全部复用 4 条连接不增长（绿）。
+- 严格 Clippy 全过；本地绑核预热（固定 2361 MHz）回环 A/B（`performance` 预设，`quic` 原生）：1 流 2265→2207 Mbps（不变），4 流中位 2267→4540 Mbps（2.0x），8 流中位 2148→4294 Mbps（2.0x）。
+- `scripts/verify.sh` 完整通过（含新增 `quic_tcp_pool.py`、网络切换 rebind 迁移 `migration.py`、`quic_hello_stall.py` 与全部既有回环测试）。额外 `quic_path.py` 两组弱网中继配置通过（默认 280ms RTT/1% 丢包及 cubic 120ms RTT/2% 丢包）。0.4.10（versionCode 44）ARM64 release 核心、Android 40 项单测、Lint 与 Debug APK 校验通过。
+
 # 0.4.9 验证记录
 
 - 新增 `web::h2_windows_cover_multi_gigabit_bdp_with_margin`：验证半窗口（32 MiB）下 50ms RTT 支持 ≥5 Gbps（实测理论 5.37 Gbps，为千兆 5 倍余量）、连接窗口 ≥2 倍流窗口。

@@ -69,6 +69,7 @@ jobs:
           # guard.sock checks SO_PEERCRED for uid 0. Map only this test's
           # processes to namespace root, without changing host networking.
           unshare --user --map-root-user python3 tests/web_refusal.py
+          python3 tests/quic_tcp_pool.py
           python3 tests/client_chain.py
           python3 tests/lifecycle.py
           python3 tests/migration.py

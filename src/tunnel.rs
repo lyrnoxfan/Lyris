@@ -13,7 +13,10 @@ use rustls::pki_types::ServerName;
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Mutex as StdMutex, atomic::Ordering::Relaxed},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     time::Duration,
 };
 use tokio::{
@@ -1101,9 +1104,36 @@ pub struct Peer {
     settings: Settings,
     stats: Arc<Stats>,
     conn: Mutex<Option<Arc<Mux>>>,
+    tcp_muxes: Mutex<Vec<Arc<Mux>>>,
+    tcp_rr: AtomicUsize,
     retry_after: StdMutex<Option<tokio::time::Instant>>,
     tls: Arc<rustls::ClientConfig>,
 }
+
+// Native QUIC multiplexes streams on one ConnectionDriver per Connection,
+// which pins every flow of one connection to one CPU core. Spread concurrent
+// TCP flows across a few warm QUIC connections for multi-stream workloads.
+fn mux_pool_limit(settings: &Settings) -> usize {
+    if settings.window_mib <= 2 {
+        1
+    } else if settings.window_mib < 16 {
+        2
+    } else {
+        4
+    }
+}
+
+#[test]
+fn mux_pool_limits_follow_preset_window() {
+    assert_eq!(mux_pool_limit(&Settings::new("power", None).unwrap()), 1);
+    assert_eq!(mux_pool_limit(&Settings::new("balanced", None).unwrap()), 2);
+    assert_eq!(mux_pool_limit(&Settings::new("auto", None).unwrap()), 4);
+    assert_eq!(
+        mux_pool_limit(&Settings::new("performance", None).unwrap()),
+        4
+    );
+}
+
 impl Peer {
     pub fn new(node: Node, settings: Settings, stats: Arc<Stats>) -> Result<Self> {
         ensure!(
@@ -1119,6 +1149,8 @@ impl Peer {
             settings,
             stats,
             conn: Mutex::new(None),
+            tcp_muxes: Mutex::new(Vec::new()),
+            tcp_rr: AtomicUsize::new(0),
             retry_after: StdMutex::new(None),
             tls: Arc::new(tls),
         })
@@ -1128,20 +1160,35 @@ impl Peer {
         if let Some(c) = lock.as_ref().filter(|m| m.conn.close_reason().is_none()) {
             return Ok((c.clone(), None));
         }
-        // Coalesce concurrent UDP black-hole probes. Authentication and
-        // protocol errors never select the compatibility transport.
-        if self.node.transport == "auto"
+        if self.quic_in_cooldown() {
+            return Err(Self::quic_timeout_err("recent QUIC path timeout"));
+        }
+        let (mux, pending) = self.establish_mux(request).await?;
+        *lock = Some(mux.clone());
+        Ok((mux, pending))
+    }
+    fn quic_in_cooldown(&self) -> bool {
+        self.node.transport == "auto"
             && self
                 .retry_after
                 .lock()
                 .unwrap()
                 .is_some_and(|deadline| deadline > tokio::time::Instant::now())
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "recent QUIC path timeout",
-            )
-            .into());
+    }
+    fn quic_timeout_err(msg: &str) -> anyhow::Error {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, msg).into()
+    }
+    fn note_quic_timeout(&self) {
+        if self.node.transport == "auto" {
+            *self.retry_after.lock().unwrap() =
+                Some(tokio::time::Instant::now() + Duration::from_secs(15));
+        }
+    }
+    async fn establish_mux(&self, request: Option<&Request>) -> Result<(Arc<Mux>, Option<Stream>)> {
+        // Coalesce concurrent UDP black-hole probes. Authentication and
+        // protocol errors never select the compatibility transport.
+        if self.quic_in_cooldown() {
+            return Err(Self::quic_timeout_err("recent QUIC path timeout"));
         }
         let addrs = resolve_endpoint(&self.node.addr)
             .await?
@@ -1214,62 +1261,71 @@ impl Peer {
                 Ok(Ok(pending)) => pending,
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
-                    if self.node.transport == "auto" {
-                        *self.retry_after.lock().unwrap() =
-                            Some(tokio::time::Instant::now() + Duration::from_secs(15));
-                    }
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "QUIC HELLO timed out",
-                    )
-                    .into());
+                    self.note_quic_timeout();
+                    return Err(Self::quic_timeout_err("QUIC HELLO timed out"));
                 }
             };
             self.stats
                 .rtt_ms
                 .store(mux.conn.rtt().as_millis() as u64, Relaxed);
-            *lock = Some(mux.clone());
             return Ok((mux, pending));
         }
-        if self.node.transport == "auto" {
-            *self.retry_after.lock().unwrap() =
-                Some(tokio::time::Instant::now() + Duration::from_secs(15));
-        }
-        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "QUIC path unavailable").into())
+        self.note_quic_timeout();
+        Err(Self::quic_timeout_err("QUIC path unavailable"))
     }
     pub async fn changed(&self) {
         self.web.clear().await;
-        let mut lock = self.conn.lock().await;
         *self.retry_after.lock().unwrap() = None;
-        if let Some(c) = lock.as_ref() {
-            let addr = if c.conn.remote_address().is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            };
-            if let Some(ep) = &c._endpoint
-                && let Ok(socket) = socket(addr.parse().expect("static wildcard"))
-                && ep.rebind(socket).is_ok()
-                && matches!(
-                    timeout(Duration::from_secs(3), async {
-                        let mut s = c.stream().await?;
-                        wire::request(
-                            &mut s,
-                            Request::Hello {
-                                version: 1,
-                                datagram: true,
-                            },
-                        )
-                        .await
-                    })
-                    .await,
-                    Ok(Ok(wire::Reply { datagram: true, .. }))
-                )
+        {
+            let mut lock = self.conn.lock().await;
+            if let Some(c) = lock.as_ref()
+                && !Self::rebind_mux(c).await
             {
-                return;
+                c.conn.close(0u32.into(), b"network change");
+                *lock = None;
             }
-            c.conn.close(0u32.into(), b"network change");
-            *lock = None;
+        }
+        {
+            let mut pool = self.tcp_muxes.lock().await;
+            for m in pool.iter() {
+                if !Self::rebind_mux(m).await {
+                    m.conn.close(0u32.into(), b"network change");
+                }
+            }
+            pool.retain(|m| m.conn.close_reason().is_none());
+        }
+    }
+    async fn rebind_mux(c: &Arc<Mux>) -> bool {
+        if c.conn.close_reason().is_some() {
+            return false;
+        }
+        let addr = if c.conn.remote_address().is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        if let Some(ep) = &c._endpoint
+            && let Ok(sock) = socket(addr.parse().expect("static wildcard"))
+            && ep.rebind(sock).is_ok()
+            && matches!(
+                timeout(Duration::from_secs(3), async {
+                    let mut s = c.stream().await?;
+                    wire::request(
+                        &mut s,
+                        Request::Hello {
+                            version: 1,
+                            datagram: true,
+                        },
+                    )
+                    .await
+                })
+                .await,
+                Ok(Ok(wire::Reply { datagram: true, .. }))
+            )
+        {
+            true
+        } else {
+            false
         }
     }
     async fn open(&self, request: Option<Request>) -> Result<(Stream, Option<Arc<Mux>>)> {
@@ -1312,6 +1368,58 @@ impl Peer {
         let tcp = crate::tunnel::connect_tcp(&addrs).await?;
         tcp.set_nodelay(true)?;
         Ok((self.wrap(Box::new(tcp), request).await?, None))
+    }
+    async fn open_pooled_quic_tcp(&self, req: Request) -> Result<Stream> {
+        let limit = mux_pool_limit(&self.settings);
+        if limit <= 1 {
+            return Ok(self.open(Some(req)).await?.0);
+        }
+        let mut pool = self.tcp_muxes.lock().await;
+        pool.retain(|m| m.conn.close_reason().is_none());
+        if pool.len() >= limit {
+            let start = self.tcp_rr.fetch_add(1, Relaxed) % pool.len();
+            let m = pool[start].clone();
+            drop(pool);
+            if let Ok(stream) = Self::stream_on_mux(&m, req.clone()).await {
+                return Ok(stream);
+            }
+            // Connection closed concurrently; remove and recreate below.
+            pool = self.tcp_muxes.lock().await;
+            pool.retain(|m| m.conn.close_reason().is_none());
+        }
+        if self.quic_in_cooldown() {
+            drop(pool);
+            return self.open(Some(req)).await.map(|(s, _)| s);
+        }
+        // One new connection per slot, established serially under the pool
+        // lock (same coalescing model as `connect`) so bursts do not overshoot.
+        if pool.len() < limit {
+            match self.establish_mux(None).await {
+                Ok((m, _)) => {
+                    let stream = Self::stream_on_mux(&m, req).await?;
+                    pool.push(m);
+                    return Ok(stream);
+                }
+                Err(err) => {
+                    let timed_out = self.node.transport == "auto"
+                        && err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+                    drop(pool);
+                    if timed_out {
+                        return self.open(Some(req)).await.map(|(s, _)| s);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        drop(pool);
+        self.open(Some(req)).await.map(|(s, _)| s)
+    }
+    async fn stream_on_mux(m: &Arc<Mux>, req: Request) -> Result<Stream> {
+        let mut stream = m.stream().await?;
+        wire::request(&mut stream, req).await?;
+        Ok(stream)
     }
     async fn wrap(&self, tcp: Stream, request: Option<Request>) -> Result<Stream> {
         ensure!(
@@ -1377,6 +1485,11 @@ impl Peer {
         Ok(())
     }
     pub async fn tcp(&self, target: Target, hops: u8) -> Result<Stream> {
+        if matches!(self.node.transport.as_str(), "quic" | "auto") {
+            return self
+                .open_pooled_quic_tcp(Request::Tcp { target, hops })
+                .await;
+        }
         let (s, _) = self.open(Some(Request::Tcp { target, hops })).await?;
         Ok(s)
     }
