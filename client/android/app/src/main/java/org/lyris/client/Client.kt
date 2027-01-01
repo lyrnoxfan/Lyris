@@ -180,6 +180,7 @@ fun bytes(n: Long): String {
     when (sheet) {
         "import", "subscription", "paste", "file", "qr" -> ImportPanel(p, model, sheet, saving, dismiss)
         "dns" -> DnsPanel(p, model, dismiss)
+        "hosts" -> HostDnsPanel(p, model, dismiss)
         "rule" -> RulePanel(p, model, dismiss)
         "rules" -> Editor(sheet, p, model, dismiss)
     }

@@ -65,7 +65,7 @@ private val LocalChinese = staticCompositionLocalOf { false }
     "dynamic" -> t("动态取色", "Dynamic")
     "zh" -> "简体中文"
     "en" -> "English"
-    "proxy" -> t("全局分流", "Global proxy")
+    "proxy" -> t("全局代理", "Global proxy")
     "block" -> t("拦截", "Block")
     "auto", "dns_auto" -> t("自动", "Auto")
     "balanced" -> t("均衡", "Balanced")

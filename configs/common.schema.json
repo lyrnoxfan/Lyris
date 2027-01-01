@@ -223,7 +223,12 @@
         "strategy": {"enum": ["auto", "ipv4_first", "ipv6_first", "ipv4_only", "ipv6_only"], "default": "auto"},
         "cache_capacity": {"type": "integer", "minimum": 0, "maximum": 8192, "default": 512},
         "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000},
-        "fake_ip": {"anyOf": [{"$ref": "#/$defs/fakePool"}, {"type": "null"}]}
+        "fake_ip": {"anyOf": [{"$ref": "#/$defs/fakePool"}, {"type": "null"}]},
+        "hosts": {
+          "type": "object",
+          "maxProperties": 4096,
+          "additionalProperties": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/ip"}}
+        }
       },
       "allOf": [
         {

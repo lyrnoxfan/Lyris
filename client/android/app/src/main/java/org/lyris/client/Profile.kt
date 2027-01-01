@@ -26,12 +26,6 @@ import javax.net.ssl.HttpsURLConnection
 const val MAX_CONFIG = 1_048_576
 
 internal const val AUTO_DNS = """{"servers":[{"tag":"default","address":"udp://8.8.8.8","via":"proxy"}]}"""
-internal const val HOST_DNS = """{"servers":[{"tag":"default","address":"system"}]}"""
-
-internal fun usesHostDns(dns: String): Boolean = dns.isNotBlank() && runCatching {
-    val servers = JSONObject(dns).getJSONArray("servers")
-    (0 until servers.length()).any { servers.getJSONObject(it).optString("address") == "system" }
-}.getOrDefault(false)
 const val NODE_URI = "lyris://v1/"
 const val INVITE_URI = "lyris://enroll/"
 const val WEB_URI = "lyris://w/"
@@ -230,6 +224,7 @@ data class Profile(
     val reviewRequired: Boolean = false,
     val rules: String = "[]",
     val dns: String = "",
+    val hosts: String = "{}",
     val custom: String = "",
     val upstreams: String = "{}",
     val theme: String = "system",
@@ -338,9 +333,8 @@ data class Profile(
 
     // Give intercepted apps short-lived synthetic answers so the router can
     // match the original hostname (China domain list) before the connection is
-    // dialed. The host resolver already follows the system path, so FakeIP
-    // cannot be combined with it without recursing into our own interception.
-    internal val domainDns get() = (root || vpn) && nodes.isNotEmpty() && !usesHostDns(dns)
+    // dialed. Static Host DNS entries are answered before FakeIP.
+    internal val domainDns get() = (root || vpn) && nodes.isNotEmpty()
 
     fun runtime(dir: File): String {
         require(!reviewRequired)
@@ -364,6 +358,8 @@ data class Profile(
                     config.put("strategy", "ipv4_only")
                         .put("fake_ip", JSONObject().put("capacity", 32768).put("ttl", 5).put("grace", 60))
                 }
+                val hostMap = JSONObject(hosts)
+                if (hostMap.length() > 0) config.put("hosts", hostMap)
                 put("dns", config)
                 if (preset == "custom") put("custom", JSONObject(custom))
             }.toString().also { require(it.toByteArray().size <= MAX_CONFIG) }
@@ -372,7 +368,7 @@ data class Profile(
     fun serialize(): ByteArray = JSONObject()
         .put("v", 1).put("mode", mode).put("preset", preset).put("root", root).put("vpn", vpn)
         .put("lan", lan).put("reviewRequired", reviewRequired)
-        .put("rules", rules).put("dns", dns).put("custom", custom).put("upstreams", upstreams)
+        .put("rules", rules).put("dns", dns).put("hosts", hosts).put("custom", custom).put("upstreams", upstreams)
         .put("theme", theme).put("accent", accent).put("language", language)
         .put("startOnBoot", startOnBoot).put("subscription", subscription)
         .put("localPort", localPort).put("dnsPort", dnsPort).put("limits", limits)
@@ -408,7 +404,7 @@ data class Profile(
                 // Local mode is gone: an old profile without Root becomes VPN.
                 vpn = !restricted && (j.optBoolean("vpn", false) || !j.getBoolean("root")),
                 lan = j.getBoolean("lan"), reviewRequired = restricted,
-                rules = j.getString("rules"), dns = j.getString("dns"), custom = j.getString("custom"),
+                rules = j.getString("rules"), dns = j.getString("dns"), hosts = j.optString("hosts", "{}"), custom = j.getString("custom"),
                 upstreams = j.getString("upstreams"),
                 theme = "system", accent = "blue", language = "zh",
                 startOnBoot = !restricted && j.getBoolean("startOnBoot"), subscription = j.getString("subscription"),

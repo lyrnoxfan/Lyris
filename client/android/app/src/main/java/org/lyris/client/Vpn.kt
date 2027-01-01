@@ -19,7 +19,7 @@ suspend fun VpnService.attachTunnel(directory: File): ParcelFileDescriptor {
         control.connect(LocalSocketAddress(path.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
         check(control.peerCredentials.uid == Process.myUid())
         control.soTimeout = 5000
-        val builder = Builder().setSession("Lyris").setMtu(16384)
+        val builder = Builder().setSession(VPN_SESSION).setMtu(16384)
             .addAddress("10.77.0.2", 32).addAddress("fd77:1975::2", 128)
             .addDnsServer("10.77.0.1").addDnsServer("fd77:1975::1")
             .addRoute("0.0.0.0", 0).addRoute("::", 0)

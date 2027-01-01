@@ -210,8 +210,12 @@ class Native(private val ctx: Context, private val dir: File = ctx.noBackupFiles
         android.system.Os.chmod(dir.absolutePath, 0x1c0) // private 0700
         val cm = ctx.getSystemService(ConnectivityManager::class.java)
         // Snapshot before granting root. A live VPN callback covers later changes.
+        // Our own VPN network may linger briefly after stopping; ignore it.
         @Suppress("DEPRECATION")
-        if (cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }) {
+        if (cm.allNetworks.any { network ->
+                val caps = cm.getNetworkCapabilities(network) ?: return@any false
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && !caps.isOwnLyrisVpn()
+            }) {
             throw RootStartFailure("vpn")
         }
         val args = listOf("daemon", guard.absolutePath, "$uid") + profile.guardArgs()

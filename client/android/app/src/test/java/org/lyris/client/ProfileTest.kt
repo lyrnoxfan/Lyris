@@ -32,10 +32,11 @@ class ProfileTest {
         val local = config(p.copy(root = false, vpn = false)).getJSONObject("dns")
         assertFalse(local.has("fake_ip"))
         assertEquals("udp://8.8.8.8", local.getJSONArray("servers").getJSONObject(0).getString("address"))
-        // Host DNS already follows the system path; FakeIP would recurse.
-        val host = config(p.copy(dns = HOST_DNS)).getJSONObject("dns")
-        assertFalse(host.has("fake_ip"))
-        assertEquals("system", host.getJSONArray("servers").getJSONObject(0).getString("address"))
+        // Host DNS entries are answered before FakeIP and travel in the DNS config.
+        val hosted = config(p.copy(hosts = """{"a.com":["1.1.1.1"]}""")).getJSONObject("dns")
+        assertTrue(hosted.has("fake_ip"))
+        assertEquals("1.1.1.1", hosted.getJSONObject("hosts").getJSONArray("a.com").getString(0))
+        assertFalse(config(p).getJSONObject("dns").has("hosts"))
         // Custom IP or DoT keeps FakeIP in intercepted modes.
         val custom = config(p.copy(dns = dnsFromInput("223.5.5.5")!!)).getJSONObject("dns")
         assertEquals("udp://223.5.5.5", custom.getJSONArray("servers").getJSONObject(0).getString("address"))
@@ -317,7 +318,7 @@ class ProfileTest {
     @Test fun dnsChoicesRoundTripAndPreserveCustomJson() {
         assertEquals("dns_auto", dnsChoice(""))
         assertEquals("dns_auto", dnsChoice(AUTO_DNS))
-        assertEquals("dns_host", dnsChoice(HOST_DNS))
+        assertEquals("dns_custom", dnsChoice("""{"servers":[{"tag":"default","address":"system"}]}"""))
         val ip = dnsFromInput("223.5.5.5")!!
         assertEquals("dns_custom", dnsChoice(ip))
         assertEquals("223.5.5.5", dnsCustomText(ip))
@@ -334,6 +335,18 @@ class ProfileTest {
         assertEquals("dns_custom", dnsChoice(legacy))
         assertEquals(legacy, dnsCustomText(legacy))
         assertEquals(JSONObject(legacy).toString(), dnsFromInput(legacy))
+    }
+
+    @Test fun hostDnsEntriesRoundTripAndRejectInvalidInput() {
+        assertEquals(listOf("a.com" to "1.1.1.1", "b.com" to "2001:db8::2"), hostRows("""{"a.com":["1.1.1.1"],"b.com":["2001:db8::2"]}"""))
+        val rows = listOf("A.com." to " 1.1.1.1 ", "a.com" to "1.1.1.1", "b.com" to "2.2.2.2", "" to "")
+        assertEquals("""{"a.com":["1.1.1.1"],"b.com":["2.2.2.2"]}""", hostsJson(rows))
+        assertNull(hostsJson(listOf("bad host" to "1.1.1.1")))
+        assertNull(hostsJson(listOf("a.com" to "1.1.1")))
+        assertNull(hostsJson(listOf("a.com" to "999.1.1.1")))
+        assertNull(hostsJson(listOf("" to "1.1.1.1")))
+        assertTrue(isIpAddress("2400:3200::1"))
+        assertFalse(isIpAddress("dns.google"))
     }
 
     @Test fun backupAuthenticatedAndPrivilegesReset() {

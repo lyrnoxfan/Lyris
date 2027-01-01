@@ -12,6 +12,23 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal const val VPN_SESSION = "Lyris"
+
+// Android keeps our own VpnService network visible for a few seconds after
+// the VPN is stopped. Switching from VPN to Root must not treat that leftover
+// as another VPN and stop interception.
+internal fun NetworkCapabilities.isOwnLyrisVpn(): Boolean {
+    if (!hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
+    val info = transportInfo ?: return false
+    // VpnTransportInfo is a hidden platform class; read its session id
+    // reflectively and fall back to its textual form.
+    val session = runCatching {
+        info.javaClass.getMethod("getSessionId").invoke(info) as? String
+    }.getOrNull()
+    if (session != null) return session == VPN_SESSION
+    return info.toString().contains("sessionId=$VPN_SESSION")
+}
+
 internal fun vpnConflictRequest(): NetworkRequest {
     val request = NetworkRequest.Builder()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -85,7 +102,7 @@ internal class SessionNetworks(
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) vpnDetected()
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && !caps.isOwnLyrisVpn()) vpnDetected()
             val online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
             if (handoff.validation(network.networkHandle, online)) changed()
@@ -97,7 +114,13 @@ internal class SessionNetworks(
     }
 
     private val vpn = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = vpnDetected()
+        override fun onAvailable(network: Network) {
+            if (cm.getNetworkCapabilities(network)?.isOwnLyrisVpn() != true) vpnDetected()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (!caps.isOwnLyrisVpn()) vpnDetected()
+        }
     }
 
     fun register() {

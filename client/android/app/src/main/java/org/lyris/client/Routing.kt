@@ -135,9 +135,13 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
         SectionCard {
             Option(Ink.globe, t("域名解析", "DNS"), when (dnsChoice(p.dns)) {
                 "dns_auto" -> t("自动 · 谷歌 DNS", "Auto · Google DNS")
-                "dns_host" -> "Host DNS"
                 else -> t("自定义 DNS", "Custom DNS")
             }, inCard = true) { show("dns") }
+            InsetDivider()
+            val hostCount = remember(p.hosts) { hostRows(p.hosts).size }
+            Option(Ink.edit, t("Host DNS", "Host DNS"),
+                if (hostCount == 0) t("未设置", "Not set") else t("已设置 $hostCount 条", "$hostCount entries"),
+                inCard = true) { show("hosts") }
             if (p.root) {
                 InsetDivider()
                 Toggle(Icons.Rounded.Lan, t("跳过局域网", "Bypass LAN"),
@@ -152,7 +156,7 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
 @Composable internal fun rulePriority(mode: String): String = when (mode) {
     "mainland" -> t("从上到下优先匹配；未命中时国内直连、国外走代理",
         "First match wins; otherwise China direct and foreign proxy")
-    else -> t("全局分流下不生效，切换到规则分流后生效", "Unused by global proxy. Switch to rule split to apply.")
+    else -> t("全局代理下不生效，切换到规则分流后生效", "Unused by global proxy. Switch to rule split to apply.")
 }
 
 private val kinds = listOf("suffix", "domain", "keyword", "ip", "cidr", "port", "network")
@@ -373,7 +377,6 @@ internal fun dnsChoice(dns: String): String {
     val server = servers.getJSONObject(0)
     val address = server.optString("address")
     return when {
-        address == "system" -> "dns_host"
         address == "udp://8.8.8.8" && server.optString("via") == "proxy" -> "dns_auto"
         else -> "dns_custom"
     }
@@ -428,7 +431,6 @@ internal fun dnsFromInput(
         value = withContext(Dispatchers.Default) {
             when (choice) {
                 "dns_auto" -> AUTO_DNS
-                "dns_host" -> HOST_DNS
                 else -> dnsFromInput(text)
             }
         }
@@ -436,12 +438,10 @@ internal fun dnsFromInput(
     Panel(t("域名解析", "DNS"), dismiss, onApply = {
         model.save(completed = dismiss) { it.copy(dns = if (choice == "dns_auto") "" else requireNotNull(prepared)) }
     }, enabled = prepared != null) {
-        Choices(listOf("dns_auto", "dns_custom", "dns_host"), choice) { choice = it }
+        Choices(listOf("dns_auto", "dns_custom"), choice) { choice = it }
         when (choice) {
             "dns_auto" -> Hint(t("自动使用谷歌 DNS（8.8.8.8），经当前代理查询。",
                 "Uses Google DNS (8.8.8.8) through the active proxy."))
-            "dns_host" -> Hint(t("使用系统（Host）DNS，可能暴露查询域名，按 IP 分流。",
-                "Uses the host resolver, which may see your queries and routes by IP."))
             else -> {
                 OutlinedTextField(text, { if (it.length <= 253) text = it }, Modifier.fillMaxWidth(),
                     singleLine = true, label = { Text(t("IP 或 DoT 域名", "IP or DoT hostname")) },
@@ -453,6 +453,73 @@ internal fun dnsFromInput(
                 }
             }
         }
+    }
+}
+
+internal fun hostRows(json: String): List<Pair<String, String>> = runCatching {
+    val obj = JSONObject(json)
+    obj.keys().asSequence().flatMap { domain ->
+        val ips = obj.optJSONArray(domain)
+        if (ips != null) (0 until ips.length()).map { domain to ips.optString(it) }
+        else listOf(domain to obj.optString(domain))
+    }.toList()
+}.getOrDefault(emptyList())
+
+internal fun isHostName(value: String): Boolean =
+    value.length in 1..253 &&
+        value.matches(Regex("""[0-9A-Za-z]([0-9A-Za-z._-]{0,251}[0-9A-Za-z])?""")) &&
+        !value.contains("..")
+
+internal fun isIpAddress(value: String): Boolean {
+    val v4 = value.matches(Regex("""\d{1,3}(\.\d{1,3}){3}""")) && value.split('.').all { it.toInt() in 0..255 }
+    val v6 = ':' in value && value.matches(Regex("""[0-9a-fA-F:.]+""")) && value.count { it == ':' } >= 2
+    return v4 || v6
+}
+
+internal fun hostsJson(rows: List<Pair<String, String>>): String? {
+    val map = sortedMapOf<String, MutableList<String>>()
+    for ((domainRaw, ipRaw) in rows) {
+        val domain = domainRaw.trim().trimEnd('.').lowercase()
+        val ip = ipRaw.trim()
+        if (domain.isEmpty() && ip.isEmpty()) continue
+        if (!isHostName(domain) || !isIpAddress(ip)) return null
+        val list = map.getOrPut(domain) { mutableListOf() }
+        if (ip !in list) list.add(ip)
+    }
+    val out = JSONObject()
+    for ((domain, ips) in map) out.put(domain, JSONArray(ips))
+    return out.toString()
+}
+
+@Composable fun HostDnsPanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
+    var rows by remember { mutableStateOf(hostRows(p.hosts).ifEmpty { listOf("" to "") }) }
+    val prepared = remember(rows) { hostsJson(rows) }
+    Panel(t("Host DNS", "Host DNS"), dismiss, onApply = {
+        model.save(completed = dismiss) { it.copy(hosts = requireNotNull(prepared)) }
+    }, enabled = prepared != null) {
+        Hint(t("为指定域名固定 IP（例如 a.com → 1.1.1.1），优先于自动解析与 FakeIP。",
+            "Pin a hostname to an IP (for example a.com -> 1.1.1.1). Takes precedence over DNS and FakeIP."))
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            rows.forEachIndexed { index, (domain, ip) ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(domain, {
+                        if (it.length <= 253) rows = rows.toMutableList().also { list -> list[index] = it.trim() to ip }
+                    }, Modifier.weight(1.25f), singleLine = true, label = { Text(t("域名", "Hostname")) })
+                    OutlinedTextField(ip, {
+                        if (it.length <= 45) rows = rows.toMutableList().also { list -> list[index] = domain to it.trim() }
+                    }, Modifier.weight(1f), singleLine = true, label = { Text("IP") })
+                    IconButton(onClick = {
+                        rows = if (rows.size == 1) listOf("" to "") else rows.filterIndexed { i, _ -> i != index }
+                    }) {
+                        Icon(Ink.delete, t("删除第 ${index + 1} 条", "Remove entry ${index + 1}"), tint = colors.onSurfaceVariant)
+                    }
+                }
+            }
+            FilledTonalButton(onClick = { rows = rows + ("" to "") }, enabled = rows.size < 64, shape = CircleShape) {
+                Text(t("添加记录", "Add entry"))
+            }
+        }
+        if (prepared == null) Hint(t("域名或 IP 格式不正确。", "Invalid hostname or IP address."), true)
     }
 }
 

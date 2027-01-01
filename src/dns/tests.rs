@@ -879,3 +879,51 @@ async fn via_proxy_tunnels_udp_and_doh() -> Result<()> {
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn host_overrides_answer_before_fakeip_and_feed_dialing() -> Result<()> {
+    let dns = Dns::new(config(json!({
+        "servers": [{"tag": "default", "address": "udp://192.0.2.53"}],
+        "hosts": {"a.com": ["1.1.1.1"], "V6.Test.": ["2001:db8::5"]},
+        "fake_ip": {"ttl": 5}
+    })))?;
+    let a = ask(&dns, "a.com", RecordType::A).await;
+    assert_eq!(a.answers.len(), 1);
+    assert_eq!(
+        a.answers[0].data.ip_addr(),
+        Some("1.1.1.1".parse().unwrap())
+    );
+    let aaaa = ask(&dns, "a.com", RecordType::AAAA).await;
+    assert!(aaaa.answers.is_empty());
+    let v6 = ask(&dns, "v6.test", RecordType::AAAA).await;
+    assert_eq!(
+        v6.answers[0].data.ip_addr(),
+        Some("2001:db8::5".parse().unwrap())
+    );
+    let https = ask(&dns, "a.com", RecordType::HTTPS).await;
+    assert!(https.answers.is_empty());
+    // Other names still receive synthetic answers.
+    let other = ask(&dns, "other.test", RecordType::A).await;
+    assert!(other.answers[0].data.ip_addr().is_some_and(fake::in_pool));
+    // Direct dials resolve overridden names from the table.
+    assert_eq!(
+        dns.resolve("a.com").await?,
+        vec!["1.1.1.1".parse::<IpAddr>()?]
+    );
+    assert_eq!(
+        dns.resolve("v6.test").await?,
+        vec!["2001:db8::5".parse::<IpAddr>()?]
+    );
+    for bad in [
+        json!({"hosts": {"": ["1.1.1.1"]}}),
+        json!({"hosts": {"..": ["1.1.1.1"]}}),
+        json!({"hosts": {"a.com": []}}),
+        json!({"hosts": {"a.com": ["198.18.0.1"]}}),
+        json!({"hosts": {"a.com": ["224.0.0.1"]}}),
+    ] {
+        let mut value = bad;
+        value["servers"] = json!([{"tag": "default", "address": "udp://192.0.2.53"}]);
+        assert!(Dns::new(config(value)).is_err());
+    }
+    Ok(())
+}

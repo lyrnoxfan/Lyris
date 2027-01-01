@@ -16,7 +16,7 @@ use hickory_proto::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -72,6 +72,9 @@ pub struct DnsConfig {
     pub cache_capacity: usize,
     pub timeout_ms: u64,
     pub fake_ip: Option<FakeIpConfig>,
+    /// Static host overrides: canonical hostname -> addresses. Answered before
+    /// FakeIP and never forwarded upstream.
+    pub hosts: BTreeMap<String, Vec<IpAddr>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -122,6 +125,7 @@ impl Default for DnsConfig {
             cache_capacity: 512,
             timeout_ms: 3000,
             fake_ip: None,
+            hosts: BTreeMap::new(),
         }
     }
 }
@@ -181,6 +185,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn canonical(name: &Name) -> String {
     name.to_ascii().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn reply(request: &Message) -> Message {
@@ -357,6 +371,24 @@ impl Dns {
             config.servers.len() <= 32 && config.rules.len() <= 4096,
             "DNS configuration too large"
         );
+        ensure!(config.hosts.len() <= 4096, "too many host entries");
+        let mut hosts = BTreeMap::new();
+        for (name, ips) in std::mem::take(&mut config.hosts) {
+            let host = name.trim_end_matches('.').to_ascii_lowercase();
+            ensure!(valid_host(&host), "invalid host entry name");
+            ensure!(
+                !ips.is_empty() && ips.len() <= 8,
+                "invalid host entry addresses"
+            );
+            for ip in &ips {
+                ensure!(
+                    !fake::in_pool(*ip) && !ip.is_unspecified() && !ip.is_multicast(),
+                    "invalid host entry address"
+                );
+            }
+            hosts.insert(host, ips);
+        }
+        config.hosts = hosts;
         if config.servers.is_empty() {
             config.servers.push(DnsServer {
                 tag: "system".into(),
@@ -560,6 +592,31 @@ impl Dns {
         ) {
             return Ok(reply(request));
         }
+        if let Some(ips) = self.config.hosts.get(&host) {
+            let mut answer = reply(request);
+            if matches!(qtype, RecordType::A | RecordType::AAAA) {
+                for ip in ips {
+                    match (qtype, ip) {
+                        (RecordType::A, IpAddr::V4(v4)) => {
+                            answer.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::A(A(*v4)),
+                            ));
+                        }
+                        (RecordType::AAAA, IpAddr::V6(v6)) => {
+                            answer.add_answer(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::AAAA(AAAA(*v6)),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Ok(answer);
+        }
         if path.fake_ip {
             match qtype {
                 RecordType::A | RecordType::AAAA => {
@@ -687,6 +744,20 @@ impl Dns {
     /// Resolve a dial target without consulting FakeIP. Only records on the
     /// requested name's CNAME chain may become socket destinations.
     async fn family(&self, mut name: Name, kind: RecordType) -> Result<Vec<IpAddr>> {
+        if let Some(ips) = self.config.hosts.get(&canonical(&name)) {
+            let mut out = Vec::new();
+            for ip in ips {
+                let family = (kind == RecordType::A && ip.is_ipv4())
+                    || (kind == RecordType::AAAA && ip.is_ipv6());
+                if family
+                    && !(self.config.strategy == Strategy::Ipv6Only && ip.to_canonical().is_ipv4())
+                    && !out.contains(ip)
+                {
+                    out.push(*ip);
+                }
+            }
+            return Ok(out);
+        }
         // A CNAME chain is a continuation of the original request. Changing
         // resolver groups mid-chain can leak a private alias to the OS resolver.
         let route = self.route(&canonical(&name));

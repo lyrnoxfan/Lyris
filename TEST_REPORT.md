@@ -1,3 +1,8 @@
+# 0.4.18 验证记录
+
+- Rust：新增 `dns::tests::host_overrides_answer_before_fakeip_and_feed_dialing`（Host DNS 优先于 FakeIP、A/AAAA/HTTPS 处理、直连解析、非法条目拒绝）；全套 lib/bin 与端到端脚本通过。
+- Android 单元测试 35 项通过：Host DNS 条目往返与校验、DNS 选项（自动/自定义）、全局代理文案、Host DNS 面板。
+
 # 0.4.17 验证记录
 
 - Android 单元测试 34 项全部通过：DNS 选项识别与往返（自动/自定义 IP/DoT/Host DNS/旧 JSON）、接管模式下 FakeIP 与 Host DNS 的取舍、节点卡片测速显示、链式代理菜单与编辑器。
