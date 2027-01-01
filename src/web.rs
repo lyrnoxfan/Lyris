@@ -18,6 +18,10 @@ use tokio::{
 };
 
 pub const EXPORT: &[u8] = b"EXPORTER-Channel-Binding";
+// Keep the outer HTTP/3 path at the QUIC minimum. Paths that fragment or drop
+// larger UDP datagrams can complete the 1200-byte handshake and then black-hole
+// application streams at a larger initial MTU.
+pub(crate) const H3_INITIAL_MTU: u16 = 1200;
 pub fn selected(node: &Node) -> bool {
     matches!(node.transport.as_str(), "h2" | "h3" | "https")
 }
@@ -553,6 +557,11 @@ async fn h3_connect(node: &Node, settings: &lyris::fec::Settings) -> Result<Sess
     ));
     let mut transport = quinn::TransportConfig::default();
     settings.apply(&mut transport);
+    // Pin the MTU for this HTTP transport; path black holes after a larger
+    // probe are worse than the small framing overhead at the QUIC minimum.
+    transport
+        .initial_mtu(H3_INITIAL_MTU)
+        .mtu_discovery_config(None);
     qc.transport_config(Arc::new(transport));
     let (conn, ep) = tunnel::race_quic(addrs, |addr| {
         let config = qc.clone();
@@ -630,22 +639,24 @@ struct PoolState {
 impl PoolState {
     fn use_h2(&self, transport: &str) -> bool {
         transport == "h2"
-            || (transport == "https"
+            || (matches!(transport, "https" | "h3")
                 && self
                     .retry_h3
                     .is_some_and(|until| until > tokio::time::Instant::now()))
     }
 }
 #[tokio::test]
-async fn cooldown_only_affects_auto_transport_until_network_change() {
+async fn cooldown_switches_https_and_h3_to_h2_until_network_change() {
     let pool = Pool::default();
     {
         let mut state = pool.state.lock().await;
         state.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
         assert!(state.use_h2("https"));
-        assert!(!state.use_h2("h3"));
+        assert!(state.use_h2("h3"));
+        assert!(state.use_h2("h2"));
         state.retry_h3 = Some(tokio::time::Instant::now());
         assert!(!state.use_h2("https"));
+        assert!(!state.use_h2("h3"));
         state.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
     }
     pool.clear().await;
@@ -667,11 +678,7 @@ impl Pool {
         } else {
             match h3_connect(node, settings).await {
                 Ok(s) => s,
-                Err(e)
-                    if node.transport == "https"
-                        && e.downcast_ref::<std::io::Error>()
-                            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
-                {
+                Err(_) if matches!(node.transport.as_str(), "https" | "h3") => {
                     fell_back = true;
                     h2_connect(&node.addr, &node.server_name).await?
                 }
@@ -793,27 +800,44 @@ impl Pool {
         node: &Node,
         settings: &lyris::fec::Settings,
         tls: Arc<rustls::ClientConfig>,
-        req: Request,
+        mut req: Request,
     ) -> Result<Stream> {
-        let session = timeout(SETUP, self.session(node, settings, tls, true)).await??;
-
-        let result = match timeout(SETUP, async {
-            let mut stream = session.request("/stream", None, Some(&req)).await?;
-            wire::reply(&mut stream).await?;
-            Ok::<Stream, anyhow::Error>(stream)
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!("HTTPS flow setup timed out")),
-        };
-        if result.is_err() {
+        for attempt in 0..2 {
+            let retry = (attempt == 0).then(|| req.clone());
+            let session = timeout(SETUP, self.session(node, settings, tls.clone(), true)).await??;
+            let result = match timeout(SETUP, async {
+                let mut stream = session.request("/stream", None, Some(&req)).await?;
+                wire::reply(&mut stream).await?;
+                Ok::<Stream, anyhow::Error>(stream)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!("HTTPS flow setup timed out")),
+            };
+            if result.is_ok() {
+                return result;
+            }
             // Stop routing new flows onto a session whose handshake or reply
             // stalled. Active streams hold their own SessionKeepalive refs.
             let mut cache = self.state.lock().await;
             cache.sessions.retain(|s| !Arc::ptr_eq(s, &session));
+            let h3 = matches!(session.sender, Sender::H3(_));
+            if h3 && matches!(node.transport.as_str(), "https" | "h3") {
+                // A reachable QUIC handshake can still deliver unusable DNS or
+                // application streams. Retire H3 for this generation and retry
+                // the same request over a clean H2 session.
+                cache.sessions.retain(|s| matches!(s.sender, Sender::H2(_)));
+                cache.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+                drop(cache);
+                if let Some(retry) = retry {
+                    req = retry;
+                    continue;
+                }
+            }
+            return result;
         }
-        result
+        unreachable!()
     }
 }
 

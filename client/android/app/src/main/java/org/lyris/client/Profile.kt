@@ -349,8 +349,14 @@ data class Profile(
             .put("rules", JSONArray(rules)).put("max_connections", limits)
             .put("upstreams", JSONObject(upstreams)).apply {
                 if (root) put("guard", File(dir, "guard.sock").absolutePath)
-                if (rootDomainDns) put("dns", JSONObject().put("fake_ip", JSONObject().put("ttl", 5)))
-                else if (dns.isNotBlank()) put("dns", JSONObject(dns))
+                if (root && mode != "direct" && dns.isBlank()) {
+                    // Root interception must not depend on synthetic IPv6 routes.
+                    // Apps use the IPv4 synthetic/direct path while the exit
+                    // server still resolves and reaches IPv6-only destinations.
+                    put("dns", JSONObject().put("strategy", "ipv4_only").apply {
+                        if (rootDomainDns) put("fake_ip", JSONObject().put("ttl", 5))
+                    })
+                } else if (dns.isNotBlank()) put("dns", JSONObject(dns))
                 if (preset == "custom") put("custom", JSONObject(custom))
             }.toString().also { require(it.toByteArray().size <= MAX_CONFIG) }
     }

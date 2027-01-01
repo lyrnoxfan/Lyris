@@ -1,7 +1,7 @@
 //! Direct HTTPS termination. Authorization belongs to a physical TLS connection,
 //! never an IP address, client-supplied session ID, or shared upstream pool.
 use super::*;
-use crate::web::{EXPORT, h2_pipe, h3_server};
+use crate::web::{EXPORT, H3_INITIAL_MTU, h2_pipe, h3_server};
 use bytes::{Buf, Bytes};
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -86,6 +86,7 @@ pub(super) fn configs(
     ));
     let mut t = quinn::TransportConfig::default();
     settings.apply(&mut t);
+    t.initial_mtu(H3_INITIAL_MTU).mtu_discovery_config(None);
     t.max_concurrent_bidi_streams((max_connections.clamp(1, 65536) as u32).into());
     qc.transport_config(Arc::new(t));
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];

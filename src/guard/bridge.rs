@@ -221,7 +221,7 @@ impl Files {
             pins: PathBuf::from(format!("/sys/fs/bpf/lyris_{uid}_{tag}")),
         }
     }
-    fn command(&self, mode: &str, gid: Option<u32>) -> Result<Command> {
+    fn command(&self, mode: &str, gid: Option<u32>, dns_enhancement: bool) -> Result<Command> {
         ensure!(cfg!(target_os = "android"), "Android bridge only");
         let exe = std::env::current_exe()?;
         ensure!(
@@ -243,6 +243,7 @@ impl Files {
             .stderr(Stdio::null())
             .args([mode, "--config"])
             .arg(&self.config);
+        add_dns_enhancement(&mut cmd, dns_enhancement);
         if mode != "--probe" {
             cmd.arg("--pid").arg(&self.pid);
         }
@@ -266,12 +267,17 @@ impl Files {
         Ok(cmd)
     }
 }
+fn add_dns_enhancement(cmd: &mut Command, enabled: bool) {
+    if enabled {
+        cmd.arg("--dns-enhancement");
+    }
+}
 pub(super) fn cleanup(uid: u32, tag: u32) -> Result<()> {
     let files = Files::new(uid, tag);
     let armed = files.pid.with_extension("armed");
     if armed.exists() {
         ensure!(
-            files.command("--stop", None)?.status()?.success(),
+            files.command("--stop", None, false)?.status()?.success(),
             "bridge cleanup failed"
         );
         fs::remove_file(armed)?;
@@ -464,12 +470,12 @@ pub(super) async fn start(
 ) -> Result<tokio::process::Child> {
     daemon::stage(b'B')?;
     let files = Files::new(opt.uid, tag);
-    let probe = files.command("--probe", Some(opt.uid))?;
     // Reserve one port for both families and protocols while config files are
     // staged and the helper performs its BPF probe. The previous code dropped
     // these sockets before a multi-second --probe, allowing another local
     // service to steal the candidate and make Root startup fail nondeterministically.
     let bridge = pick_bridge_port(port, ipv6)?;
+    let probe = files.command("--probe", Some(opt.uid), bridge.ipv6)?;
     fs::DirBuilder::new().mode(0o700).create(&files.pins)?;
     crate::identity::private(
         &files.config,
@@ -497,7 +503,8 @@ pub(super) async fn start(
     daemon::stage(b'D')?;
     // Probe is read-only. Only a launch attempt requires a matching --stop.
     crate::identity::private(&files.pid.with_extension("armed"), &tag)?;
-    let mut start = tokio::process::Command::from(files.command("--start", Some(opt.uid))?);
+    let mut start =
+        tokio::process::Command::from(files.command("--start", Some(opt.uid), bridge.ipv6)?);
     // bpf2socks owns bind/listen and does not accept inherited descriptors;
     // prepare the command while reserved, then release immediately before exec.
     drop(bridge);
@@ -964,6 +971,22 @@ mod tests {
         assert!(reservation._tcp6.is_none() && reservation._udp6.is_none());
         assert!(std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, reservation.port)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn bridge_config_requires_dns_enhancement_for_ipv6_dns_hijack() {
+        let files = Files::new(10101, 3);
+        let token = "00112233445566778899aabbccddeeff";
+        let v6 = config(10101, true, true, 8088, 12345, token, &files);
+        assert_eq!(v6["enableDnsHijack"], true);
+        let v4 = config(10101, true, false, 8088, 12345, token, &files);
+        assert_eq!(v4["enableDnsHijack"], false);
+        let mut args = Command::new("bpf2socks");
+        add_dns_enhancement(&mut args, true);
+        assert!(args.get_args().any(|arg| arg == "--dns-enhancement"));
+        let mut no_args = Command::new("bpf2socks");
+        add_dns_enhancement(&mut no_args, false);
+        assert_eq!(no_args.get_args().count(), 0);
     }
 
     #[test]

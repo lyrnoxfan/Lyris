@@ -138,7 +138,8 @@ def resolve(host, tcp, mark=None):
 def root_web(tmp, stack, node, stream, packet, logs):
     """Feed the Root Unix bridge from UID 0 inside the isolated namespace."""
     save(tmp / "root.json", dict(mode="proxy", nodes=[node], transparent=True,
-         guard="guard.sock", preset=os.getenv("LYRIS_VPN_PRESET", "auto"), dns={"fake_ip": {"ttl": 5}}))
+         guard="guard.sock", preset=os.getenv("LYRIS_VPN_PRESET", "auto"),
+         dns={"strategy": "ipv4_only", "fake_ip": {"ttl": 5}}))
     proc = launch(tmp, "client", "root.json")
     stack.callback(stop, proc)
     guard = tmp / "guard.sock"

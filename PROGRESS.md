@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.4.1：修复 Root 下 bpf2socks 缺 `--dns-enhancement` 导致 DNS 绕过与 FakeIP 失效；Root 默认 DNS 改用 IPv4-only，避免依赖设备 IPv6 token 路由；HTTPS V2 HTTP/3 初始 MTU 改为 1200，手动 `h3` 与 `https` 在握手或流失败时自动回退 H2 并重试当前流。真机效果待用户复测。
 - 0.4.0：已发布。服务端、核心与 Root bridge 的独立 DNS 余量及热重载复用；VPN TUN 分协议有界调度/背压；Root bpf2socks 有界 UDP 桥接和只含聚合计数的健康 IPC；Android 连接质量诊断。TCP/UDP 满载 DNS、重载与名额释放测试三轮通过；完整 `scripts/verify.sh`、Rust strict Clippy 与全 Rust 测试通过；ARM64 交叉构建、Android 单测、正式签名和 Release 资产校验全部通过。本机 socketpair 数据不得外推到 Android/公网。
 - 0.3.30：IPv6 helper listener option denied/unsupported 显示专用 guard_ipv6，避免在仍存在 IPv6 网络但透明 socket 权限缺失时无声降级；Android stage whitelist 同步覆盖。
 - 0.3.29 准备中：IPv4-only fallback 仅在 IPv6 family 不存在时触发；IPv6 socket option 权限/协议错误显式报错，避免活跃 IPv6 network 下静默漏接管。

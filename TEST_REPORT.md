@@ -1,3 +1,9 @@
+# 0.4.1 验证记录
+
+- Root：bpf2socks 配置与启动参数统一在 IPv6 DNS 拦截可用时传 `--dns-enhancement`；回归测试校验配置开关和命令行参数。Android Profile 测试覆盖 Root 代理/大陆/规则默认 DNS 强制 `ipv4_only`，自定义 DNS 不受覆盖。
+- 传输：HTTPS V2 客户端与服务端 H3 显式使用 `initial_mtu(1200)`；Pool 冷却测试覆盖 `h3` 与 `https` 切换到 H2，流建立失败会清理 H3 会话并重试一次。`tests/web.py` 的 H2/H3/https 与两跳用例通过。
+- 限制：以上为本机回环与单元验证；Root 真机 bpf2socks 内核拦截、DNS 策略、H3 丢包路径仍需手机复测。
+
 # 0.4.0 开发验证记录
 
 - Root 内部健康 IPC 扩展为独立握手（opcode 5）和定长聚合报告（opcode 6、IPv6 标志、两个大端 64 位计数）；兼容旧 opcode 1 会话。网络变更 opcode 4 不被报告覆盖，断开时清除 Root 状态。单元测试覆盖握手、报告解析/截断与会话清理。

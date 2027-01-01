@@ -13,11 +13,14 @@ class ProfileTest {
         val p = Profile(nodes = listOf(node("entry")), root = true)
         fun config(profile: Profile) = JSONObject(profile.runtime(File("/private")))
         assertEquals(5, config(p).getJSONObject("dns").getJSONObject("fake_ip").getInt("ttl"))
-        assertFalse(config(p).getJSONObject("dns").has("strategy"))
+        assertEquals("ipv4_only", config(p).getJSONObject("dns").getString("strategy"))
         assertFalse(config(p.copy(root = false, vpn = true)).has("dns"))
-        for (mode in listOf("rules", "direct", "mainland")) {
-            assertFalse(config(p.copy(mode = mode)).has("dns"))
+        for (mode in listOf("rules", "mainland")) {
+            val dns = config(p.copy(mode = mode)).getJSONObject("dns")
+            assertEquals("ipv4_only", dns.getString("strategy"))
+            assertFalse(dns.has("fake_ip"))
         }
+        assertFalse(config(p.copy(mode = "direct")).has("dns"))
         val custom = p.copy(dns = """{"strategy":"ipv4_only"}""")
         assertFalse(config(custom).getJSONObject("dns").has("fake_ip"))
         assertEquals("ipv4_only", config(custom).getJSONObject("dns").getString("strategy"))

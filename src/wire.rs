@@ -81,7 +81,7 @@ impl Target {
         Self::new(host, r.read_u16().await?)
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Hello { version: u8, datagram: bool },

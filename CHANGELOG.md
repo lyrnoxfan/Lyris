@@ -1,3 +1,9 @@
+# 0.4.1
+
+- Root/bpf2socks：IPv6 DNS 拦截开启时向 `--probe`、`--start` 传递 `--dns-enhancement`，让所有未标记的首选 DNS 真正经过核心而不是绕过私有 CIDR 策略。
+- Root 默认 DNS（未设置自定义 DNS 的代理/大陆/规则模式）固定使用 IPv4 解析与 IPv4 FakeIP；应用连接不再依赖手机侧 IPv6 token 路由，出口仍按域名双栈解析。
+- HTTPS V2 的 HTTP/3 初始 MTU 降到 1200 字节，避免能完成握手但后续 UDP 被路径 MTU 丢弃；手动选 `h3` 或 `https` 时，HTTP/3 建连或流建立失败都会回退 HTTP/2，并重试当前失败的流一次。
+
 # 0.4.0
 
 - VPN TUN 入站、TCP/UDP 出站队列按协议隔离并共享 2048 帧硬上限；批量读写让出 Tokio，背压时等待消费而非忙轮询。UDP 新会话先验证首包预算，预算耗尽时释放流名额，不建立空队列/任务。Root 继续只使用 bpf2socks。

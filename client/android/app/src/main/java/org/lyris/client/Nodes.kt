@@ -573,8 +573,8 @@ private const val CHAINS = "\u0000"
                 caption = { if (it == "quic") "UDP · QUIC" else label(it) }) { transport = it }
             Hint(when (transport) {
                 "h2" -> t("TCP · 复用安全连接", "TCP · Multiplexed HTTPS")
-                "h3" -> t("UDP · HTTP/3 多路复用", "UDP · Multiplexed HTTP/3")
-                "https" -> t("先试 HTTP/3，连接超时后尝试 HTTP/2", "Try HTTP/3, then HTTP/2 on timeout")
+                "h3" -> t("UDP · HTTP/3，失败后回退 HTTP/2", "UDP · HTTP/3, falling back to HTTP/2 on failure")
+                "https" -> t("优先 HTTP/3，失败后回退 HTTP/2", "Prefer HTTP/3, falling back to HTTP/2 on failure")
                 "tcp" -> t("TLS 1.3 · TCP 隧道，适合 UDP 受限的网络", "TLS 1.3 over TCP for networks with restricted UDP")
                 "quic" -> t("QUIC 使用 UDP，支持多路复用", "QUIC multiplexes streams over UDP")
                 else -> t("先尝试 QUIC，连接超时后再用 TCP", "Try QUIC first, then TCP on timeout")
