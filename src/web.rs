@@ -28,6 +28,9 @@ const H3_HEADER_BUDGET: Duration = Duration::from_secs(2);
 const H2_HEADER_BUDGET: Duration = Duration::from_secs(5);
 const FLOW_BUDGET: Duration = Duration::from_secs(12);
 const H3_ESTABLISH_BUDGET: Duration = Duration::from_secs(4);
+// One TCP/TLS/session attempt. A lost SYN or a stalled handshake on a long
+// path must not consume the whole flow budget; retry on a fresh socket.
+const ESTABLISH_ATTEMPT_BUDGET: Duration = Duration::from_secs(4);
 #[derive(Debug)]
 struct HttpRefused(u16);
 impl std::fmt::Display for HttpRefused {
@@ -645,7 +648,13 @@ fn pool_limit(use_h2: bool, settings: &lyris::fec::Settings) -> usize {
         return 1;
     }
     if use_h2 {
-        if settings.window_mib >= 16 { 6 } else { 4 }
+        if settings.window_mib >= 16 {
+            64
+        } else if settings.window_mib >= 4 {
+            8
+        } else {
+            1
+        }
     } else if settings.window_mib >= 16 {
         3
     } else {
@@ -722,6 +731,46 @@ impl Pool {
         settings: &lyris::fec::Settings,
         tls: Arc<rustls::ClientConfig>,
         use_h2: bool,
+        deadline: Instant,
+    ) -> Result<Arc<Session>> {
+        let mut last: Option<anyhow::Error> = None;
+        for attempt in 0..2 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let budget = remaining.min(ESTABLISH_ATTEMPT_BUDGET);
+            match timeout(
+                budget,
+                Self::establish_once(node, settings, tls.clone(), use_h2),
+            )
+            .await
+            {
+                Ok(Ok(session)) => return Ok(session),
+                Ok(Err(err)) => last = Some(err),
+                Err(_) => {
+                    last = Some(anyhow::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "HTTPS session attempt timed out",
+                    )))
+                }
+            }
+            if attempt == 0 {
+                tracing::debug!("HTTPS session setup failed; retrying on a fresh connection");
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTPS session setup timed out",
+            ))
+        }))
+    }
+    async fn establish_once(
+        node: &Node,
+        settings: &lyris::fec::Settings,
+        tls: Arc<rustls::ClientConfig>,
+        use_h2: bool,
     ) -> Result<Arc<Session>> {
         let session = if use_h2 {
             h2_connect(&node.addr, &node.server_name).await?
@@ -776,8 +825,11 @@ impl Pool {
             let tls = tls.clone();
             cache.expanding.spawn(async move {
                 let deadline = Instant::now() + OPEN_BUDGET;
-                let session =
-                    timeout_at(deadline, Self::establish(&node, &settings, tls, use_h2)).await??;
+                let session = timeout_at(
+                    deadline,
+                    Self::establish(&node, &settings, tls, use_h2, deadline),
+                )
+                .await??;
                 Ok(session)
             });
         }
@@ -812,12 +864,16 @@ impl Pool {
             // Serialize the first handshake. No active connection means a
             // burst of cold flows must not all bypass the pool size limit.
             let session = if want_h2 {
-                timeout_at(deadline, Self::establish(node, settings, tls.clone(), true)).await??
+                timeout_at(
+                    deadline,
+                    Self::establish(node, settings, tls.clone(), true, deadline),
+                )
+                .await??
             } else if matches!(node.transport.as_str(), "https" | "h3") {
                 let h3_deadline = deadline.min(Instant::now() + H3_ESTABLISH_BUDGET);
                 let attempt = timeout_at(
                     h3_deadline,
-                    Self::establish(node, settings, tls.clone(), false),
+                    Self::establish_once(node, settings, tls.clone(), false),
                 )
                 .await;
                 match attempt {
@@ -828,20 +884,26 @@ impl Pool {
                     Ok(Err(err)) => {
                         tracing::debug!(%err, "H3 session failed; retrying H2");
                         cache.fallback_h3(&self.stats);
-                        timeout_at(deadline, Self::establish(node, settings, tls.clone(), true))
-                            .await??
+                        timeout_at(
+                            deadline,
+                            Self::establish(node, settings, tls.clone(), true, deadline),
+                        )
+                        .await??
                     }
                     Err(_) => {
                         tracing::debug!("H3 session setup timed out; retrying H2");
                         cache.fallback_h3(&self.stats);
-                        timeout_at(deadline, Self::establish(node, settings, tls.clone(), true))
-                            .await??
+                        timeout_at(
+                            deadline,
+                            Self::establish(node, settings, tls.clone(), true, deadline),
+                        )
+                        .await??
                     }
                 }
             } else {
                 timeout_at(
                     deadline,
-                    Self::establish(node, settings, tls.clone(), false),
+                    Self::establish(node, settings, tls.clone(), false, deadline),
                 )
                 .await??
             };
@@ -852,7 +914,11 @@ impl Pool {
             // independent TCP/QUIC connections instead of pinning onto one flow.
             if scale {
                 let limit = pool_limit(is_h2, settings);
-                let warm = (limit - 1).min(if is_h2 { 3 } else { 1 });
+                let warm = (limit - 1).min(if is_h2 {
+                    if limit >= 16 { 8 } else { 3 }
+                } else {
+                    1
+                });
                 Self::spawn_extra(&mut cache, node, settings, &tls, is_h2, warm);
             }
             return Ok(session);
@@ -894,20 +960,38 @@ impl Pool {
         let deadline = start + OPEN_BUDGET;
         let hard_limit = start + FLOW_BUDGET;
         for attempt in 0..2 {
-            let session = timeout_at(
+            let session = match timeout_at(
                 deadline,
                 self.session(node, settings, tls.clone(), true, deadline),
             )
             .await
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result)
-            .inspect_err(|e| {
-                if e.is::<tokio::time::error::Elapsed>() {
+            {
+                Ok(Ok(session)) => session,
+                Ok(Err(err)) => {
+                    let timed_out = err.is::<tokio::time::error::Elapsed>()
+                        || err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+                    if timed_out {
+                        self.stats
+                            .web_session_timeouts
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if attempt == 0 && Instant::now() + Duration::from_millis(1500) < deadline {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => {
                     self.stats
                         .web_session_timeouts
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if attempt == 0 && Instant::now() + Duration::from_millis(1500) < deadline {
+                        continue;
+                    }
+                    return Err(anyhow::Error::from(err));
                 }
-            })?;
+            };
             // A refusal answers this one request: the destination or the peer's
             // own capacity is the problem, not the shared session. Only a
             // broken or timed-out stream may retire the session, otherwise one

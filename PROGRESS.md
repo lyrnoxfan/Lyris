@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.4.14：HTTPS v2 会话建立改为 4 秒单次尝试 + 新连接重试，开流阶段可重试失败的会话建立；H2 performance 池 64（预热 8）、balanced 8、power 1，H3 维持 3。真机本地代理 H2 8/16/32 流 640/795/939 Mbps（0.4.13 为 474/501）。新增 tests/web_session_retry.py。Root 真机与 VPN 模式吞吐待部署后复测。
 - 0.4.13：针对 bpf2socks/H2 本地建连超时，区分 H2/H3 头等待，保留活跃连接，拆分阶段计数，恢复大块发送预留。新增 2.7 秒短停顿和并发回归。真机连通与吞吐待验证。
 - 0.4.12：HTTPS v2 开流头超时单独计时，旧 H2 连接静默时更换连接，H3 可在当前请求回退，H2 按需预留发送窗口。已建立的 TCP 不做数据重放。
 - 0.4.11：保守撤回 0.4.9 的 H2 64/128 MiB 窗口与 0.4.10 原生 QUIC TCP 池，恢复 0.4.8 传输源码基线。两份 0.4.10 诊断记录了 H2 18/44 次建流失败（13 timeout、1 refused、1 DNS、3 未归类）和 H3 15/163 次失败（11 refused、2 timeout、1 DNS、1 blocked），但计数不足以证明 H2 窗口导致故障：TCP timeout 混合服务端拒绝码 6 与客户端建流 timeout；H3 DNS failure 是 DNS 回答错误计数；Root queue/send drop 均为 0 也不能排除出口失败。H2 窗口和 QUIC 池实验均回退；尚未声称公网根因已定位或修复。

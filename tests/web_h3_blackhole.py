@@ -227,7 +227,7 @@ def run(tmp, stack):
     assert summary(guard)["web_header_timeouts"] == 0
     print("PASS HTTP/2 survives 2.7s pause without reconnect", flush=True)
 
-    # The performance pool can warm up to six independent connections.
+    # The performance pool warms eight connections and grows under burst up to 64.
     from concurrent.futures import ThreadPoolExecutor
 
     relay = Relay(stack, sp)
@@ -242,7 +242,7 @@ def run(tmp, stack):
             assert job.result()[:2] == ("ok", payload), (job.result()[0], payload)
     report = summary(guard)
     assert report["root_tcp_opened"] == 35 and report["root_tcp_failures"] == 0
-    assert relay.tcp_accepts <= 6 and report["web_header_timeouts"] == 0
+    assert relay.tcp_accepts <= 64 and report["web_header_timeouts"] == 0
     print("PASS 34 concurrent Root H2 opens after a 2.7s pause", flush=True)
 
     # 5) Freeze all existing TCP connections without a FIN or RST.
