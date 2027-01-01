@@ -404,15 +404,7 @@ fn pick_bridge_port(socks_port: u16, ipv6: bool) -> Result<BridgePortReservation
 fn ipv6_option_unavailable(error: &std::io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(
-            libc::EAFNOSUPPORT
-                | libc::EPROTONOSUPPORT
-                | libc::EADDRNOTAVAIL
-                | libc::ENOPROTOOPT
-                | libc::EINVAL
-                | libc::EPERM
-                | libc::EACCES
-        )
+        Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::EADDRNOTAVAIL)
     )
 }
 
@@ -451,7 +443,7 @@ pub(super) fn ipv6_listeners_supported() -> Result<bool> {
                     if ipv6_option_unavailable(&error) {
                         return Ok(false);
                     }
-                    return Err(error.into());
+                    return Err(error).context("bpf2socks IPv6 UDP listener option unavailable");
                 }
             }
         }
@@ -922,22 +914,26 @@ mod tests {
     }
 
     #[test]
-    fn missing_ipv6_helper_socket_options_select_ipv4_fallback() {
+    fn ipv4_fallback_requires_missing_ipv6_family() {
         for errno in [
             libc::EAFNOSUPPORT,
             libc::EPROTONOSUPPORT,
             libc::EADDRNOTAVAIL,
-            libc::ENOPROTOOPT,
-            libc::EINVAL,
-            libc::EPERM,
-            libc::EACCES,
         ] {
             assert!(ipv6_option_unavailable(&std::io::Error::from_raw_os_error(
                 errno
             )));
         }
-        assert!(!ipv6_option_unavailable(
-            &std::io::Error::from_raw_os_error(libc::ECONNREFUSED)
-        ));
+        for errno in [
+            libc::ENOPROTOOPT,
+            libc::EINVAL,
+            libc::EPERM,
+            libc::EACCES,
+            libc::ECONNREFUSED,
+        ] {
+            assert!(!ipv6_option_unavailable(
+                &std::io::Error::from_raw_os_error(errno)
+            ));
+        }
     }
 }

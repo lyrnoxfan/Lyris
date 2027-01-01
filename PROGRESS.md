@@ -1,5 +1,6 @@
 # 开发状态 · Working state
 
+- 0.3.29 准备中：IPv4-only fallback 仅在 IPv6 family 不存在时触发；IPv6 socket option 权限/协议错误显式报错，避免活跃 IPv6 network 下静默漏接管。
 - 0.3.28 准备中：IPv6 capability probe 补测 bpf2socks UDP listener 的 IPV6_TRANSPARENT / IPV6_RECVPKTINFO；仅在 helper 真正具备 listener 所需能力时启用 IPv6 bridge。
 - 0.3.27：已发布，Root 在 IPv6 socket/路由族不可用时走纯 IPv4 bpf2socks 配置并记录 IPv4-only journal；新增配置与恢复测试。Android IPv4-only 真机仍待设备验证。
 - 0.3.26：已发布，TUN UDP writer 对已排队数据报批量 flush；128 包无损且计数 Sink 实测 2 次 flush。稀疏流量立即发出。网络/Root 稳定性与 TCP socket admission 继承 0.3.25。

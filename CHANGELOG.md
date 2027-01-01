@@ -1,6 +1,10 @@
+# 0.3.29
+
+- Only IPv6 family-absence errors select the IPv4-only bridge. Missing/denied `IPV6_TRANSPARENT` or `IPV6_RECVPKTINFO` now surfaces an explicit startup diagnostic instead of silently disabling IPv6 capture while an IPv6 network may still be active.
+
 # 0.3.28
 
-- IPv6 fallback preflight now probes the exact IPv6 transparent/PktInfo socket options used by bpf2socks' UDP listener, as well as socket creation and bind. A missing/denied helper prerequisite selects the IPv4-only bridge before the helper probe/start rather than passing a false-positive capability result to the helper.
+- IPv6 fallback preflight probes exact IPv6 transparent/PktInfo socket options used by the bpf2socks UDP listener, as well as socket creation and bind.
 - IPv4-only mode leaves port 53 under the regular UID/LAN policy (IPv4 DNS interception works; with LAN bypass enabled, private resolver destinations may be direct). IPv4-only journal cleanup continues to skip IPv6 token-route removal.
 
 # 0.3.27
