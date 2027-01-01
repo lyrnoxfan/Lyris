@@ -5,7 +5,7 @@
 - 0.3.26 UDP batching: `udp_writer` 首包立即进入 sink，再排空最多 63 个现有队列项后 flush；128 个已排队 UDP 数据报顺序/字节内容逐个对账；计数型 Sink 直接统计 `poll_flush`，确认实际恰为 2 次 flush。该模型仅证实本地无损及 flush amortization，不等于 Android 公网吞吐数值。
 
 - 本机 socketpair 的窗口调整实验没有测出稳定收益。TUN TCP 和 VPS 隧道是两段不同的连接，计算 TUN 的带宽时延积时使用 VPS 的 RTT 并不能解释手机约 150 Mbps 的现象。保留原默认窗口，后续分别测 TUN、外层传输与真实端到端吞吐。
-- 回归覆盖全局 UDP 配额耗尽时的 TCP 数据转发、bridge 预留期间的双栈 TCP/UDP 绑定，以及默认出口短暂断开时的事件合并。TUN 容量用本地栈验证：单槽位下，第一条尚未完成握手的连接占用名额，第二条不再分配协议栈 TCP socket；同 tuple SYN 重传不会创建第二个 stream，RST/Closed 后新 tuple 可以复用名额。设备 Root/eBPF 数据面未在本机验证。
+- 回归覆盖全局 UDP 配额耗尽时的 TCP 数据转发、bridge 预留期间的双栈 TCP/UDP 绑定，以及默认出口短暂断开时的事件合并。TUN 容量用本地栈验证：单槽位下，第一条尚未完成握手的连接占用名额，第二条不再分配协议栈 TCP socket；同 tuple SYN 重传不会创建第二个 stream，RST/Closed 后新 tuple 可以复用名额；32 次连续短连接 churn 也全部回收。设备 Root/eBPF 数据面未在本机验证。
 
 - 0.3.24 热修复验证：`cargo clippy --all-targets -- -D warnings`、`cargo test --locked`（39 库 + 29 二进制测试，1 个专项默认忽略）、`bash scripts/verify.sh` 退出码 0；Android `:app:testDebugUnitTest :app:lintDebug` 成功。重点覆盖旧 Root journal 迁移清理、无 journal 孤儿规则扫描、UID 0 DNS 放行和 bpf2socks token 监听地址。
 

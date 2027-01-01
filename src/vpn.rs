@@ -529,6 +529,63 @@ mod tun_throughput_bench {
     }
 
     #[tokio::test]
+    async fn tun_tcp_admission_recycles_during_short_connection_churn() -> Result<()> {
+        use std::time::Duration;
+
+        let (mut stack, runner, _, listener) = StackBuilder::default()
+            .enable_tcp(true)
+            .tcp_socket_limit(1)
+            .mtu(MTU)
+            .build()?;
+        let mut listener = listener.context("missing TCP listener")?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(runner.context("missing TCP runner")?);
+        for index in 0..32u16 {
+            let port = 45700 + index;
+            stack
+                .send(segment(
+                    [10, 77, 0, 2],
+                    [192, 0, 2, 1],
+                    port,
+                    443,
+                    1000,
+                    0,
+                    0x02,
+                    65535,
+                    true,
+                    &[],
+                ))
+                .await?;
+            let (stream, src, _) = timeout(Duration::from_secs(2), listener.next())
+                .await?
+                .context("churn SYN lost its admission slot")?;
+            assert_eq!(src.port(), port);
+            let syn_ack = timeout(Duration::from_secs(2), stack.next())
+                .await?
+                .context("churn SYN-ACK missing")??;
+            let ihl = usize::from(syn_ack[0] & 0x0f) * 4;
+            let server_seq = u32::from_be_bytes(syn_ack[ihl + 4..ihl + 8].try_into()?);
+            stack
+                .send(segment(
+                    [10, 77, 0, 2],
+                    [192, 0, 2, 1],
+                    port,
+                    443,
+                    1001,
+                    server_seq.wrapping_add(1),
+                    0x14,
+                    65535,
+                    false,
+                    &[],
+                ))
+                .await?;
+            drop(stream);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn tun_tcp_admission_keeps_builder_unlimited_by_default() -> Result<()> {
         use std::time::Duration;
 
