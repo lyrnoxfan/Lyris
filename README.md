@@ -2,7 +2,7 @@
 
 面向中国大陆网络环境优化的自托管代理。服务端单二进制运行，支持 TLS 1.3 双向认证与 HTTPS V2（443 同端口真实网页伪装），Android 端一个 APK 即可连接，支持免 Root 的 VPN 及 Root 下的 bpf2socks。
 
-[下载 Android 正式版](https://github.com/lyrnoxfan/Lyris/releases/download/v0.4.1/Lyris-v0.4.1-arm64-v8a.apk) · [离线安装脚本](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh) · [新版变化](https://github.com/lyrnoxfan/Lyris/releases/latest) · [English](README_EN.md)
+[下载 Android 正式版](https://github.com/lyrnoxfan/Lyris/releases/download/v0.4.2/Lyris-v0.4.2-arm64-v8a.apk) · [离线安装脚本](https://github.com/lyrnoxfan/Lyris/releases/latest/download/lyris-offline.sh) · [新版变化](https://github.com/lyrnoxfan/Lyris/releases/latest) · [English](README_EN.md)
 
 ---
 
@@ -58,7 +58,7 @@ bash <(curl -fsSL https://github.com/lyrnoxfan/Lyris/releases/latest/download/ly
 
 ### 第二步：在手机上连接
 
-1. **安装应用**：下载并安装 [Android 正式版 APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.4.1/Lyris-v0.4.1-arm64-v8a.apk)（支持 Android 10+ ARM64 设备）。
+1. **安装应用**：下载并安装 [Android 正式版 APK](https://github.com/lyrnoxfan/Lyris/releases/download/v0.4.2/Lyris-v0.4.2-arm64-v8a.apk)（支持 Android 10+ ARM64 设备）。
 2. **导入节点**：复制服务端短链接，打开 App → **节点** → 右上角 **＋** → **从剪贴板导入**，核对服务器地址后确认。
 3. **启动连接**：选中刚导入的节点，点击右下角电源键并同意系统 VPN 授权（首次安装默认启用免 Root **VPN** 模式）。
 4. **常用调节**：

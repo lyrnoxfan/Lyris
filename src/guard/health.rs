@@ -15,6 +15,7 @@ pub(super) const REPORT: u8 = 6;
 pub(super) struct Metrics {
     drops: AtomicU64,
     refusals: AtomicU64,
+    loops: AtomicU64,
     dirty: Notify,
 }
 
@@ -31,6 +32,10 @@ impl Metrics {
         self.refusals.fetch_add(1, Relaxed);
         self.dirty.notify_one();
     }
+    pub(super) fn looped(&self) {
+        self.loops.fetch_add(1, Relaxed);
+        self.dirty.notify_one();
+    }
 }
 
 pub(super) async fn publish(
@@ -39,12 +44,13 @@ pub(super) async fn publish(
     metrics: &Metrics,
     ipv6: bool,
 ) -> Result<()> {
-    let mut frame = [0; 18];
+    let mut frame = [0; 26];
     frame[0] = REPORT;
     frame[1] = u8::from(ipv6);
     loop {
         frame[2..10].copy_from_slice(&metrics.drops().to_be_bytes());
-        frame[10..].copy_from_slice(&metrics.refusals.load(Relaxed).to_be_bytes());
+        frame[10..18].copy_from_slice(&metrics.refusals.load(Relaxed).to_be_bytes());
+        frame[18..].copy_from_slice(&metrics.loops.load(Relaxed).to_be_bytes());
         out.write_all(&frame).await?;
         // An idle session has no timer wakeups. A burst produces at most one
         // report per second, without delaying or splitting a network event.
@@ -70,6 +76,7 @@ pub(super) async fn read_report(input: &mut (impl AsyncRead + Unpin)) -> Result<
         ipv6: family == 1,
         queue_drops: input.read_u64().await?,
         flow_refusals: input.read_u64().await?,
+        loop_rejections: input.read_u64().await?,
     })
 }
 
@@ -98,6 +105,7 @@ mod tests {
                 assert_eq!(app.status(false, false)["bridge_ipv6"], false);
                 metrics.dropped();
                 metrics.refused();
+                metrics.looped();
                 metrics.dropped();
                 network.notify_one();
                 while stats.network_epoch.load(Relaxed) == 0 { tokio::task::yield_now().await; }
@@ -108,6 +116,7 @@ mod tests {
                 let data = app.status(true, false);
                 assert_eq!(data["bridge_queue_drops"], 2);
                 assert_eq!(data["bridge_flow_refusals"], 1);
+                assert_eq!(data["bridge_loop_rejections"], 1);
                 assert!(data.get("tun_in_packets").is_none());
             };
             tokio::select! {

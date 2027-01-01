@@ -53,6 +53,10 @@ data class Reading(
     val rootDnsSent: Long? = null, val rootTcpOpened: Long? = null, val rootTcpFailures: Long? = null,
     val networkResets: Long? = null,
     val quicSent: Long? = null, val quicCwnd: Long? = null, val quicMtu: Long? = null, val quicMinRtt: Long? = null,
+    val rootTcpRefused: Long? = null, val rootTcpTimeout: Long? = null,
+    val rootUdpOpened: Long? = null, val rootUdpFailures: Long? = null,
+    val rootUidRejected: Long? = null, val bridgeLoopRejections: Long? = null,
+    val fakeipMisses: Long? = null,
     val rootDriver: String? = null,
     val quality: ConnectionQuality? = null,
 ) {
@@ -97,6 +101,10 @@ data class Reading(
             j.counter("root_dns_sent"), j.counter("root_tcp_opened"), j.counter("root_tcp_failures"),
             resets,
             j.counter("quic_sent"), j.counter("quic_cwnd"), j.counter("quic_mtu"), j.counter("quic_min_rtt"),
+            j.counter("root_tcp_refused"), j.counter("root_tcp_timeout"),
+            j.counter("root_udp_opened"), j.counter("root_udp_failures"),
+            j.counter("root_uid_rejected"), j.counter("bridge_loop_rejections"),
+            j.counter("fakeip_misses"),
             j.valueOrNull("root_driver"),
             ConnectionQuality.read(j, time, if (continuous && resets == networkResets) quality else null))
     }

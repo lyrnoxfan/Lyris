@@ -142,6 +142,11 @@ internal fun report(p: Profile, state: EngineState, events: List<Event>, now: Lo
         .put("root_dns_sent", stat.rootDnsSent)
         .put("root_sessions", stat.rootSessions).put("root_dns_queries", stat.rootDnsQueries)
         .put("root_dns_failures", stat.rootDnsFailures)
+        .put("root_tcp_refused", stat.rootTcpRefused).put("root_tcp_timeout", stat.rootTcpTimeout)
+        .put("root_udp_opened", stat.rootUdpOpened).put("root_udp_failures", stat.rootUdpFailures)
+        .put("root_uid_rejected", stat.rootUidRejected)
+        .put("bridge_loop_rejections", stat.bridgeLoopRejections)
+        .put("fakeip_misses", stat.fakeipMisses)
         .put("queue_drops", stat.queueDrops).put("send_drops", stat.sendDrops)
         .put("quality", stat.quality?.export(now))
         .put("events", JSONArray(events.map {
@@ -236,6 +241,13 @@ internal fun report(p: Profile, state: EngineState, events: List<Event>, now: Lo
                     " · " + (stat.rootDnsQueries ?: dash) + " / " + (stat.rootDnsFailures ?: dash))
                 Hint(t("TCP 出站成功 / 失败", "TCP opens / failures") +
                     " · " + (stat.rootTcpOpened ?: dash) + " / " + (stat.rootTcpFailures ?: dash))
+                Hint(t("TCP 被拒 / 超时", "TCP refused / timed out") +
+                    " · " + (stat.rootTcpRefused ?: dash) + " / " + (stat.rootTcpTimeout ?: dash))
+                Hint(t("UDP 出站成功 / 失败", "UDP opens / failures") +
+                    " · " + (stat.rootUdpOpened ?: dash) + " / " + (stat.rootUdpFailures ?: dash))
+                Hint(t("自环拦截 / 身份缺失", "Loop / identity rejections") +
+                    " · " + (stat.bridgeLoopRejections ?: dash) + " / " + (stat.rootUidRejected ?: dash))
+                Hint(t("失效合成地址", "Stale synthetic addresses") + " · " + (stat.fakeipMisses ?: dash))
             }
             stat.networkResets?.let { Hint(t("网络重置次数", "Network resets") + " · " + it) }
             Hint(t("当前预设", "Profile") + " · " + label(p.preset))

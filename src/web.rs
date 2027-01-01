@@ -802,40 +802,58 @@ impl Pool {
         tls: Arc<rustls::ClientConfig>,
         mut req: Request,
     ) -> Result<Stream> {
+        enum Flow {
+            Opened(Stream),
+            Refused(u16),
+            Broken(anyhow::Error),
+        }
         for attempt in 0..2 {
             let retry = (attempt == 0).then(|| req.clone());
             let session = timeout(SETUP, self.session(node, settings, tls.clone(), true)).await??;
-            let result = match timeout(SETUP, async {
+            // A refusal answers this one request: the destination or the peer's
+            // own capacity is the problem, not the shared session. Only a
+            // broken or timed-out stream may retire the session, otherwise one
+            // unreachable destination forces every concurrent flow to
+            // re-handshake behind the pool lock.
+            let flow = match timeout(SETUP, async {
                 let mut stream = session.request("/stream", None, Some(&req)).await?;
-                wire::reply(&mut stream).await?;
-                Ok::<Stream, anyhow::Error>(stream)
+                let reply: wire::Reply = wire::get(&mut stream).await?;
+                Ok::<(Stream, u16), anyhow::Error>((stream, reply.code))
             })
             .await
             {
-                Ok(result) => result,
-                Err(_) => Err(anyhow::anyhow!("HTTPS flow setup timed out")),
+                Ok(Ok((stream, 0))) => Flow::Opened(stream),
+                Ok(Ok((_, code))) => Flow::Refused(code),
+                Ok(Err(err)) => Flow::Broken(err),
+                Err(_) => Flow::Broken(anyhow::anyhow!("HTTPS flow setup timed out")),
             };
-            if result.is_ok() {
-                return result;
-            }
-            // Stop routing new flows onto a session whose handshake or reply
-            // stalled. Active streams hold their own SessionKeepalive refs.
-            let mut cache = self.state.lock().await;
-            cache.sessions.retain(|s| !Arc::ptr_eq(s, &session));
-            let h3 = matches!(session.sender, Sender::H3(_));
-            if h3 && matches!(node.transport.as_str(), "https" | "h3") {
-                // A reachable QUIC handshake can still deliver unusable DNS or
-                // application streams. Retire H3 for this generation and retry
-                // the same request over a clean H2 session.
-                cache.sessions.retain(|s| matches!(s.sender, Sender::H2(_)));
-                cache.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
-                drop(cache);
-                if let Some(retry) = retry {
-                    req = retry;
-                    continue;
+            match flow {
+                Flow::Opened(stream) => return Ok(stream),
+                Flow::Refused(code) => return Err(wire::Refused(code).into()),
+                Flow::Broken(err) => {
+                    // Stop routing new flows onto a session whose handshake or
+                    // stream stalled. Active streams hold their own
+                    // SessionKeepalive refs.
+                    let mut cache = self.state.lock().await;
+                    cache.sessions.retain(|s| !Arc::ptr_eq(s, &session));
+                    if matches!(session.sender, Sender::H3(_))
+                        && matches!(node.transport.as_str(), "https" | "h3")
+                    {
+                        // A reachable QUIC handshake can still deliver unusable
+                        // DNS or application streams. Retire H3 for this
+                        // generation and retry over a clean H2 session.
+                        cache.sessions.retain(|s| matches!(s.sender, Sender::H2(_)));
+                        cache.retry_h3 =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(15));
+                        drop(cache);
+                        if let Some(retry) = retry {
+                            req = retry;
+                            continue;
+                        }
+                    }
+                    return Err(err);
                 }
             }
-            return result;
         }
         unreachable!()
     }

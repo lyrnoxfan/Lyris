@@ -27,7 +27,7 @@ use tokio::{
 
 // A saturated data plane must still resolve names. Keep the first DNS
 // flows off ordinary slots so idle TCP resolvers cannot block application traffic.
-pub const DNS_RESERVE: usize = 8;
+pub const DNS_RESERVE: usize = 16;
 pub static CORE_DNS: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(DNS_RESERVE)));
 
@@ -300,7 +300,12 @@ impl App {
         uid: Option<u32>,
     ) -> Result<(Target, String, Live)> {
         if let Ok(ip) = t.host.parse()
-            && let Some(domain) = self.dns.reverse(ip)?
+            && let Some(domain) = self.dns.reverse(ip).inspect_err(|_| {
+                // A stale synthetic answer from an earlier session cannot be
+                // mapped back to its name. Count it: the flow fails fast and
+                // the application has to resolve again.
+                self.stats.fakeip_misses.fetch_add(1, Relaxed);
+            })?
         {
             t = Target::new(domain, t.port)?;
         }
@@ -355,13 +360,20 @@ impl App {
             live.peer(&chain.label);
             return Ok((result, live));
         }
+        // Keep the last failure: a bare "no TCP route" hides whether the node
+        // refused this destination, timed out or never answered.
+        let mut last = None;
         for p in self.pool.candidates(&via) {
-            if let Ok(Ok(stream)) = timeout(SETUP, p.tcp(t.clone(), 0)).await {
-                live.peer(&p.node.name);
-                return Ok((stream, live));
+            match timeout(SETUP, p.tcp(t.clone(), 0)).await {
+                Ok(Ok(stream)) => {
+                    live.peer(&p.node.name);
+                    return Ok((stream, live));
+                }
+                Ok(Err(err)) => last = Some(err),
+                Err(_) => last = Some(anyhow::anyhow!("TCP setup timed out")),
             }
         }
-        bail!("no TCP route")
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("no TCP route")))
     }
     pub async fn udp(&self, t: Target, inbound: &str, uid: Option<u32>) -> Result<(Packet, Live)> {
         let (t, via, live) = self.route(t, "udp", inbound, uid)?;
@@ -378,13 +390,18 @@ impl App {
             live.peer(&chain.label);
             return Ok((result, live));
         }
+        let mut last = None;
         for p in self.pool.candidates(&via) {
-            if let Ok(Ok(sock)) = timeout(SETUP, p.udp(t.clone(), 0)).await {
-                live.peer(&p.node.name);
-                return Ok((sock, live));
+            match timeout(SETUP, p.udp(t.clone(), 0)).await {
+                Ok(Ok(sock)) => {
+                    live.peer(&p.node.name);
+                    return Ok((sock, live));
+                }
+                Ok(Err(err)) => last = Some(err),
+                Err(_) => last = Some(anyhow::anyhow!("UDP setup timed out")),
             }
         }
-        bail!("no UDP route")
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("no UDP route")))
     }
     pub async fn dns_tcp(&self, conn: Stream) -> Result<()> {
         use futures::{StreamExt, stream::FuturesUnordered};
@@ -455,6 +472,12 @@ impl App {
             .saturating_sub(self.limit.available_permits())
             .into();
         data["flow_refusals"] = s.flow_refusals.load(Relaxed).into();
+        data["root_tcp_refused"] = s.root_tcp_refused.load(Relaxed).into();
+        data["root_tcp_timeout"] = s.root_tcp_timeout.load(Relaxed).into();
+        data["root_udp_opened"] = s.root_udp_opened.load(Relaxed).into();
+        data["root_udp_failures"] = s.root_udp_failures.load(Relaxed).into();
+        data["root_uid_rejected"] = s.root_uid_rejected.load(Relaxed).into();
+        data["fakeip_misses"] = s.fakeip_misses.load(Relaxed).into();
         if vpn {
             data["tun_in_packets"] = s.tun_in_packets.load(Relaxed).into();
             data["tun_out_packets"] = s.tun_out_packets.load(Relaxed).into();
@@ -464,6 +487,7 @@ impl App {
             data["bridge_ipv6"] = bridge.ipv6.into();
             data["bridge_queue_drops"] = bridge.queue_drops.into();
             data["bridge_flow_refusals"] = bridge.flow_refusals.into();
+            data["bridge_loop_rejections"] = bridge.loop_rejections.into();
         }
         data
     }

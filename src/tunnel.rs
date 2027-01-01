@@ -166,15 +166,46 @@ pub(crate) async fn resolve_endpoint(addr: &str) -> Result<Vec<SocketAddr>> {
             None
         };
         if let Some(ips) = cached_node(&host_lower, lookup).await {
-            return Ok(ips
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, target.port))
-                .collect());
+            return real_endpoints(ips, target.port);
         }
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.take(4).collect();
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr)
+        .await?
+        .take(4)
+        .filter(|a| !lyris::dns::synthetic(a.ip()))
+        .collect();
     ensure!(!addrs.is_empty(), "no address");
     Ok(addrs)
+}
+
+/// Never dial a node through this process's own synthetic pool. Root mode
+/// intercepts those destinations and rejects them as a self-loop, so a
+/// poisoned answer would black-hole every flow instead of failing loudly.
+fn real_endpoints(ips: Vec<std::net::IpAddr>, port: u16) -> Result<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = ips
+        .into_iter()
+        .filter(|ip| !lyris::dns::synthetic(*ip))
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect();
+    ensure!(
+        !addrs.is_empty(),
+        "node address resolved to a synthetic lease"
+    );
+    Ok(addrs)
+}
+
+#[test]
+fn node_endpoints_never_use_the_synthetic_pool() {
+    let real: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+    let lease: std::net::IpAddr = "198.18.0.9".parse().unwrap();
+    let lease6: std::net::IpAddr = "2001:2::1".parse().unwrap();
+    assert_eq!(
+        real_endpoints(vec![real, lease], 443).unwrap(),
+        vec![SocketAddr::new(real, 443)]
+    );
+    assert!(real_endpoints(vec![lease], 443).is_err());
+    assert!(real_endpoints(vec![lease6], 443).is_err());
+    assert!(real_endpoints(Vec::new(), 443).is_err());
 }
 
 // Race only TCP handshakes, never authentication or application bytes.
@@ -710,8 +741,22 @@ impl Packet {
         let (tx_out, mut out_rx) = mpsc::channel::<Bytes>(128);
         let reader = tokio::spawn(async move {
             while let Ok(data) = wire::read(&mut r, 65507).await {
-                let Some(queued) = Queued::packet(data.into(), dns) else {
-                    break;
+                // Prefer the bounded fast path (shared budget, then the DNS
+                // reserve). Waiting for shared budget keeps backpressure
+                // without silently killing a live association.
+                let bytes = Bytes::from(data);
+                let queued = match Queued::packet(bytes.clone(), dns) {
+                    Some(queued) => queued,
+                    None => {
+                        let Ok(permit) = QUEUE.acquire_many(bytes.len().max(64) as u32).await
+                        else {
+                            break;
+                        };
+                        Queued {
+                            bytes,
+                            _permit: permit,
+                        }
+                    }
                 };
                 if tx.send(queued).await.is_err() {
                     break;

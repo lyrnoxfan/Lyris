@@ -32,6 +32,12 @@ pub struct Stats {
     pub root_dns_sent: AtomicU64,
     pub root_tcp_opened: AtomicU64,
     pub root_tcp_failures: AtomicU64,
+    pub root_tcp_refused: AtomicU64,
+    pub root_tcp_timeout: AtomicU64,
+    pub root_udp_opened: AtomicU64,
+    pub root_udp_failures: AtomicU64,
+    pub root_uid_rejected: AtomicU64,
+    pub fakeip_misses: AtomicU64,
     pub root_sessions: AtomicU64,
     pub root_dns_queries: AtomicU64,
     pub root_dns_failures: AtomicU64,
@@ -45,6 +51,7 @@ pub struct BridgeStatus {
     pub ipv6: bool,
     pub queue_drops: u64,
     pub flow_refusals: u64,
+    pub loop_rejections: u64,
 }
 struct Flow {
     id: u64,

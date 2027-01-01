@@ -209,25 +209,44 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
     let origin: Origin = timeout(SETUP, wire::get(&mut local)).await??;
     let _slot = app.admit(origin.dest.port())?;
     let t = Target::new(origin.dest.ip().to_string(), origin.dest.port())?;
-    ensure!(
-        origin.uid.is_some() || !app.router.requires_uid(),
-        "unknown app identity"
-    );
+    if origin.uid.is_none() && app.router.requires_uid() {
+        app.stats.root_uid_rejected.fetch_add(1, Relaxed);
+        bail!("unknown app identity");
+    }
     app.stats.root_sessions.fetch_add(1, Relaxed);
     match (origin.udp, t.port) {
         (false, 53) => app.dns_tcp(Box::new(local)).await,
         (true, 53) => dns_datagrams(local, &app.dns, &app.stats).await,
         (false, _) => {
             let result = timeout(SETUP * 2, app.tcp(t, "tproxy", origin.uid)).await;
-            if !matches!(result, Ok(Ok(_))) {
-                app.stats.root_tcp_failures.fetch_add(1, Relaxed);
+            match &result {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    app.stats.root_tcp_failures.fetch_add(1, Relaxed);
+                    if err.downcast_ref::<wire::Refused>().is_some() {
+                        app.stats.root_tcp_refused.fetch_add(1, Relaxed);
+                    }
+                }
+                Err(_) => {
+                    app.stats.root_tcp_failures.fetch_add(1, Relaxed);
+                    app.stats.root_tcp_timeout.fetch_add(1, Relaxed);
+                }
             }
             let (up, live) = result??;
             app.stats.root_tcp_opened.fetch_add(1, Relaxed);
             server::transfer(Box::new(local), up, &live).await
         }
         (true, _) => {
-            let mut flow = crate::client::UdpFlow::open(&app, t, "tproxy", origin.uid).await?;
+            let mut flow = match crate::client::UdpFlow::open(&app, t, "tproxy", origin.uid).await {
+                Ok(flow) => {
+                    app.stats.root_udp_opened.fetch_add(1, Relaxed);
+                    flow
+                }
+                Err(err) => {
+                    app.stats.root_udp_failures.fetch_add(1, Relaxed);
+                    return Err(err);
+                }
+            };
             let mut down = Packet::framed(Box::new(local));
             let (mut a, mut b) = (vec![0; 65535], vec![0; 65535]);
             let mut last_active = tokio::time::Instant::now();

@@ -559,7 +559,12 @@ async fn read_tcp_header(tcp: &mut TcpStream, token: &[u8]) -> Result<FlowHeader
     Ok(hdr)
 }
 
-async fn tcp_session(mut tcp: TcpStream, opt: Arc<Options>, token: Arc<[u8; 32]>) -> Result<()> {
+async fn tcp_session(
+    mut tcp: TcpStream,
+    opt: Arc<Options>,
+    token: Arc<[u8; 32]>,
+    metrics: Arc<Metrics>,
+) -> Result<()> {
     ensure!(
         tcp.peer_addr()?.ip().is_loopback(),
         "non-loopback bridge TCP"
@@ -571,6 +576,7 @@ async fn tcp_session(mut tcp: TcpStream, opt: Arc<Options>, token: Arc<[u8; 32]>
     // longer has UID-based routing, so rejecting them would only break system
     // traffic that bpf2socks legitimately hands to the core.
     if !flow_uid_allowed(hdr.uid, opt.uid, hdr.dst.port()) {
+        metrics.looped();
         bail!("bridge UID policy rejected flow");
     }
     let mut remote = timeout(SETUP, channel(&opt, hdr.dst, false, hdr.uid)).await??;
@@ -641,7 +647,10 @@ async fn udp_loop(
                 let Ok((hdr, hdr_len)) = decode_flow_header(&buf[..n], true, &token[..]) else {
                     continue;
                 };
-                if !flow_uid_allowed(hdr.uid, opt.uid, hdr.dst.port()) { continue; }
+                if !flow_uid_allowed(hdr.uid, opt.uid, hdr.dst.port()) {
+                    metrics.looped();
+                    continue;
+                }
                 let payload = &buf[hdr_len..n];
                 let dns = hdr.dst.port() == 53;
                 let key = (from, hdr.src, hdr.dst, hdr.uid);
@@ -737,10 +746,10 @@ pub(super) async fn serve(
                 result = listener.accept() => {
                     let (sock, _) = result?;
                     let Ok(permit) = limit.clone().try_acquire_owned() else { metrics.refused(); continue };
-                    let (opt, token) = (opt.clone(), token.clone());
+                    let (opt, token, metrics) = (opt.clone(), token.clone(), metrics.clone());
                     tasks.spawn(async move {
                         let _permit = permit;
-                        tcp_session(sock, opt, token).await
+                        tcp_session(sock, opt, token, metrics).await
                     });
                 }
             }
@@ -853,7 +862,12 @@ mod tests {
         let bad_token = "0".repeat(32);
         let bad_stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
         let (srv_bad, _) = tcp_listener.accept().await?;
-        let bad_task = tokio::spawn(tcp_session(srv_bad, opt.clone(), token_arr.clone()));
+        let bad_task = tokio::spawn(tcp_session(
+            srv_bad,
+            opt.clone(),
+            token_arr.clone(),
+            Arc::new(Metrics::default()),
+        ));
         let mut bad_stream = bad_stream;
         bad_stream
             .write_all(&encode_test_header(
@@ -869,7 +883,12 @@ mod tests {
         // 2) Valid flowMetadataToken TCP forwarding.
         let mut client_tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
         let (srv_tcp, _) = tcp_listener.accept().await?;
-        let tcp_task = tokio::spawn(tcp_session(srv_tcp, opt.clone(), token_arr.clone()));
+        let tcp_task = tokio::spawn(tcp_session(
+            srv_tcp,
+            opt.clone(),
+            token_arr.clone(),
+            Arc::new(Metrics::default()),
+        ));
         let req = encode_test_header(
             "127.0.0.1:40001".parse()?,
             "198.51.100.7:443".parse()?,

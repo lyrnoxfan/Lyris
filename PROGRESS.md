@@ -40,3 +40,4 @@
 - 先读 [验收与限制](TEST_REPORT.md) 和 [计划](PLAN.md)，核对工作树及提交记录。执行 `scripts/verify.sh`；在支持用户命名空间的 Linux 上可补跑 `python3 tests/vpn.py`。Root 只保留 bpf2socks，旧 TPROXY/Root TUN 专项脚本已删除。禁止把网络接管测试直接运行在宿主网络。
 - The main branch preserves the 0.1.0 release history. 0.2.0 adds saved chains, offline mainland routing, a detached Root supervisor and an Android VPN adapter. The Android app no longer lists or routes individual packages. Keep credentials and signing material outside the checkout.
 - Recheck [device acceptance](PLAN.md) before a 1.0 decision. Linux namespace and container tests exercise real forwarding, but cannot establish Android 17 compatibility, background survival or battery impact.
+- 0.4.2：修复 Root 下共享 Web 会话被逐流拒绝连带重建（重连风暴）、帧式 UDP 接收在预算耗尽时被杀死、节点地址可能解析到合成地址池导致全流静默失败；新增 Root TCP 拒绝/超时、UDP 成功/失败、自环拦截、身份缺失计数。Root 真机仍待用户复测。

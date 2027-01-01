@@ -89,7 +89,7 @@ pub enum Request {
     Udp { target: Target, id: u64, hops: u8 },
     Dns { hops: u8 },
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Reply {
     pub code: u16,
     pub datagram: bool,
@@ -127,18 +127,44 @@ pub async fn request(s: &mut Stream, req: Request) -> Result<Reply> {
     send(s, &req).await?;
     reply(s).await
 }
+/// A peer answered this one request with a protocol-level refusal. The
+/// transport and any shared session stay usable for every other flow.
+#[derive(Debug)]
+pub struct Refused(pub u16);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "peer rejected request (code {})", self.0)
+    }
+}
+impl std::error::Error for Refused {}
 pub async fn reply(s: &mut Stream) -> Result<Reply> {
     let reply: Reply = get(s).await?;
-    ensure!(
-        reply.code == 0,
-        "peer rejected request (code {})",
-        reply.code
-    );
+    if reply.code != 0 {
+        return Err(Refused(reply.code).into());
+    }
     Ok(reply)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_refusal_is_a_typed_error() -> Result<()> {
+        let mut framed = Vec::new();
+        send(
+            &mut framed,
+            &Reply {
+                code: 2,
+                datagram: false,
+            },
+        )
+        .await?;
+        let mut s: Stream = Box::new(std::io::Cursor::new(framed));
+        let err = reply(&mut s).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<Refused>().map(|r| r.0), Some(2));
+        assert_eq!(err.to_string(), "peer rejected request (code 2)");
+        Ok(())
+    }
     #[tokio::test]
     async fn framed_datagrams_preserve_boundaries() -> Result<()> {
         let mut buf = Vec::new();

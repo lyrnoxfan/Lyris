@@ -34,6 +34,13 @@ pub trait DnsStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> DnsStream for T {}
 pub type BoxDnsStream = Box<dyn DnsStream>;
 
+/// True for an address this process hands out as a synthetic lease. A proxy
+/// node endpoint must never resolve into this pool: in Root mode such a
+/// destination is intercepted and rejected by loop prevention.
+pub fn synthetic(addr: IpAddr) -> bool {
+    fake::in_pool(addr)
+}
+
 #[async_trait::async_trait]
 pub trait DnsRelay: Send + Sync {
     async fn exchange(&self, via: &str, wire: &[u8]) -> Result<Vec<u8>>;
