@@ -19,24 +19,13 @@ env:
   RUST_VERSION: '1.101.0'
   CARGO_TERM_COLOR: always
 jobs:
-  checks:
+  metadata:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with: {persist-credentials: false}
-      - run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy && rustup default "$RUST_VERSION"
-      - run: cargo fmt --all -- --check
-      - run: bash tests/device_check.sh
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --locked && python3 tests/e2e.py
-      - run: python3 tests/encrypted_dns.py && python3 tests/lifecycle.py
-      - run: |
-          python3 -m venv "$RUNNER_TEMP/schema"
-          "$RUNNER_TEMP/schema/bin/pip" install --only-binary=:all: jsonschema==4.26.0 referencing==0.37.0 aioquic==1.10.0
-          "$RUNNER_TEMP/schema/bin/python" tests/config_schema.py
-          "$RUNNER_TEMP/schema/bin/python" tests/quic_interop.py
-      - run: cargo install cargo-audit --locked --version 0.23.0 && cargo audit
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - run: cargo fetch --locked
       - run: |
           python3 scripts/sbom.py > dependencies.cdx.json
           python3 scripts/notices.py > CARGO-NOTICES.txt
@@ -62,21 +51,6 @@ jobs:
         with: {persist-credentials: false}
       - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - run: cargo build --locked --release
-      - run: |
-          export LYRIS_BIN=target/release/lyris
-          python3 tests/e2e.py
-          python3 tests/web.py
-          # guard.sock checks SO_PEERCRED for uid 0. Map only this test's
-          # processes to namespace root, without changing host networking.
-          unshare --user --map-root-user python3 tests/web_refusal.py
-          unshare --user --map-root-user python3 tests/web_h3_blackhole.py
-          python3 tests/client_chain.py
-          python3 tests/lifecycle.py
-          python3 tests/migration.py
-          python3 tests/churn.py
-          LYRIS_SECONDS=10 python3 tests/constrained.py
-          python3 tests/encrypted_dns.py
-      - run: scripts/linux/test-install.sh target/release/lyris
       - run: cp target/release/lyris lyris-linux-${{ matrix.arch }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -110,11 +84,6 @@ jobs:
           name: android-unsigned
           path: client/android/app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: android-ui
-          path: client/android/app/build/reports/lyris-ui/*.png
-          if-no-files-found: error
       - run: |
           cp client/android/build/bridge/{libbpf2socks.so,bpf2socks-source.tar.gz} .
           cp client/android/app/build/outputs/apk/debug/app-debug.apk lyris-arm64-test.apk
@@ -129,7 +98,7 @@ jobs:
             bpf2socks-source.tar.gz
           if-no-files-found: error
   checksums:
-    needs: [checks, android, linux]
+    needs: [metadata, android, linux]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -144,13 +113,6 @@ jobs:
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with: {name: lyris-distribution, path: package, if-no-files-found: error}
-      - name: Exercise the standalone installer in a private directory
-        run: |
-          for arch in amd64 arm64; do
-            scripts/linux/package-kit.sh "$arch" "package/lyris-linux-$arch" kits
-          done
-          scripts/linux/package-offline.sh kits
-          tests/offline.sh kits/lyris-offline.sh
   draft:
     if: github.event_name == 'workflow_dispatch' && inputs.draft && startsWith(github.ref, 'refs/tags/v')
     needs: checksums

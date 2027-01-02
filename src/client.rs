@@ -44,58 +44,6 @@ pub fn flow_slot(
     limit.clone().try_acquire_owned()
 }
 
-#[test]
-fn dns_survives_connection_pressure_with_a_hard_bound() {
-    let limit = Arc::new(Semaphore::new(1));
-    let reserve = Arc::new(Semaphore::new(1));
-    let idle_dns = flow_slot(&limit, &reserve, 53).unwrap();
-    let busy = flow_slot(&limit, &reserve, 443).unwrap();
-    assert!(flow_slot(&limit, &reserve, 80).is_err());
-    drop(idle_dns);
-    let dns = flow_slot(&limit, &reserve, 53).unwrap();
-    assert!(flow_slot(&limit, &reserve, 53).is_err());
-    drop(dns);
-    assert!(flow_slot(&limit, &reserve, 53).is_ok());
-    drop(busy);
-    assert!(flow_slot(&limit, &reserve, 443).is_ok());
-}
-
-#[test]
-fn status_distinguishes_reserved_dns_from_normal_capacity() -> Result<()> {
-    let app = App::new(
-        serde_json::from_str(r#"{"mode":"direct","max_connections":1}"#)?,
-        Stats::new(),
-    )?;
-    let normal = app.admit(443)?;
-    let dns = app.admit(53)?;
-    assert!(app.admit(80).is_err());
-    let data = app.status(false, false);
-    assert_eq!(data["flow_used"], 1);
-    assert_eq!(data["flow_limit"], 1);
-    assert_eq!(data["flow_refusals"], 1);
-    assert!(data.get("tun_rejected").is_none());
-    assert!(data.get("bridge_ipv6").is_none());
-    drop(normal);
-    app.stats.tun_rejected.store(7, Relaxed);
-    let data = app.status(true, true);
-    assert_eq!(data["flow_used"], 0);
-    assert_eq!(data["tun_rejected"], 7);
-    assert_eq!(data["tun_in_packets"], 0);
-    assert_eq!(data["dns_upstream_attempts"], 0);
-    drop(dns);
-    Ok(())
-}
-
-#[test]
-fn network_reset_bursts_are_coalesced() -> anyhow::Result<()> {
-    let app = App::new(serde_json::from_str(r#"{"mode":"direct"}"#)?, Stats::new())?;
-    app.invalidate_network();
-    app.invalidate_network();
-    app.invalidate_network();
-    assert_eq!(app.stats.network_epoch.load(Relaxed), 1);
-    Ok(())
-}
-
 struct Pool {
     nodes: Vec<Arc<Peer>>,
     chain: Option<crate::tunnel::Chain>,

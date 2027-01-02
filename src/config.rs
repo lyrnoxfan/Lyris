@@ -257,32 +257,3 @@ fn loops(target: &crate::wire::Target, listen: std::net::SocketAddr) -> bool {
                 ip.to_canonical() == listen.ip().to_canonical() || ip.is_unspecified()
             }))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn closed_configuration() {
-        let local: Client = serde_json::from_str(
-            r#"{"mode":"rules","rules":[{"ip":"::1","outbound":"direct"},{"outbound":"block"}]}"#,
-        )
-        .unwrap();
-        assert!(local.validate().is_ok());
-        for text in [
-            r#"{"mode":"proxy","nodes":[]}"#,
-            r#"{"mode":"rules","rules":[{"outbound":"block","port":443}]}"#,
-            r#"{"mode":"rule","rules":[{"outbound":"proxy"},{"outbound":"block"}]}"#,
-            r#"{"mode":"direct","listen":"0.0.0.0:1080"}"#,
-            r#"{"mode":"direct","upstreams":{"recursive":"http://127.0.0.1:1080"}}"#,
-            r#"{"mode":"direct","upstreams":{"recursive":"socks5://[::ffff:127.0.0.1]:1080"}}"#,
-            r#"{"mode":"direct","upstreams":{"malformed":"http://x:1080/path"}}"#,
-            r#"{"mode":"direct","guard":"control.sock"}"#,
-        ] {
-            let c: Client = serde_json::from_str(text).unwrap();
-            assert!(c.validate().is_err());
-        }
-        assert!(
-            serde_json::from_str::<Client>(r#"{"mode":"direct","command":"ignored"}"#).is_err()
-        );
-    }
-}

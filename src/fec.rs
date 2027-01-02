@@ -1,6 +1,5 @@
 //! Per-QUIC-connection, per-direction DATAGRAM codec. Never feed a reliable stream
 //! through it. A source is usable immediately, even if no repair ever arrives.
-//! See docs/fec.md for the interoperability rules.
 mod decoder;
 mod encoder;
 mod settings;

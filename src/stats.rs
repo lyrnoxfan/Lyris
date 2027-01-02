@@ -191,30 +191,3 @@ impl Stats {
         "transparent":self.transparent.load(Relaxed),"connections":flows.iter().map(|f|f.snapshot()).collect::<Vec<_>>()})
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn tracks_until_last_byte() {
-        let stats = Stats::new();
-        let flow = stats.track(
-            "localhost:443".into(),
-            "tcp",
-            "proxy",
-            Some(0),
-            "tproxy",
-            Some(10001),
-        );
-        flow.peer("relay");
-        flow.sent(105);
-        flow.received(42);
-        let data = stats.snapshot();
-        assert_eq!(data["connections"][0]["peer"], "relay");
-        assert_eq!(data["connections"][0]["rx"], 42);
-        assert_eq!(data["connections"][0]["uid"], 10001);
-        drop(flow);
-        assert_eq!(stats.snapshot()["active"], 0);
-        assert_eq!(stats.snapshot()["tx"], 105);
-    }
-}

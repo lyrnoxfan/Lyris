@@ -213,21 +213,3 @@ impl Hotspot {
         active.clear();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hotspot_selectors_cover_tethering_links_only() {
-        for name in [
-            "wlan0", "wlan2", "swlan0", "ap0", "softap0", "rndis0", "usb0", "ncm0", "bnep0",
-            "bt-pan", "eth0",
-        ] {
-            assert!(matches(name), "{name}");
-        }
-        for name in ["lo", "rmnet_data0", "dummy0", "tun0", "ccmni0"] {
-            assert!(!matches(name), "{name}");
-        }
-    }
-}

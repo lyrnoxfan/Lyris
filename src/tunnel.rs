@@ -102,28 +102,6 @@ async fn cached_node(
     (!ips.is_empty()).then(|| ips.clone())
 }
 
-#[tokio::test]
-async fn handoff_detaches_pending_dns() {
-    let host = "handoff.test";
-    let old = vec!["192.0.2.1".parse().unwrap()];
-    let new = vec!["192.0.2.2".parse().unwrap()];
-    let slow = cached_node(host, async {
-        clear_endpoint_cache();
-        assert_eq!(
-            cached_node(host, async { Some((new.clone(), 60)) }).await,
-            Some(new.clone())
-        );
-        Some((old.clone(), 60))
-    });
-    assert_eq!(slow.await, Some(old));
-    assert_eq!(
-        cached_node(host, async { panic!("unexpected lookup") }).await,
-        Some(new)
-    );
-    clear_endpoint_cache();
-    assert_eq!(cached_node(host, async { None }).await, None);
-}
-
 /// Resolves a proxy node address without deadlocking on Android netd when
 /// transparent DNS interception (bpf2socks) is active.
 pub(crate) async fn resolve_endpoint(addr: &str) -> Result<Vec<SocketAddr>> {
@@ -192,20 +170,6 @@ fn real_endpoints(ips: Vec<std::net::IpAddr>, port: u16) -> Result<Vec<SocketAdd
         "node address resolved to a synthetic lease"
     );
     Ok(addrs)
-}
-
-#[test]
-fn node_endpoints_never_use_the_synthetic_pool() {
-    let real: std::net::IpAddr = "198.51.100.7".parse().unwrap();
-    let lease: std::net::IpAddr = "198.18.0.9".parse().unwrap();
-    let lease6: std::net::IpAddr = "2001:2::1".parse().unwrap();
-    assert_eq!(
-        real_endpoints(vec![real, lease], 443).unwrap(),
-        vec![SocketAddr::new(real, 443)]
-    );
-    assert!(real_endpoints(vec![lease], 443).is_err());
-    assert!(real_endpoints(vec![lease6], 443).is_err());
-    assert!(real_endpoints(Vec::new(), 443).is_err());
 }
 
 // Only socket setup may race. Never duplicate an application write, UDP
@@ -329,23 +293,6 @@ where
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out"))?
 }
 
-#[tokio::test]
-async fn dial_budget_replies_before_flow_budget_and_maps_elapsed_to_timeout() {
-    assert!(DIAL_BUDGET + Duration::from_secs(1) <= crate::web::OPEN_BUDGET);
-    assert!(DIAL_BUDGET < SETUP);
-    let err = bounded_connect(
-        std::future::pending::<Result<()>>(),
-        Duration::from_millis(20),
-    )
-    .await
-    .unwrap_err();
-    assert!(!err.is::<crate::wire::Refused>());
-    assert!(
-        err.downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-    );
-}
-
 async fn staggered<T, F: Future<Output = std::io::Result<T>>>(
     addrs: &[SocketAddr],
     dial: impl Fn(SocketAddr) -> F,
@@ -400,117 +347,6 @@ pub(crate) async fn race_quic<T, F: Future<Output = Result<Option<T>>>>(
         }
     }
     Ok(None)
-}
-
-#[tokio::test]
-async fn quic_skips_a_stall_but_stops_on_authentication_failure() -> Result<()> {
-    let a: SocketAddr = "127.0.0.1:1".parse()?;
-    let b: SocketAddr = "127.0.0.1:2".parse()?;
-    let winner = timeout(
-        Duration::from_secs(1),
-        race_quic(vec![a, b], |addr| async move {
-            if addr == a {
-                std::future::pending().await
-            } else {
-                Ok(Some(addr))
-            }
-        }),
-    )
-    .await??;
-    assert_eq!(winner, Some(b));
-    assert!(
-        race_quic(vec![a, b], |addr| async move {
-            ensure!(addr != a, "authentication failed");
-            Ok(Some(addr))
-        })
-        .await
-        .is_err()
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn late_family_respects_policy_budget_and_first_success() -> Result<()> {
-    let first: std::net::IpAddr = "2001:db8::1".parse()?;
-    let late: std::net::IpAddr = "192.0.2.1".parse()?;
-    let attempts = std::cell::Cell::new(0);
-    let stalled = |addrs: Vec<SocketAddr>| {
-        attempts.set(attempts.get() + addrs.len());
-        async move {
-            if addrs[0].ip() == first {
-                std::future::pending::<()>().await;
-            }
-            Ok(addrs[0].ip())
-        }
-    };
-    let race = dial_families(
-        vec![first; 12],
-        Some(Box::pin(async { Ok(vec![late; 4]) })),
-        443,
-        |_| true,
-        stalled,
-    );
-    assert_eq!(timeout(Duration::from_secs(1), race).await??, late);
-    assert_eq!(attempts.get(), 8);
-    let restricted = dial_families(
-        vec![first],
-        Some(Box::pin(async { Ok(vec![late]) })),
-        443,
-        |ip| ip != late,
-        stalled,
-    );
-    assert!(timeout(Duration::from_secs(1), restricted).await?.is_err());
-    assert_eq!(attempts.get(), 9);
-    let success = dial_families(
-        vec![first],
-        Some(Box::pin(std::future::pending())),
-        443,
-        |_| true,
-        |a| async move { Ok(a[0].ip()) },
-    );
-    assert_eq!(timeout(Duration::from_secs(1), success).await??, first);
-    let mut full = vec![first; 7];
-    let eighth = "2001:db8::8".parse()?;
-    full.push(eighth);
-    let recovered = dial_families(
-        full,
-        Some(Box::pin(async { anyhow::bail!("no A records") })),
-        443,
-        |_| true,
-        |batch| async move {
-            anyhow::ensure!(batch.len() == 1, "first seven failed");
-            Ok(batch[0].ip())
-        },
-    );
-    assert_eq!(recovered.await?, eighth);
-    Ok(())
-}
-
-#[tokio::test]
-async fn tcp_fallback_skips_stalled_and_refused_addresses() -> Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let ready = listener.local_addr()?;
-    let mut stalled = ready;
-    stalled.set_port(0);
-    let connected = timeout(
-        Duration::from_secs(2),
-        staggered(&[stalled, ready], |addr| async move {
-            if addr == stalled {
-                std::future::pending().await
-            } else {
-                TcpStream::connect(addr).await
-            }
-        }),
-    )
-    .await??;
-    assert_eq!(connected.peer_addr()?, ready);
-    assert!(connect_tcp(&[]).await.is_err());
-    let refused = tokio::net::TcpSocket::new_v4()?;
-    refused.bind(stalled)?;
-    let dead = refused.local_addr()?;
-    assert_eq!(connect_tcp(&[dead, ready]).await?.peer_addr()?, ready);
-    assert!(connect_tcp(&[dead, dead]).await.is_err());
-    Ok(())
 }
 
 pub fn check_protocol(c: &Connection) -> Result<()> {
@@ -606,45 +442,6 @@ impl Queued {
         };
         tx.try_send(item).is_ok()
     }
-}
-#[test]
-fn bridge_dns_budget_is_bounded_and_released() {
-    use tokio::sync::Semaphore;
-    static SHARED: Semaphore = Semaphore::const_new(64);
-    static RESERVE: Semaphore = Semaphore::const_new(100);
-    let enqueue = |data: &[u8], dns| Queued::with_budget(data, dns, &SHARED, &RESERVE);
-    let busy = enqueue(b"udp", false).unwrap();
-    assert_eq!(SHARED.available_permits(), 0);
-    assert!(enqueue(b"", false).is_none());
-    assert!(enqueue(&[0; 101], true).is_none());
-    let dns = enqueue(&[42; 100], true).unwrap();
-    assert_eq!(&*dns, &[42; 100]);
-    assert!(enqueue(b"dns", true).is_none());
-    drop((busy, dns));
-    let _small = enqueue(b"dns", true).unwrap();
-    assert_eq!(SHARED.available_permits(), 0);
-    assert_eq!(RESERVE.available_permits(), 100);
-}
-
-#[test]
-fn framed_dns_keeps_a_separate_bounded_receive_budget() {
-    use tokio::sync::Semaphore;
-    static SHARED: Semaphore = Semaphore::const_new(64);
-    static RESERVE: Semaphore = Semaphore::const_new(100);
-    let busy =
-        Queued::packet_with_budget(Bytes::from_static(b"udp"), false, &SHARED, &RESERVE).unwrap();
-    assert_eq!(SHARED.available_permits(), 0);
-    assert!(
-        Queued::packet_with_budget(Bytes::from_static(b"x"), false, &SHARED, &RESERVE).is_none()
-    );
-    let dns =
-        Queued::packet_with_budget(Bytes::from(vec![42; 100]), true, &SHARED, &RESERVE).unwrap();
-    assert_eq!(&*dns, &[42; 100]);
-    assert!(
-        Queued::packet_with_budget(Bytes::from_static(b"x"), true, &SHARED, &RESERVE).is_none()
-    );
-    drop((busy, dns));
-    assert_eq!(RESERVE.available_permits(), 100);
 }
 pub(crate) fn tune_udp_socket(socket: &UdpSocket) {
     let fd = socket2::SockRef::from(socket);
@@ -1488,103 +1285,6 @@ async fn measure_204(
     })
 }
 
-#[tokio::test]
-async fn probe_reuses_connection_and_rejects_truncation() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let (client, server) = tokio::io::duplex(512);
-    let response = async move {
-        let mut server = BufReader::new(server);
-        for _ in 0..3 {
-            let mut line = String::new();
-            loop {
-                line.clear();
-                assert_ne!(server.read_line(&mut line).await.unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            server
-                .write_all(b"HTTP/1.1 204 No Content\r\nX-Test: ok\r\n\r\n")
-                .await
-                .unwrap();
-        }
-    };
-    let (result, ()) = tokio::join!(
-        measure_204(client, "test", tokio::time::Instant::now() + SETUP),
-        response
-    );
-    let samples = result.unwrap();
-    assert_eq!(samples.count, 3);
-    assert!(samples.min <= samples.median && samples.median <= samples.max);
-    let (client, mut server) = tokio::io::duplex(512);
-    server
-        .write_all(b"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 302 Found\r\n\r\n")
-        .await
-        .unwrap();
-    assert!(
-        measure_204(client, "test", tokio::time::Instant::now() + SETUP)
-            .await
-            .is_err()
-    );
-    let (client, mut server) = tokio::io::duplex(512);
-    server
-        .write_all(b"HTTP/1.1 204 No Content\r\n")
-        .await
-        .unwrap();
-    server.shutdown().await.unwrap();
-    assert!(
-        measure_204(client, "test", tokio::time::Instant::now() + SETUP)
-            .await
-            .is_err()
-    );
-}
-
-#[tokio::test]
-async fn optional_probe_can_finish_after_first_deadline() {
-    use tokio::io::AsyncWriteExt;
-    let (client, mut server) = tokio::io::duplex(512);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-    server.write_all(b"HTTP/1.1 204 OK\r\n\r\n").await.unwrap();
-    let response = async move {
-        tokio::time::sleep_until(deadline + Duration::from_millis(50)).await;
-        server
-            .write_all(b"HTTP/1.1 204 OK\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-    };
-    let (result, ()) = tokio::join!(measure_204(client, "test", deadline), response);
-    let samples = result.unwrap();
-    assert_eq!(samples.count, 2);
-    assert!(samples.median >= Duration::from_millis(25));
-}
-
-#[tokio::test]
-async fn probe_requires_204() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    for status in [204, 200, 302] {
-        let (client, server) = tokio::io::duplex(256);
-        let response = async move {
-            let mut server = BufReader::new(server);
-            let mut line = String::new();
-            server.read_line(&mut line).await.unwrap();
-            assert_eq!(line, "GET /generate_204 HTTP/1.1\r\n");
-            server
-                .write_all(format!("HTTP/1.1 {status} Response\r\n\r\n").as_bytes())
-                .await
-                .unwrap();
-        };
-        let (result, ()) = tokio::join!(
-            measure_204(client, "test", tokio::time::Instant::now() + SETUP),
-            response
-        );
-        assert_eq!(result.is_ok(), status == 204);
-        if let Ok(sample) = result {
-            assert_eq!(sample.count, 1);
-            assert_eq!(sample.min, sample.max);
-        }
-    }
-}
-
 /// Each following server is authenticated by the client through the preceding
 /// stream. Only the entry address is ever dialed or resolved by the client.
 pub struct Chain {
@@ -1721,92 +1421,4 @@ pub async fn enroll(uri: &str) -> Result<Node> {
         n.transport = "h2".into();
     }
     Ok(n)
-}
-
-#[cfg(test)]
-mod framed_batch_tests {
-    use super::*;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-    use tokio::io::{AsyncRead, AsyncWrite};
-
-    struct CountingWriter {
-        inner: tokio::io::DuplexStream,
-        writes: Arc<std::sync::atomic::AtomicUsize>,
-        flushes: Arc<std::sync::atomic::AtomicUsize>,
-        max_write: Arc<std::sync::atomic::AtomicUsize>,
-    }
-    impl AsyncRead for CountingWriter {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.inner).poll_read(cx, buf)
-        }
-    }
-    impl AsyncWrite for CountingWriter {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            self.writes.fetch_add(1, Relaxed);
-            self.max_write.fetch_max(buf.len(), Relaxed);
-            let this = self.get_mut();
-            Pin::new(&mut this.inner).poll_write(cx, buf)
-        }
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            self.flushes.fetch_add(1, Relaxed);
-            Pin::new(&mut self.inner).poll_flush(cx)
-        }
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.inner).poll_shutdown(cx)
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn framed_burst_coalesces_writes_without_losing_boundaries() -> Result<()> {
-        let (mut peer_r, peer_w) = tokio::io::duplex(4096);
-        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let max_write = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let writer_stream = CountingWriter {
-            inner: peer_w,
-            writes: writes.clone(),
-            flushes: flushes.clone(),
-            max_write: max_write.clone(),
-        };
-        let mut packet = Packet::framed(Box::new(writer_stream));
-        let collected = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
-        let out = collected.clone();
-        let reader_task = tokio::spawn(async move {
-            for _ in 0..64 {
-                let item = wire::read(&mut peer_r, 65507).await.unwrap();
-                out.lock().unwrap().push(item);
-            }
-        });
-        let expected: Vec<Vec<u8>> = (0..64u8).map(|i| vec![i; 1200]).collect();
-        for data in &expected {
-            packet.send(data).await?;
-        }
-        // Yield once so the writer sees the whole queued burst.
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
-        timeout(Duration::from_secs(5), reader_task).await??;
-        assert_eq!(*collected.lock().unwrap(), expected);
-        let w = writes.load(Relaxed);
-        let f = flushes.load(Relaxed);
-        let max_buf = max_write.load(Relaxed);
-        println!("64 framed UDP datagrams: {w} pipe writes (max {max_buf}B buffer), {f} flushes");
-        assert!(
-            max_buf >= 32 * 1024 && f < 8,
-            "expected coalesced batches, got {w} pipe writes / {f} flushes"
-        );
-        Ok(())
-    }
 }

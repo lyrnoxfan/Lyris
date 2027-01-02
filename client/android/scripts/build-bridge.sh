@@ -105,7 +105,7 @@ bpf2socks https://github.com/Asterisk4Magisk/bpf2socks commit $commit
 This separate executable is GPLv3. See LICENSE. Lyris changes: TC filter identifiers and loopback IP_PKTINFO DNS replies with bounded transient-send retries.
 Build on Linux with Android NDK r29 and ANDROID_NDK_HOME set.
 make android ABI=arm64-v8a ANDROID_API=29 ANDROID_LDFLAGS=-Wl,-z,max-page-size=16384
-Output is build/android/arm64-v8a/libbpf2socks.so. Run separately as described in README.md.
+Output is build/android/arm64-v8a/libbpf2socks.so. Run separately before building the APK.
 INFO
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -czf "$out/bpf2socks-source.tar.gz" -C "$work" bpf2socks
 make -j4 android ABI=arm64-v8a ANDROID_API=29 ANDROID_LDFLAGS=-Wl,-z,max-page-size=16384

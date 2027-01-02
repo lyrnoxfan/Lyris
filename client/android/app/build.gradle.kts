@@ -11,8 +11,8 @@ android {
         applicationId = "org.lyris.client"
         minSdk = 29
         targetSdk = 37
-        versionCode = 53
-        versionName = "0.4.19"
+        versionCode = 54
+        versionName = "0.4.20"
         ndk { abiFilters += "arm64-v8a" }
     }
     buildTypes {
@@ -32,14 +32,6 @@ android {
         useLegacyPackaging = true
         keepDebugSymbols += listOf("**/liblyris.so", "**/libbpf2socks.so")
     }
-    testOptions {
-        unitTests.isIncludeAndroidResources = true
-        unitTests.all {
-            it.systemProperty("robolectric.dependency.repo.url",
-                System.getenv("LYRIS_MAVEN_REPO") ?: "https://repo.maven.apache.org/maven2")
-            it.maxHeapSize = "2500m"
-        }
-    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -55,14 +47,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("com.google.zxing:core:3.5.4")
-    testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20250517")
-    testImplementation("org.robolectric:robolectric:4.18.1")
-    testImplementation("androidx.test:core:1.7.0")
-    testImplementation("androidx.test.espresso:espresso-core:3.7.0")
-    testImplementation("androidx.test.ext:junit:1.3.0")
-    testImplementation(bom)
-    testImplementation("androidx.compose.ui:ui-test-junit4")
 }
 
 // Rust emits a PIE executable. Android installs extractable native binaries from

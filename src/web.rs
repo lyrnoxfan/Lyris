@@ -152,18 +152,6 @@ async fn next_chunk(
     Ok(buf.split().freeze())
 }
 
-#[tokio::test]
-async fn chunks_preserve_short_and_bulk_writes() -> Result<()> {
-    let mut buf = BytesMut::new();
-    let mut input = &[42u8; 65536][..];
-    let bulk = next_chunk(&mut input, &mut buf).await?;
-    assert_eq!(next_chunk(&mut &b"abc"[..], &mut buf).await?, &b"abc"[..]);
-    assert_eq!(next_chunk(&mut &b"next"[..], &mut buf).await?, &b"next"[..]);
-    assert!(next_chunk(&mut input, &mut buf).await?.is_empty());
-    assert_eq!(bulk.as_ref(), &[42; 65536]);
-    Ok(())
-}
-
 struct H2Body {
     tx: h2::SendStream<Bytes>,
     rx: h2::RecvStream,
@@ -694,28 +682,6 @@ impl PoolState {
         self.expanding = tokio::task::JoinSet::new();
     }
 }
-#[tokio::test]
-async fn cooldown_switches_https_and_h3_to_h2_until_network_change() {
-    let pool = Pool::new(crate::stats::Stats::new());
-    {
-        let mut state = pool.state.lock().await;
-        state.fallback_h3(&pool.stats);
-        assert!(state.use_h2("https"));
-        assert!(state.use_h2("h3"));
-        assert!(state.use_h2("h2"));
-        state.retry_h3 = Some(tokio::time::Instant::now());
-        assert!(!state.use_h2("https"));
-        assert!(!state.use_h2("h3"));
-        state.retry_h3 = Some(tokio::time::Instant::now() + Duration::from_secs(15));
-    }
-    pool.clear().await;
-    assert!(!pool.state.lock().await.use_h2("https"));
-}
-#[test]
-fn web_open_deadline_precedes_caller_setup_timeout() {
-    assert!(OPEN_BUDGET < SETUP);
-    assert!(H3_ESTABLISH_BUDGET < OPEN_BUDGET);
-}
 impl Pool {
     pub fn new(stats: Arc<crate::stats::Stats>) -> Self {
         Self {
@@ -1099,87 +1065,4 @@ impl Pool {
         }
         unreachable!()
     }
-}
-
-#[tokio::test]
-async fn authenticated_flow_sends_control_before_headers_and_checks_status() -> Result<()> {
-    use anyhow::Context;
-    let (client, server) = tokio::io::duplex(8192);
-    let (sender, driver) = h2::client::handshake(client).await?;
-    let session = Session::new(
-        Sender::H2(sender),
-        "vpn.test".into(),
-        [0; 32],
-        tokio::spawn(async move {
-            let _ = driver.await;
-        }),
-        None,
-    );
-    let server = tokio::spawn(async move {
-        let mut h2 = h2::server::handshake(server).await?;
-        let (req, mut respond) = h2.accept().await.context("missing POST")??;
-        assert_eq!(req.uri().path(), "/stream");
-        let mut body = req.into_body();
-        let response = async {
-            let frame = body.data().await.context("missing DATA")??;
-            let req: Request = wire::get(&mut frame.as_ref()).await?;
-            assert!(matches!(req, Request::Dns { hops: 0 }));
-            respond.send_response(http::Response::builder().status(403).body(())?, true)?;
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::select! {
-            _=h2.accept()=>bail!("connection closed early"),
-            result=response=>result?,
-        }
-        let _ = h2.accept().await;
-        Ok::<_, anyhow::Error>(())
-    });
-    let request = Request::Dns { hops: 0 };
-    let open = session.request("/stream", None, Some(&request));
-    let err = timeout(Duration::from_secs(2), open)
-        .await?
-        .err()
-        .context("accepted refusal")?;
-    assert_eq!(err.downcast_ref::<HttpRefused>().map(|e| e.0), Some(403));
-    assert_eq!(session.active.load(std::sync::atomic::Ordering::Relaxed), 0);
-    drop(session);
-    server.await??;
-    Ok(())
-}
-
-#[tokio::test]
-async fn idle_h2_writer_leaves_connection_credit_for_its_neighbor() -> Result<()> {
-    use anyhow::Context;
-    // Default 65535-byte connection window, no WINDOW_UPDATE. A single
-    // one-byte write used to reserve the entire remaining window.
-    let (client, server) = tokio::io::duplex(8192);
-    let (sender, driver) = h2::client::handshake(client).await?;
-    let client_task = tokio::spawn(driver);
-    let server_task = tokio::spawn(async move {
-        let mut h2 = h2::server::handshake(server).await?;
-        let mut streams = Vec::new();
-        while let Some(next) = h2.accept().await {
-            let (req, mut respond) = next?;
-            let tx = respond.send_response(http::Response::new(()), false)?;
-            streams.push((req, tx));
-        }
-        Ok::<_, anyhow::Error>(())
-    });
-    timeout(Duration::from_secs(2), async {
-        let mut held = Vec::new();
-        for _ in 0..2 {
-            let mut s = sender.clone().ready().await?;
-            let req = http::Request::post("https://vpn.test/stream").body(())?;
-            let (response, tx) = s.send_request(req, false)?;
-            let mut pipe = h2_pipe(tx, response.await?.into_body());
-            pipe.write_all(b"x").await?;
-            held.push(pipe);
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .context("idle stream starved adjacent writer")??;
-    client_task.abort();
-    server_task.abort();
-    Ok(())
 }

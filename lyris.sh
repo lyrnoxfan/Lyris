@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-host installer. Use docs/deploy.md for an offline, separate signing host.
+# One-host installer.
 set +x
 set -euo pipefail
 umask 077
@@ -81,7 +81,7 @@ esac
 if [[ -z $root && -z ${LYRIS_BIN:-} && ! -e $base/kit.sha256 &&
       ! -e $base/lyris-linux-$arch && ! -e $base/target/release/lyris &&
       ( $action == https || $action == install || $action == update || ! -f $base/scripts/linux/uninstall.sh ) ]]; then
-    tag=v0.4.19
+    tag=v0.4.20
     repo=lyrnoxfan/Lyris
     url=https://github.com/$repo/releases/download/$tag
     asset=Lyris-linux-$arch.tar.gz
@@ -692,7 +692,7 @@ show_node() {
     printf '%s\n' "$id" > "$work/grant"
     mv -fT "$work/grant" "$profile.grant"
     publish_private "${grants[0]}" "$conf/invites/$id"
-    printf '\n复制下面一行到 Lyris 0.4.19 及以上版本「节点 → ＋ → 从剪贴板导入」。\n'
+    printf '\n复制下面一行到 Lyris 0.4.20 及以上版本「节点 → ＋ → 从剪贴板导入」。\n'
     if [[ -f $admin/https-domain ]]; then
         sed 's|^lyris://s/|lyris://w/|' "$work/link"
     else

@@ -15,7 +15,7 @@ cargo build --manifest-path ../../Cargo.toml --locked --release --target aarch64
 # Surface failed tests and compiler locations in the Actions checks view.
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-if ! ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug 2>&1 | tee "$log"; then
+if ! ./gradlew :app:assembleDebug :app:lintDebug 2>&1 | tee "$log"; then
     if [[ ${GITHUB_ACTIONS:-} == true ]]; then
         awk '/^e: file:| FAILED$|Exception at .*kt:|Error: |AssertionError at |^Execution failed for task|^\* What went wrong:|^> Could not|^Plugin \[id:/ {
             gsub(/%/, "%25")

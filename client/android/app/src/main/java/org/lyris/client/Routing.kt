@@ -392,8 +392,16 @@ internal fun dnsCustomText(dns: String): String {
     return when {
         address.startsWith("udp://") && server.optString("via").isBlank() -> address.removePrefix("udp://")
         address.startsWith("tls://") -> address.removePrefix("tls://")
+        address.startsWith("https://") -> address
         else -> dns
     }
+}
+
+private fun isIpLiteral(value: String): Boolean {
+    val host = value.trim().removePrefix("[").removeSuffix("]")
+    val v4 = host.matches(Regex("""\d{1,3}(\.\d{1,3}){3}""")) && host.split('.').all { it.toInt() in 0..255 }
+    val v6 = ':' in host && host.matches(Regex("""[0-9a-fA-F:.]+""")) && host.count { it == ':' } >= 2
+    return v4 || v6
 }
 
 internal fun dnsFromInput(
@@ -412,11 +420,25 @@ internal fun dnsFromInput(
         require(j.getJSONArray("servers").length() >= 1)
         j.toString()
     }.getOrNull()
-    val ipv4 = value.matches(Regex("""\d{1,3}(\.\d{1,3}){3}""")) && value.split('.').all { it.toInt() in 0..255 }
-    val ipv6 = ':' in value && value.matches(Regex("""[0-9a-fA-F:.]+""")) && value.count { it == ':' } >= 2
-    if (ipv4 || ipv6) {
-        val endpoint = if (ipv6) "udp://[$value]" else "udp://$value"
+    if (isIpLiteral(value)) {
+        val endpoint = if (':' in value) "udp://[${value.removePrefix("[").removeSuffix("]")}]" else "udp://$value"
         return JSONObject().put("servers", JSONArray().put(JSONObject().put("tag", "default").put("address", endpoint))).toString()
+    }
+    if ("://" in value) {
+        // Accept a pasted resolver URL: DoT or DoH (optionally with an IP).
+        val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme !in setOf("tls", "https", "udp", "tcp") || uri.userInfo != null || uri.fragment != null) return null
+        val host = (uri.host ?: return null).trim('[', ']')
+        if (scheme != "https" && (uri.path.orEmpty().isNotEmpty() && uri.path != "/" || uri.query != null)) return null
+        val server = JSONObject().put("tag", "default").put("address", value)
+        if (!isIpLiteral(host)) {
+            if (scheme != "tls" && scheme != "https") return null
+            server.put("bootstrap", resolve(host) ?: return null).put("via", "proxy")
+        } else if (scheme == "tls" || scheme == "https") {
+            server.put("via", "proxy")
+        }
+        return JSONObject().put("servers", JSONArray().put(server)).toString()
     }
     if (!value.matches(Regex("""[0-9A-Za-z]([0-9A-Za-z.-]{0,251}[0-9A-Za-z])?""")) || '.' !in value) return null
     val bootstrap = resolve(value) ?: return null
@@ -470,11 +492,7 @@ internal fun isHostName(value: String): Boolean =
         value.matches(Regex("""[0-9A-Za-z]([0-9A-Za-z._-]{0,251}[0-9A-Za-z])?""")) &&
         !value.contains("..")
 
-internal fun isIpAddress(value: String): Boolean {
-    val v4 = value.matches(Regex("""\d{1,3}(\.\d{1,3}){3}""")) && value.split('.').all { it.toInt() in 0..255 }
-    val v6 = ':' in value && value.matches(Regex("""[0-9a-fA-F:.]+""")) && value.count { it == ':' } >= 2
-    return v4 || v6
-}
+internal fun isIpAddress(value: String): Boolean = isIpLiteral(value)
 
 internal fun hostsJson(rows: List<Pair<String, String>>): String? {
     val map = sortedMapOf<String, MutableList<String>>()

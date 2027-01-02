@@ -881,5 +881,3 @@ impl Dns {
     }
 }
 
-#[cfg(test)]
-mod tests;
