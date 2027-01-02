@@ -26,7 +26,7 @@ import javax.net.ssl.HttpsURLConnection
 const val MAX_CONFIG = 1_048_576
 
 // Direct lookups in split mode must not depend on a working tunnel.
-internal const val SPLIT_DNS = """{"servers":[{"tag":"default","address":"udp://223.5.5.5"}]}"""
+internal const val SPLIT_DNS = """{"retry_direct_on_handoff":true,"servers":[{"tag":"default","address":"udp://223.5.5.5"}]}"""
 // Keep the global proxy's longer handshake budget and disallow direct fallback.
 internal const val PROXY_DNS = """{"timeout_ms":15000,"servers":[{"tag":"default","address":"udp://223.5.5.5","via":"proxy"}]}"""
 const val NODE_URI = "lyris://v1/"

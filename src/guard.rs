@@ -334,11 +334,12 @@ async fn handle(mut local: UnixStream, app: Arc<crate::client::App>, state: Stat
         (false, 53) => app.dns_tcp(Box::new(local)).await,
         (true, 53) => dns_datagrams(local, &app.dns, &app.stats).await,
         (false, _) => {
+            let started = std::time::Instant::now();
             let (up, live) = timeout(SETUP * 2, app.tcp(t, "tproxy", origin.uid))
                 .await
                 .unwrap_or_else(|err| Err(err.into()))
                 .inspect_err(|err| tcp_failure(&app.stats, err))?;
-            app.stats.root_tcp_opened.fetch_add(1, Relaxed);
+            live.root_tcp_connected(started.elapsed());
             server::transfer(Box::new(local), up, &live).await
         }
         (true, _) => {

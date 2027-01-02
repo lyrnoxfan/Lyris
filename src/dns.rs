@@ -71,6 +71,8 @@ pub struct DnsConfig {
     pub strategy: Strategy,
     pub cache_capacity: usize,
     pub timeout_ms: u64,
+    /// Opt in only for a direct UDP resolver trusted across networks.
+    pub retry_direct_on_handoff: bool,
     pub fake_ip: Option<FakeIpConfig>,
     /// Static host overrides: canonical hostname -> addresses. Answered before
     /// FakeIP and never forwarded upstream.
@@ -124,6 +126,7 @@ impl Default for DnsConfig {
             strategy: Strategy::Auto,
             cache_capacity: 512,
             timeout_ms: 3000,
+            retry_direct_on_handoff: false,
             fake_ip: None,
             hosts: BTreeMap::new(),
         }
@@ -162,6 +165,7 @@ pub struct DnsStats {
     pub upstream_attempts: u64,
     pub failures: u64,
     pub timeouts: u64,
+    pub slow_successes: u64,
     pub generation: u64,
 }
 
@@ -177,6 +181,7 @@ pub struct Dns {
     attempts: AtomicU64,
     failures: AtomicU64,
     timeouts: AtomicU64,
+    slow_successes: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -453,6 +458,7 @@ impl Dns {
             attempts: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             timeouts: AtomicU64::new(0),
+            slow_successes: AtomicU64::new(0),
         })
     }
 
@@ -492,6 +498,7 @@ impl Dns {
             upstream_attempts: self.attempts.load(Ordering::Relaxed),
             failures: self.failures.load(Ordering::Relaxed),
             timeouts: self.timeouts.load(Ordering::Relaxed),
+            slow_successes: self.slow_successes.load(Ordering::Relaxed),
             generation: lock(&self.cache).generation,
         }
     }
@@ -655,11 +662,17 @@ impl Dns {
         if let Some(answer) = self.real_once(request, route, None).await? {
             return Ok(answer);
         }
-        // Retry only a single proxied resolver. Never replay a private lookup
-        // through the new network's system resolver or change failover order.
+        // Never replay through system DNS, a different resolver, or a group.
+        // Private direct resolvers are network-specific unless explicitly opted in.
         let path = self.decision(route);
+        let [tag] = path.servers else {
+            bail!("DNS network changed");
+        };
+        let endpoint = &self.servers[tag];
         ensure!(
-            path.servers.len() == 1 && self.servers[&path.servers[0]].is_proxied(),
+            endpoint.is_proxied()
+                || (self.config.retry_direct_on_handoff
+                    && matches!(endpoint, Endpoint::Udp { via: None, .. })),
             "DNS network changed"
         );
         ensure!(
@@ -760,22 +773,25 @@ impl Dns {
             // Charge the retry to the original deadline at the upstream
             // boundary, so one shared timeout is counted only once.
             let deadline = retry_deadline.unwrap_or_else(|| tokio::time::Instant::now() + budget);
+            let started = tokio::time::Instant::now();
             let result = tokio::time::timeout_at(deadline, async {
                 if let Endpoint::Udp { peer, via: None } = endpoint {
                     upstream::configured_udp(*peer, &outgoing, &wire, budget).await
                 } else {
-                    endpoint
+                    let bytes = endpoint
                         .exchange(&outgoing, &wire, self.relay.as_deref())
-                        .await
+                        .await?;
+                    check_response(&outgoing, &bytes)
                 }
             })
             .await;
             if result.is_err() {
                 self.timeouts.fetch_add(1, Ordering::Relaxed);
             }
-            if let Ok(Ok(bytes)) = result
-                && let Ok(response) = check_response(&outgoing, &bytes)
-            {
+            if let Ok(Ok(response)) = result {
+                if started.elapsed() >= Duration::from_millis(200) {
+                    self.slow_successes.fetch_add(1, Ordering::Relaxed);
+                }
                 return Ok(response);
             }
             self.failures.fetch_add(1, Ordering::Relaxed);

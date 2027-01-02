@@ -439,6 +439,7 @@ impl App {
         data["dns_upstream_attempts"] = dns.upstream_attempts.into();
         data["dns_failures"] = dns.failures.into();
         data["dns_timeouts"] = dns.timeouts.into();
+        data["dns_slow_successes"] = dns.slow_successes.into();
         data["flow_limit"] = self.cfg.max_connections.into();
         data["flow_used"] = self
             .cfg

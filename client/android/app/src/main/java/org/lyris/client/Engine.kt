@@ -70,6 +70,8 @@ data class Reading(
     val rootUdpOther: Long? = null,
     val webSessionTimeouts: Long? = null, val webHeaderTimeouts: Long? = null, val webReplyTimeouts: Long? = null,
     val dnsAttempts: Long? = null, val dnsFailures: Long? = null, val dnsTimeouts: Long? = null,
+    val dnsSlowSuccesses: Long? = null,
+    val slowDirect: Long? = null, val slowProxy: Long? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
         val sent = j.getLong("tx")
@@ -124,7 +126,8 @@ data class Reading(
              j.counter("root_udp_local_timeout"), j.counter("root_udp_dns"),
              j.counter("root_udp_blocked"), j.counter("root_udp_other"),
              j.counter("web_session_timeouts"), j.counter("web_header_timeouts"), j.counter("web_reply_timeouts"),
-            j.counter("dns_upstream_attempts"), j.counter("dns_failures"), j.counter("dns_timeouts"))
+            j.counter("dns_upstream_attempts"), j.counter("dns_failures"), j.counter("dns_timeouts"),
+            j.counter("dns_slow_successes"), j.counter("root_tcp_slow_direct"), j.counter("root_tcp_slow_proxy"))
     }
 }
 

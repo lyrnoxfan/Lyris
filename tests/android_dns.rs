@@ -209,3 +209,152 @@ async fn handoff_does_not_replay_a_resolver_group() -> Result<()> {
     assert_eq!(dns.stats().upstream_attempts, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn split_dns_recovers_lost_datagram_without_tcp() -> Result<()> {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let mut cfg = android_preset("SPLIT_DNS");
+    cfg.servers[0].address = format!("udp://{}", socket.local_addr()?);
+    let dns = Dns::new(cfg)?;
+    let host = "p3.douyinpic.com";
+    let respond = async {
+        let mut buf = [0; 4096];
+        let (n, from) = socket.recv_from(&mut buf).await?;
+        let first = buf[..n].to_vec();
+        // Drop the initial packet. The retry must use the same socket and ID.
+        let (n, retry) = socket.recv_from(&mut buf).await?;
+        assert_eq!(from, retry);
+        assert_eq!(&buf[..n], first);
+        let mut reply = Message::from_vec(&first)?;
+        reply.metadata.message_type = MessageType::Response;
+        let name = reply.queries[0].name.clone();
+        reply.add_answer(Record::from_rdata(name, 60, RData::A(A::new(192, 0, 2, 3))));
+        socket.send_to(&reply.to_vec()?, from).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (a, b, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::try_join!(dns.resolve(host), dns.resolve(host), respond)
+    })
+    .await??;
+    assert_eq!(a, b);
+    assert_eq!(a[0].to_string(), "192.0.2.3");
+    assert_eq!(dns.resolve(host).await?, a);
+    assert_eq!(dns.stats().upstream_attempts, 1);
+    assert_eq!(dns.stats().failures, 0);
+    assert_eq!(dns.stats().slow_successes, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_dns_rejects_wrong_question_and_uses_same_server_tcp() -> Result<()> {
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let udp = tokio::net::UdpSocket::bind(tcp.local_addr()?).await?;
+    let mut cfg = android_preset("SPLIT_DNS");
+    cfg.servers[0].address = format!("udp://{}", udp.local_addr()?);
+    let dns = Dns::new(cfg)?;
+    let respond = async {
+        let mut buf = [0; 4096];
+        let (n, from) = udp.recv_from(&mut buf).await?;
+        let mut wrong = Message::from_vec(&buf[..n])?;
+        wrong.metadata.message_type = MessageType::Response;
+        wrong.queries[0].name = Name::from_ascii("wrong.example")?;
+        udp.send_to(&wrong.to_vec()?, from).await?;
+        let (mut stream, _) = tcp.accept().await?;
+        let mut frame = vec![0; stream.read_u16().await? as usize];
+        stream.read_exact(&mut frame).await?;
+        assert_eq!(frame, &buf[..n]);
+        let mut reply = Message::from_vec(&frame)?;
+        reply.metadata.message_type = MessageType::Response;
+        let name = reply.queries[0].name.clone();
+        reply.add_answer(Record::from_rdata(name, 60, RData::A(A::new(192, 0, 2, 4))));
+        let bytes = reply.to_vec()?;
+        stream.write_u16(bytes.len() as u16).await?;
+        stream.write_all(&bytes).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (ips, ()) = tokio::try_join!(dns.resolve("example.org"), respond)?;
+    assert_eq!(ips[0].to_string(), "192.0.2.4");
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_burst_routes_and_recovers_across_network_change() -> Result<()> {
+    use lyris::router::{Flow, Router};
+    let router = Router::new("mainland", vec![])?;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let mut cfg = android_preset("SPLIT_DNS");
+    cfg.servers[0].address = format!("udp://{}", socket.local_addr()?);
+    let dns = Dns::new(cfg)?;
+    let hosts = [
+        "aweme.snssdk.com",
+        "api.amemv.com",
+        "p3.douyinpic.com",
+        "p9.douyinpic.com",
+        "p3.byteimg.com",
+        "p9.pstatp.com",
+    ];
+    for host in hosts {
+        let mut q = Message::new(1, MessageType::Query, OpCode::Query);
+        q.add_query(Query::query(Name::from_ascii(host)?, RecordType::A));
+        let reply = Message::from_vec(&dns.query_udp(&q.to_vec()?).await?)?;
+        let name = dns
+            .reverse(reply.answers[0].data.ip_addr().unwrap())?
+            .unwrap();
+        assert_eq!(name, host);
+        for network in ["tcp", "udp"] {
+            let decision = router.explain(&Flow {
+                host: &name,
+                port: 443,
+                network,
+                inbound: "tproxy",
+                uid: Some(10123),
+                package: Some("com.ss.android.ugc.aweme"),
+            });
+            assert_eq!(decision.outbound, "direct", "{host}: {}", decision.reason);
+        }
+    }
+    assert_eq!(dns.stats().upstream_attempts, 0);
+    let burst = || {
+        futures::future::try_join_all(hosts.iter().cycle().take(48).map(|host| dns.resolve(host)))
+    };
+    let respond = async {
+        let mut buf = [0; 4096];
+        // Invalidate all outstanding requests, then answer on the new network.
+        for _ in hosts {
+            socket.recv_from(&mut buf).await?;
+        }
+        dns.network_changed();
+        for _ in hosts {
+            let (n, from) = socket.recv_from(&mut buf).await?;
+            let mut reply = Message::from_vec(&buf[..n])?;
+            reply.metadata.message_type = MessageType::Response;
+            let name = reply.queries[0].name.clone();
+            reply.add_answer(Record::from_rdata(name, 60, RData::A(A::new(192, 0, 2, 4))));
+            socket.send_to(&reply.to_vec()?, from).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (cold, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(burst(), respond)
+    })
+    .await??;
+    assert_eq!(cold.len(), 48);
+    assert_eq!(cold, burst().await?);
+    assert_eq!(dns.stats().upstream_attempts, 2 * hosts.len() as u64);
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_direct_dns_is_not_replayed_on_handoff() -> Result<()> {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let mut cfg = android_preset("SPLIT_DNS");
+    cfg.servers[0].address = format!("udp://{}", socket.local_addr()?);
+    cfg.retry_direct_on_handoff = DnsConfig::default().retry_direct_on_handoff;
+    let dns = Dns::new(cfg)?;
+    let mut query = Box::pin(dns.resolve("private.example"));
+    assert!(futures::poll!(&mut query).is_pending());
+    dns.network_changed();
+    assert!(query.await.is_err());
+    assert_eq!(dns.stats().upstream_attempts, 1);
+    Ok(())
+}

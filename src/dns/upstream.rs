@@ -435,8 +435,10 @@ async fn framed(mut stream: impl AsyncRead + AsyncWrite + Unpin, wire: &[u8]) ->
     Ok(data)
 }
 
+const UDP_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
+
 async fn udp(peer: SocketAddr, wire: &[u8]) -> Result<Vec<u8>> {
-    match datagram(peer, wire).await? {
+    match datagram(peer, wire, Some(UDP_RETRY)).await? {
         Some(data) => Ok(data),
         None => framed(TcpStream::connect(peer).await?, wire).await,
     }
@@ -449,30 +451,44 @@ pub(super) async fn configured_udp(
     request: &Message,
     wire: &[u8],
     budget: std::time::Duration,
-) -> Result<Vec<u8>> {
-    let udp = datagram(peer, wire);
-    tokio::pin!(udp);
+) -> Result<Message> {
+    // Keep the TCP fallback and overall deadline independent of the retry.
     let delay = (budget / 3).min(std::time::Duration::from_millis(500));
-    let tcp = async { framed(TcpStream::connect(peer).await?, wire).await };
+    let retry = UDP_RETRY;
+    let udp = async {
+        let bytes = datagram(peer, wire, (retry < delay).then_some(retry))
+            .await?
+            .context("no complete UDP reply")?;
+        super::check_response(request, &bytes)
+    };
+    let tcp = async {
+        let bytes = framed(TcpStream::connect(peer).await?, wire).await?;
+        super::check_response(request, &bytes)
+    };
+    tokio::pin!(udp);
     match tokio::time::timeout(delay, &mut udp).await {
-        Ok(Ok(Some(data))) => return Ok(data),
-        Ok(_) => return tcp.await,
+        Ok(Ok(answer)) => return Ok(answer),
+        Ok(Err(_)) => return tcp.await,
         Err(_) => {}
     }
     tokio::pin!(tcp);
     tokio::select! {
         result = &mut udp => match result {
-            Ok(Some(data)) if super::check_response(request,&data).is_ok() => Ok(data),
-            _ => tcp.await,
+            Ok(answer) => Ok(answer),
+            Err(_) => tcp.await,
         },
         result = &mut tcp => match result {
-            Ok(data) if super::check_response(request,&data).is_ok() => Ok(data),
-            _ => udp.await?.context("no complete UDP reply"),
+            Ok(answer) => Ok(answer),
+            Err(_) => udp.await,
         }
     }
 }
 
-async fn datagram(peer: SocketAddr, wire: &[u8]) -> Result<Option<Vec<u8>>> {
+async fn datagram(
+    peer: SocketAddr,
+    wire: &[u8],
+    retry: Option<std::time::Duration>,
+) -> Result<Option<Vec<u8>>> {
     let bind = if peer.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -481,6 +497,20 @@ async fn datagram(peer: SocketAddr, wire: &[u8]) -> Result<Option<Vec<u8>>> {
     let socket = UdpSocket::bind(bind).await?;
     socket.connect(peer).await?;
     socket.send(wire).await?;
+    let response = receive_datagram(&socket, wire);
+    tokio::pin!(response);
+    if let Some(delay) = retry {
+        match tokio::time::timeout(delay, &mut response).await {
+            Ok(result) => return result,
+            Err(_) => {
+                socket.send(wire).await?;
+            }
+        }
+    }
+    response.await
+}
+
+async fn receive_datagram(socket: &UdpSocket, wire: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut data = vec![0u8; 4097];
     loop {
         let len = socket.recv(&mut data).await?;

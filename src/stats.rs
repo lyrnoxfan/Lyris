@@ -35,6 +35,8 @@ pub struct Stats {
     pub recovered: AtomicU64,
     pub root_dns_sent: AtomicU64,
     pub root_tcp_opened: AtomicU64,
+    pub root_tcp_slow_direct: AtomicU64,
+    pub root_tcp_slow_proxy: AtomicU64,
     pub root_tcp_failures: AtomicU64,
     pub root_tcp_refused: AtomicU64,
     pub root_tcp_timeout: AtomicU64,
@@ -94,6 +96,18 @@ impl Flow {
 }
 pub struct Live(Arc<Stats>, Arc<Flow>);
 impl Live {
+    pub fn root_tcp_connected(&self, elapsed: std::time::Duration) {
+        self.0.root_tcp_opened.fetch_add(1, Relaxed);
+        if elapsed >= std::time::Duration::from_millis(500) {
+            let slow = if self.1.outbound == "direct" {
+                &self.0.root_tcp_slow_direct
+            } else {
+                &self.0.root_tcp_slow_proxy
+            };
+            slow.fetch_add(1, Relaxed);
+        }
+    }
+
     pub fn peer(&self, name: &str) {
         let _ = self.1.peer.set(name.to_owned());
     }
@@ -185,9 +199,32 @@ impl Stats {
         "network_resets":self.network_epoch.load(Relaxed),
         "root_dns_sent":self.root_dns_sent.load(Relaxed),
         "root_tcp_opened":self.root_tcp_opened.load(Relaxed),
+        "root_tcp_slow_direct":self.root_tcp_slow_direct.load(Relaxed),
+        "root_tcp_slow_proxy":self.root_tcp_slow_proxy.load(Relaxed),
         "root_tcp_failures":self.root_tcp_failures.load(Relaxed),
         "root_dns_queries":self.root_dns_queries.load(Relaxed),
         "root_dns_failures":self.root_dns_failures.load(Relaxed),
         "transparent":self.transparent.load(Relaxed),"connections":flows.iter().map(|f|f.snapshot()).collect::<Vec<_>>()})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn root_setup_counts_only_slow_connections_by_route() {
+        let stats = Stats::new();
+        for (route, ms) in [
+            ("direct", 499),
+            ("direct", 500),
+            ("proxy", 700),
+            ("proxy", 800),
+        ] {
+            let live = stats.track("example.org:443".into(), "tcp", route, None, "tproxy", None);
+            live.root_tcp_connected(std::time::Duration::from_millis(ms));
+        }
+        assert_eq!(stats.root_tcp_opened.load(Relaxed), 4);
+        assert_eq!(stats.root_tcp_slow_direct.load(Relaxed), 1);
+        assert_eq!(stats.root_tcp_slow_proxy.load(Relaxed), 2);
     }
 }

@@ -484,9 +484,16 @@ internal fun dnsFromInput(
                 Hint(t("Root UDP DNS · 收到 ${stats.rootDnsQueries}，已回传 $sent，失败响应 $failures · 网络重置 $resets",
                     "Root UDP DNS · ${stats.rootDnsQueries} received, $sent sent, $failures error replies · Network resets $resets"))
             }
+            if (stats.transparent && stats.slowDirect != null && stats.slowProxy != null) {
+                Hint(t("Root TCP 建连 ≥ 500 毫秒 · 直连 ${stats.slowDirect} 次，代理 ${stats.slowProxy} 次",
+                    "Root TCP setup ≥ 500 ms · ${stats.slowDirect} direct, ${stats.slowProxy} proxied"))
+            }
             val timeouts = stats.dnsTimeouts ?: "—"
             Hint(t("上游 DNS · 请求 ${stats.dnsAttempts}，失败 ${stats.dnsFailures}，其中超时 $timeouts",
                 "Upstream DNS · ${stats.dnsAttempts} attempts, ${stats.dnsFailures} failures including $timeouts timeouts"))
+            stats.dnsSlowSuccesses?.let { count ->
+                Hint(t("耗时 ≥ 200 毫秒的成功解析 · $count 次", "Successful DNS replies taking ≥ 200 ms · $count"))
+            }
             Hint(t("FakeIP 未命中 ${stats.fakeipMisses} · HTTPS 会话超时 ${stats.webSessionTimeouts} · H3 回退 ${stats.h3Fallbacks}",
                 "FakeIP misses ${stats.fakeipMisses} · HTTPS session timeouts ${stats.webSessionTimeouts} · H3 fallbacks ${stats.h3Fallbacks}"))
         }
