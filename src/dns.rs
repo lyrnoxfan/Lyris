@@ -481,6 +481,27 @@ impl Dns {
         }
     }
 
+    pub fn export_leases_json(&self, max: usize) -> Option<Vec<u8>> {
+        let pool = self.fake.as_ref()?;
+        let records = lock(pool).export(Instant::now(), max.min(4096));
+        serde_json::to_vec(&records).ok()
+    }
+
+    pub fn import_leases_json(&self, data: &[u8]) -> usize {
+        let Some(pool) = self.fake.as_ref() else {
+            return 0;
+        };
+        if data.len() > 2 * 1024 * 1024 {
+            return 0;
+        }
+        let Ok(records) = serde_json::from_slice::<Vec<fake::LeaseRecord>>(data) else {
+            return 0;
+        };
+        let count = records.len();
+        lock(pool).restore(records, Instant::now());
+        count
+    }
+
     pub fn network_changed(&self) {
         // Registering a request and advancing the generation are serialized,
         // so no old fallback can participate in the new generation.

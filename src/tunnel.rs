@@ -684,7 +684,10 @@ impl Drop for Association {
 }
 pub enum Packet {
     Quic(Association),
-    Direct(UdpSocket),
+    Direct {
+        socket: UdpSocket,
+        peer: SocketAddr,
+    },
     Framed {
         tx_out: mpsc::Sender<Bytes>,
         rx: mpsc::Receiver<Queued>,
@@ -801,31 +804,23 @@ impl Packet {
     // destination policy. Retry local bind/route failures only, before
     // sending anything. Never replay a datagram on a second address.
     pub async fn direct(addrs: &[SocketAddr]) -> Result<Self> {
-        let mut last = None;
-        for &addr in addrs {
-            match Self::connect_udp(addr).await {
-                Ok(packet) => return Ok(packet),
-                Err(error) => last = Some(error),
-            }
-        }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("no UDP destination")))
-    }
-    async fn connect_udp(addr: SocketAddr) -> Result<Self> {
-        let socket = UdpSocket::bind(if addr.is_ipv4() {
+        let peer = *addrs.first().context("no UDP destination")?;
+        // An unconnected socket ignores ICMP port-unreachable errors on recv
+        // instead of failing the whole UDP association mid-stream.
+        let socket = UdpSocket::bind(if peer.is_ipv4() {
             "0.0.0.0:0"
         } else {
             "[::]:0"
         })
         .await?;
-        socket.connect(addr).await?;
         tune_udp_socket(&socket);
-        Ok(Self::Direct(socket))
+        Ok(Self::Direct { socket, peer })
     }
     pub async fn send(&mut self, b: &[u8]) -> Result<()> {
         ensure!(b.len() <= 65507, "UDP payload too large");
         match self {
-            Self::Direct(s) => {
-                s.send(b).await?;
+            Self::Direct { socket, peer } => {
+                socket.send_to(b, *peer).await?;
             }
             Self::Quic(a) => a.mux.send(a.id, b).await?,
             Self::Framed { tx_out, .. } => tx_out
@@ -872,7 +867,14 @@ impl Packet {
     }
     pub async fn recv(&mut self, buf: &mut [u8]) -> Result<usize> {
         let msg = match self {
-            Self::Direct(s) => return Ok(s.recv(buf).await?),
+            Self::Direct { socket, peer } => loop {
+                let (n, from) = socket.recv_from(buf).await?;
+                let same = from.port() == peer.port()
+                    && from.ip().to_canonical() == peer.ip().to_canonical();
+                if same {
+                    return Ok(n);
+                }
+            },
             Self::Socks {
                 socket, control, ..
             } => {

@@ -81,7 +81,7 @@ esac
 if [[ -z $root && -z ${LYRIS_BIN:-} && ! -e $base/kit.sha256 &&
       ! -e $base/lyris-linux-$arch && ! -e $base/target/release/lyris &&
       ( $action == https || $action == install || $action == update || ! -f $base/scripts/linux/uninstall.sh ) ]]; then
-    tag=v0.4.22
+    tag=v0.4.23
     repo=lyrnoxfan/Lyris
     url=https://github.com/$repo/releases/download/$tag
     asset=Lyris-linux-$arch.tar.gz

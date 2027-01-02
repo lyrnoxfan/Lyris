@@ -358,3 +358,47 @@ async fn private_direct_dns_is_not_replayed_on_handoff() -> Result<()> {
     assert_eq!(dns.stats().upstream_attempts, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn fakeip_leases_survive_a_process_restart_snapshot() -> Result<()> {
+    let mut config = android_preset("SPLIT_DNS");
+    config.fake_ip = Some(FakeIpConfig {
+        capacity: 1024,
+        ttl: 5,
+        grace: 3600,
+    });
+    let dns = Dns::new(config.clone())?;
+    let q = |host: &str| {
+        let mut m = Message::new(7, MessageType::Query, OpCode::Query);
+        m.add_query(Query::query(Name::from_ascii(host).unwrap(), RecordType::A));
+        m.to_vec().unwrap()
+    };
+    let r1 = dns.query(&q("avatar1.douyinpic.com")).await?;
+    let msg1 = Message::from_vec(&r1).unwrap();
+    let ip1 = msg1
+        .answers
+        .iter()
+        .find_map(|rr| rr.data.ip_addr())
+        .unwrap();
+    assert!(lyris::dns::synthetic(ip1));
+
+    // A brand-new pool starts empty (misses fail), then loads the snapshot.
+    let saved = dns.export_leases_json(4096).unwrap();
+    let restarted = Dns::new(config)?;
+    assert!(restarted.reverse(ip1).is_err());
+    assert_eq!(restarted.import_leases_json(&saved), 1);
+    assert_eq!(
+        restarted.reverse(ip1)?,
+        Some("avatar1.douyinpic.com".into())
+    );
+    // A fresh query for the same name returns the same FakeIP, not a new one.
+    let r2 = restarted.query(&q("avatar1.douyinpic.com")).await?;
+    let msg2 = Message::from_vec(&r2).unwrap();
+    let ip2 = msg2
+        .answers
+        .iter()
+        .find_map(|rr| rr.data.ip_addr())
+        .unwrap();
+    assert_eq!(ip1, ip2);
+    Ok(())
+}

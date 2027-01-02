@@ -2,6 +2,7 @@
 //! positive answer can still connect. An in-use lease is never evicted for space.
 use super::FakeIpConfig;
 use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -101,5 +102,53 @@ impl Leases {
         self.by_ip.insert(ip, (key.0.clone(), deadline));
         self.by_name.insert(key, ip);
         Ok(ip)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeaseRecord {
+    pub name: String,
+    pub ip: IpAddr,
+    pub remaining: u64,
+}
+
+impl Leases {
+    pub fn export(&mut self, now: Instant, max: usize) -> Vec<LeaseRecord> {
+        self.expire(now);
+        let mut out: Vec<LeaseRecord> = self
+            .by_ip
+            .iter()
+            .filter_map(|(ip, (name, deadline))| {
+                let remaining = deadline.saturating_duration_since(now).as_secs();
+                (remaining >= 60).then(|| LeaseRecord {
+                    name: name.clone(),
+                    ip: *ip,
+                    remaining,
+                })
+            })
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.remaining));
+        out.truncate(max.min(self.config.capacity));
+        out
+    }
+
+    pub fn restore(&mut self, records: Vec<LeaseRecord>, now: Instant) {
+        self.expire(now);
+        for record in records {
+            if record.remaining < 30 || self.by_ip.len() >= self.config.capacity {
+                continue;
+            }
+            if record.name.is_empty() || !in_pool(record.ip) {
+                continue;
+            }
+            let key = (record.name.clone(), record.ip.is_ipv6());
+            if self.by_name.contains_key(&key) || self.by_ip.contains_key(&record.ip) {
+                continue;
+            }
+            let deadline = now + Duration::from_secs(record.remaining.min(86400));
+            self.expiry.insert((deadline, record.ip));
+            self.by_ip.insert(record.ip, (record.name, deadline));
+            self.by_name.insert(key, record.ip);
+        }
     }
 }

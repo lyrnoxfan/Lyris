@@ -135,6 +135,10 @@ impl UdpFlow {
             if matches!(self.packet, Packet::Quic(_)) {
                 // Peer::changed rebinds and verifies the existing QUIC path.
                 self.epoch = epoch;
+            } else if matches!(self.packet, Packet::Direct { .. }) {
+                // Unconnected direct sockets keep their local port across link
+                // flaps so NAT mappings and pending replies stay valid.
+                self.epoch = epoch;
             } else {
                 let app = state.borrow().clone();
                 *self = Self::open(&app, self.target.clone(), self.inbound, self.uid).await?;
@@ -551,6 +555,31 @@ pub async fn run(file: &str, vpn: bool) -> Result<()> {
     let cfg: Client = config::read(file)?;
     guard::validate_daemon_client(&cfg)?;
     let initial = App::new(cfg, stats.clone())?;
+    // Root restarts otherwise orphan FakeIP answers cached by apps for minutes,
+    // failing every reconnect to them. Persist leases across daemon restarts.
+    let lease_path = if initial.dns.export_leases_json(1).is_some() {
+        Path::new(&initial.cfg.control)
+            .parent()
+            .map(|d| d.join("fakeip-leases.json"))
+    } else {
+        None
+    };
+    if let Some(path) = &lease_path
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        initial.dns.import_leases_json(&bytes);
+    }
+    fn flush_fake_leases(dns: &lyris::dns::Dns, path: &Option<std::path::PathBuf>) {
+        if let Some(path) = path
+            && let Some(bytes) = dns.export_leases_json(4096)
+        {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
     ensure!(
         !vpn || (!initial.cfg.transparent && !initial.router.requires_uid()),
         "VPN mode requires transparent=false and no UID rules"
@@ -645,9 +674,12 @@ pub async fn run(file: &str, vpn: bool) -> Result<()> {
     };
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     tracing::info!("client ready");
+    let mut persist_tick = tokio::time::interval(Duration::from_secs(15));
+    persist_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-        _=&mut stop=>break,
+        _=&mut stop=>{flush_fake_leases(&state.borrow().dns, &lease_path);break},
+        _=persist_tick.tick()=>{flush_fake_leases(&state.borrow().dns, &lease_path);},
         res=&mut root=>return res,
         res=&mut dns=>return res,
         _=hup.recv()=>if reload().is_err(){tracing::warn!("reload rejected")},
@@ -678,7 +710,7 @@ pub async fn run(file: &str, vpn: bool) -> Result<()> {
         _=>serde_json::json!({"error":"rejected"})
         };
         let _=timeout(Duration::from_millis(500),sock.write_all(format!("{response}\n").as_bytes())).await;
-        if buf.trim()=="stop"{break;}
+        if buf.trim()=="stop"{flush_fake_leases(&state.borrow().dns, &lease_path);break;}
         },
         req=accept()=>{
         let (s,_)=req?;let app=state.borrow().clone();let Ok(slot)=app.admit(0)else{continue};

@@ -361,7 +361,8 @@ data class Profile(
                     // Apps use IPv4 synthetic answers; the exit still resolves
                     // and reaches IPv6-only destinations when proxying.
                     config.put("strategy", "ipv4_only")
-                        .put("fake_ip", JSONObject().put("capacity", 32768).put("ttl", 5).put("grace", 300))
+                        .put("cache_capacity", 4096)
+                        .put("fake_ip", JSONObject().put("capacity", 32768).put("ttl", 5).put("grace", 3600))
                 }
                 val hostMap = JSONObject(hosts)
                 if (hostMap.length() > 0) config.put("hosts", hostMap)
