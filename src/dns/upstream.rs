@@ -159,6 +159,15 @@ impl Endpoint {
         }
     }
 
+    pub(super) fn is_proxied(&self) -> bool {
+        match self {
+            Self::System => false,
+            Self::Relay(_) => true,
+            Self::Udp { via, .. } | Self::Tcp { via, .. } | Self::Tls { via, .. } => via.is_some(),
+            Self::Https(http) => http.via.is_some(),
+        }
+    }
+
     pub fn invalidate(&self) {
         if let Self::Https(http) = self {
             lock(&http.client).take();

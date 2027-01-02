@@ -46,9 +46,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.update
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
@@ -131,7 +129,7 @@ private const val CHAINS = "\u0000"
 @OptIn(ExperimentalFoundationApi::class)
 @Composable private fun ProxyRow(
     title: String, secondary: String, tag: String, selected: Boolean,
-    isChain: Boolean = false, groupLabel: String = "", timing: ProbeTiming? = null,
+    isChain: Boolean = false, groupLabel: String = "",
     picking: Boolean = false, checked: Boolean = false, longPress: (() -> Unit)? = null,
     click: () -> Unit, copy: () -> Unit, edit: () -> Unit, delete: () -> Unit,
 ) {
@@ -147,50 +145,40 @@ private const val CHAINS = "\u0000"
         color = cardColor,
         border = cardBorder(selected || checked),
     ) {
-        Column(Modifier.fillMaxWidth().padding(start = 15.dp, end = 6.dp, top = 13.dp, bottom = 5.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 9.dp),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                Text(title, fontWeight = FontWeight.SemiBold, fontSize = 16.5.sp, lineHeight = 22.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                if (selected) {
-                    Icon(Icons.Rounded.CheckCircle, t("已选中", "Selected"), Modifier.size(17.dp), tint = colors.primary)
-                }
-                val probeMs = timing?.rttMs
-                if (probeMs != null) {
-                    val (probeText, probeColor) = when {
-                        probeMs < 0 -> t("失败", "Failed") to colors.error
-                        probeMs < 120 -> "$probeMs ms" to goodColor
-                        probeMs < 300 -> "$probeMs ms" to warnColor
-                        else -> "$probeMs ms" to colors.error
-                    }
-                    BadgePill(probeText, probeColor, probeColor.copy(alpha = if (isDarkSurface) 0.18f else 0.11f))
-                }
+        Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (picking) Checkbox(checked, null)
+            else Box(Modifier.size(36.dp).background(
+                if (selected) colors.primary else colors.surfaceContainerHigh, RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center) {
+                Icon(when {
+                    selected -> Icons.Rounded.Check
+                    isChain -> Ink.link
+                    else -> Icons.Rounded.Dns
+                }, if (selected) t("已选中", "Selected") else null, Modifier.size(19.dp),
+                    tint = if (selected) colors.onPrimary else colors.onSurfaceVariant)
             }
-            Spacer(Modifier.height(2.dp))
-            Text(secondary, color = colors.onSurfaceVariant, fontSize = 13.5.sp, lineHeight = 19.sp,
-                maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(end = 9.dp))
-            Spacer(Modifier.height(5.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val tagColor = if (isChain || tag == "QUIC") colors.primary else colors.onSurfaceVariant
-                    val tagBg = if (isChain || tag == "QUIC") colors.primaryContainer else colors.surfaceContainerHigh
-                    BadgePill(tag, tagColor, tagBg, icon = if (isChain) Ink.link else null)
-                    if (groupLabel.isNotEmpty()) {
-                        BadgePill(groupLabel, colors.onSurfaceVariant, colors.surfaceContainerHigh)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(secondary, color = colors.onSurfaceVariant, fontSize = 12.5.sp, lineHeight = 17.sp,
+                    maxLines = if (isChain) 2 else 1, overflow = TextOverflow.Ellipsis)
+                if (groupLabel.isNotBlank()) Text(groupLabel, color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (!picking) {
+                BadgePill(tag, if (selected) colors.primary else colors.onSurfaceVariant,
+                    if (selected) colors.primaryContainer else colors.surfaceContainerHigh)
+                Box {
+                    var expanded by remember { mutableStateOf(false) }
+                    IconButton(onClick = { expanded = true }) {
+                        Icon(Icons.Rounded.MoreVert, t("管理 $title", "Manage $title"), tint = colors.onSurfaceVariant)
                     }
-                }
-                Spacer(Modifier.weight(1f))
-                if (picking) Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) { Checkbox(checked, null) }
-                else {
-                    val iconTint = colors.onSurfaceVariant
-                    IconButton(onClick = copy, modifier = Modifier.size(40.dp)) {
-                        Icon(Ink.copy, t("复制 $title", "Copy $title"), Modifier.size(18.dp), tint = iconTint)
-                    }
-                    IconButton(onClick = edit, modifier = Modifier.size(40.dp)) {
-                        Icon(Ink.edit, t("编辑 $title", "Edit $title"), Modifier.size(18.dp), tint = iconTint)
-                    }
-                    IconButton(onClick = delete, modifier = Modifier.size(40.dp)) {
-                        Icon(Ink.delete, t("删除 $title", "Delete $title"), Modifier.size(18.dp), tint = iconTint)
+                    LyrisMenu(expanded, { expanded = false }) {
+                        LyrisMenuItem(Ink.edit, t("编辑", "Edit")) { expanded = false; edit() }
+                        LyrisMenuItem(Ink.copy, t("复制", "Copy")) { expanded = false; copy() }
+                        LyrisMenuDivider()
+                        LyrisMenuItem(Ink.delete, t("删除", "Delete")) { expanded = false; delete() }
                     }
                 }
             }
@@ -198,41 +186,100 @@ private const val CHAINS = "\u0000"
     }
 }
 
-@Composable private fun QuickControls(
-    state: EngineState, busy: Boolean, checking: Boolean, canTest: Boolean, probe: () -> Unit, toggle: () -> Unit,
-) {
-    val action = when {
-        state.problem == "recover" -> t("紧急恢复", "Emergency recovery")
-        state.running -> t("停止", "Stop")
-        state.phase == Phase.STARTING -> t("取消", "Cancel")
-        else -> t("启动", "Start")
+@Composable private fun ActiveTest(p: Profile, model: AppModel, busy: Boolean) {
+    val chain = p.chain
+    val node = p.nodes.firstOrNull() ?: return
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<Long?>(null) }
+    val elapsed = result
+    val caption = when {
+        checking -> t("测试中", "Testing")
+        elapsed == null -> if (chain == null) t("测延迟", "Latency") else t("测链路", "Test chain")
+        elapsed < 0 -> t("重试", "Retry")
+        else -> "$elapsed ms"
     }
-    val powerBg = if (state.running || state.problem == "recover") colors.error else colors.primary
-    val powerFg = if (state.running || state.problem == "recover") colors.onError else colors.onPrimary
-    Surface(
-        modifier = Modifier.lift(10),
-        shape = CircleShape,
-        color = colors.surfaceContainerLow,
-        border = cardBorder(),
-    ) {
-        Row(Modifier.padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            IconButton(onClick = probe, enabled = !checking && canTest && !busy, modifier = Modifier.size(48.dp),
-                colors = IconButtonDefaults.iconButtonColors(contentColor = colors.primary)) {
-                if (checking) CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
-                else Icon(Ink.speed, t("测试所列节点", "Probe listed nodes"), Modifier.size(22.dp))
+    FilledTonalButton(onClick = {
+        checking = true
+        scope.launch {
+            try {
+                if (chain == null) {
+                    result = model.native.probe(node, p).rttMs
+                } else {
+                    val report = model.native.probeChain(chain.hops, p)
+                    result = if (report.status == "ok") report.setupMs else -1L
+                    if (report.status != "ok") {
+                        val stage = report.stage
+                        val link = chain.hops.drop(stage - 1).take(2).joinToString(" → ")
+                        val reason = when (report.status) {
+                            "timeout" -> "连接超时"
+                            "refused" -> "转发被拒绝"
+                            else -> "测试失败"
+                        }
+                        model.message("第 ${stage} 跳$reason · $link", "Hop $stage failed · $link")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                result = -1L
+                model.message("当前连接测试失败", "Connection test failed")
+            } finally {
+                checking = false
             }
-            Box(Modifier.width(1.dp).height(22.dp).background(colors.outlineVariant))
-            Spacer(Modifier.width(2.dp))
-            FilledIconButton(
-                onClick = toggle,
-                modifier = Modifier.size(48.dp),
-                enabled = !busy && state.phase != Phase.STOPPING,
-                shape = CircleShape,
-                colors = IconButtonDefaults.filledIconButtonColors(containerColor = powerBg, contentColor = powerFg),
-            ) {
-                if (state.busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = powerFg)
-                else Icon(if (state.running) Icons.Rounded.Stop else Ink.power, action, Modifier.size(22.dp))
+        }
+    }, enabled = !checking && !busy, modifier = Modifier.testTag("active-test"),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)) {
+        if (checking) CircularProgressIndicator(Modifier.size(15.dp), strokeWidth = 2.dp)
+        else Icon(Ink.speed, if (chain == null) t("当前节点延迟", "Node latency") else t("链路建连耗时", "Chain setup time"),
+            Modifier.size(17.dp))
+        Spacer(Modifier.width(5.dp))
+        Text(caption, fontSize = 13.sp, maxLines = 1)
+    }
+}
+
+@Composable private fun ConnectionCard(
+    p: Profile, model: AppModel, state: EngineState, busy: Boolean, toggle: () -> Unit,
+) {
+    val recovery = state.problem == "recover"
+    val action = when {
+        recovery -> t("紧急恢复", "Recover")
+        state.running -> t("断开", "Disconnect")
+        state.phase == Phase.STARTING -> t("取消", "Cancel")
+        else -> t("连接", "Connect")
+    }
+    val color by animateColorAsState(when {
+        recovery -> colors.error
+        state.running -> goodColor
+        else -> colors.primary
+    }, label = "power")
+    val name = if (recovery) action else p.chain?.name ?: p.nodes.firstOrNull()?.name ?: action
+    Surface(Modifier.fillMaxWidth().testTag("node-controls"), shape = RoundedCornerShape(24.dp),
+        color = lerp(colors.surfaceContainerLow, color, if (isDarkSurface) .13f else .065f),
+        border = BorderStroke(1.dp, color.copy(alpha = .22f))) {
+        Row(Modifier.padding(horizontal = 15.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StatusDot(if (state.running) color else colors.outline, active = state.running)
+                    val mode = if (p.root) "Root" else if (p.vpn) "VPN" else label("local_mode")
+                    Text(label(state.phase.name) + " · " + mode, style = MaterialTheme.typography.labelMedium,
+                        color = if (state.running) color else colors.onSurfaceVariant, maxLines = 1)
+                }
+                Text(name, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+            }
+            if (state.running && !recovery && p.nodes.isNotEmpty()) {
+                key(p.nodes, p.chain, p.preset, p.custom, model.probeGeneration) {
+                    ActiveTest(p, model, busy)
+                }
+            }
+            FilledIconButton(onClick = toggle, enabled = !busy && state.phase != Phase.STOPPING,
+                modifier = Modifier.size(54.dp).testTag("power"), shape = CircleShape,
+                colors = IconButtonDefaults.filledIconButtonColors(containerColor = color,
+                    contentColor = if (state.running && !recovery) colors.surfaceContainerLow else if (recovery) colors.onError else colors.onPrimary)) {
+                if (state.busy) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                else Icon(if (recovery) Icons.Rounded.RestartAlt else Ink.power, action, Modifier.size(27.dp))
             }
         }
     }
@@ -254,7 +301,6 @@ private const val CHAINS = "\u0000"
     var filter by remember { mutableStateOf("") }
     var group by remember { mutableStateOf<String?>(null) }
     var more by remember { mutableStateOf(false) }
-    val probes by model.probes.collectAsStateWithLifecycle()
     val groups = remember(p.nodes) { p.nodes.groupingBy { it.group }.eachCount() }
     val activeGroup = when {
         group == null -> null
@@ -271,41 +317,6 @@ private const val CHAINS = "\u0000"
         if (check.isNotEmpty()) emptyList() else p.chains.filter { (activeGroup == null || activeGroup == CHAINS) &&
             (it.name.contains(filter, true) || it.path.contains(filter, true)) }
     }
-    val scope = rememberCoroutineScope()
-    var checking by remember { mutableStateOf(false) }
-    fun probe() {
-        checking = true
-        scope.launch {
-            try {
-                val targets = if (check.isEmpty()) shown else p.nodes.filter { it.name in check }
-                val names = targets.map { it.name }.toSet()
-                model.probes.update { it - names }
-                // All three workers inherit the Compose main dispatcher. Claim
-                // the next node before suspending so slow nodes never hold a batch.
-                val generation = model.probeGeneration
-                val pending = targets.iterator()
-                coroutineScope {
-                    repeat(minOf(3, targets.size)) {
-                        launch {
-                            while (generation == model.probeGeneration && pending.hasNext()) {
-                                ensureActive()
-                                val node = pending.next()
-                                val elapsed = runCatching { model.native.probe(node, p) }.getOrDefault(ProbeTiming(-1L, -1L))
-                                ensureActive()
-                                val current = model.config.value
-                                if (generation == model.probeGeneration && current != null && current.preset == p.preset && current.custom == p.custom &&
-                                    current.nodes.any { it.sameConfig(node) }) {
-                                    model.probes.update { it + (node.name to elapsed) }
-                                }
-                            }
-                        }
-                    }
-                }
-            } finally {
-                checking = false
-            }
-        }
-    }
     fun selectOne(n: Node) {
         if (check.isNotEmpty()) check = if (n.name in check) check - n.name else check + n.name
         else if (p.chain != null) switchTo = n
@@ -315,37 +326,13 @@ private const val CHAINS = "\u0000"
     val empty = p.nodes.isEmpty() && !state.running && state.problem.isBlank()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 520.dp
-        val controlsVisible = !empty && check.isEmpty()
-        // Keep the scroll viewport above the controls, including at intermediate
-        // scroll offsets. End padding alone only protects the final row.
-        Column(Modifier.fillMaxSize().padding(bottom = if (controlsVisible) 74.dp else 0.dp)) {
-            Row(Modifier.fillMaxWidth().padding(top = if (compact) 2.dp else 10.dp),
+        val controlsVisible = !empty && check.isEmpty() && !(compact && androidx.compose.foundation.layout.WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0)
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(top = if (compact) 0.dp else 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                if (compact) Text(t("代理节点", "Proxy nodes"), fontSize = 21.sp, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                else Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    val dotColor = when {
-                        state.problem.isNotBlank() -> colors.error
-                        state.running -> goodColor
-                        else -> colors.outline.copy(alpha = .55f)
-                    }
-                    Surface(
-                        modifier = Modifier.heightIn(min = 38.dp).clip(CircleShape),
-                        shape = CircleShape,
-                        color = colors.surfaceContainerLow,
-                        border = cardBorder(state.running),
-                    ) {
-                        Row(Modifier.padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            StatusDot(dotColor, active = state.running || state.problem.isNotBlank(), size = 7.dp)
-                            Spacer(Modifier.width(5.dp))
-                            val mode = if (p.root) "Root" else "VPN"
-                            Text(label(state.phase.name) + " · " + mode, fontSize = 12.5.sp, fontWeight = FontWeight.Medium,
-                                color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false))
-                        }
-                    }
-                }
+                Text(t("代理节点", "Proxy nodes"), fontSize = if (compact) 21.sp else 27.sp,
+                    fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp,
+                    modifier = Modifier.weight(1f).padding(start = 4.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (check.isEmpty()) Box {
                     RoundAction(Ink.add, t("添加节点", "Add node"), active = more) { more = true }
                     LyrisMenu(more, { more = false }) {
@@ -371,12 +358,19 @@ private const val CHAINS = "\u0000"
                             more = false
                             buildChain(listOf("", ""))
                         }
+                        if (p.chains.isNotEmpty()) {
+                            LyrisMenuItem(Icons.Rounded.AccountTree, t("管理链路", "Manage chains")) {
+                                more = false
+                                show("chains")
+                            }
+                        }
                     }
                 }
             }
-            if (!compact) Text(t("代理节点", "Proxy nodes"),
-                modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 14.dp),
-                fontSize = 30.sp, lineHeight = 38.sp, letterSpacing = (-0.6).sp, fontWeight = FontWeight.SemiBold)
+            if (controlsVisible) {
+                ConnectionCard(p, model, state, busy, toggle)
+                Spacer(Modifier.height(12.dp))
+            }
             if (state.problem.isNotBlank()) {
                 Surface(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
@@ -394,6 +388,7 @@ private const val CHAINS = "\u0000"
             if (p.nodes.isNotEmpty() || filter.isNotBlank()) {
                 SearchLine(filter, t("搜索节点", "Search nodes")) { filter = it }
                 if (check.isEmpty()) Groups(p, groups, activeGroup) { group = it }
+                Spacer(Modifier.height(10.dp))
             }
             if (check.isNotEmpty()) Surface(
                 modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
@@ -414,17 +409,16 @@ private const val CHAINS = "\u0000"
                                 Modifier.size(20.dp), tint = colors.primary)
                         }
                     }
-                    IconButton(onClick = ::probe, enabled = !checking && !busy) {
-                        Icon(Ink.speed, t("测试所选节点", "Probe selected nodes"), Modifier.size(20.dp), tint = colors.primary)
-                    }
                     IconButton(onClick = { remove = check }) {
                         Icon(Icons.Rounded.Delete, t("删除所选", "Delete selected"), Modifier.size(20.dp), tint = colors.error)
                     }
                 }
             }
+            val list = androidx.compose.foundation.lazy.rememberLazyListState()
+            LaunchedEffect(activeGroup, filter, p.activeChain, p.nodes.firstOrNull()?.name) { list.scrollToItem(0) }
             LazyColumn(
-                Modifier.weight(1f).testTag("node-list"),
-                contentPadding = PaddingValues(top = 10.dp, bottom = 10.dp),
+                Modifier.weight(1f).testTag("node-list"), state = list,
+                contentPadding = PaddingValues(top = 2.dp, bottom = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (p.nodes.isEmpty()) {
@@ -460,7 +454,7 @@ private const val CHAINS = "\u0000"
                 }
                 items(chains, key = { "chain/" + it.name }) { chain ->
                     val active = p.activeChain == chain.name
-                    ProxyRow(chain.name, chain.path, "Chain", active, isChain = true,
+                    ProxyRow(chain.name, chain.path, t("${chain.hops.size} 跳", "${chain.hops.size} hops"), active, isChain = true,
                         click = {
                             if (active) show("chains") else model.save { it.activate(chain.name) }
                         }, copy = { chainShare = chain }, edit = { show("chain_edit:" + p.chains.indexOf(chain)) },
@@ -470,16 +464,11 @@ private const val CHAINS = "\u0000"
                     val selected = p.chain == null && n === p.nodes.firstOrNull()
                     ProxyRow(n.name, n.address, if (n.transport == "quic") "UDP · QUIC" else label(n.transport), selected,
                         groupLabel = if (activeGroup == null && groups.size > 1) n.group else "",
-                        timing = probes[n.name],
                         picking = check.isNotEmpty(), checked = n.name in check,
                         longPress = { check = check + n.name }, click = { selectOne(n) },
                         copy = { share = n }, edit = { edit = n }, delete = { remove = setOf(n.name) })
                 }
             }
-        }
-        if (controlsVisible) Box(Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 7.dp)
-            .testTag("node-controls")) {
-            QuickControls(state, busy, checking, shown.isNotEmpty(), ::probe, toggle)
         }
     }
     switchTo?.let { n ->

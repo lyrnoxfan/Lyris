@@ -134,7 +134,8 @@ internal fun reorderRulesJson(rulesJson: String, from: Int, to: Int): String {
         Subhead(t("连接设置", "Connection"))
         SectionCard {
             Option(Ink.globe, t("域名解析", "DNS"), when (dnsChoice(p.dns)) {
-                "dns_auto" -> t("自动 · 谷歌 DNS", "Auto · Google DNS")
+                "dns_auto" -> if (p.mode == "mainland") t("自动 · 223.5.5.5 直连", "Auto · 223.5.5.5 direct")
+                    else t("自动 · 223.5.5.5 经代理", "Auto · 223.5.5.5 via proxy")
                 else -> t("自定义 DNS", "Custom DNS")
             }, inCard = true) { show("dns") }
             InsetDivider()
@@ -369,18 +370,8 @@ internal fun Profile.saveRule(kind: String, value: String, target: String, index
     }
 }
 
-internal fun dnsChoice(dns: String): String {
-    if (dns.isBlank()) return "dns_auto"
-    val j = runCatching { JSONObject(dns) }.getOrNull() ?: return "dns_custom"
-    val servers = j.optJSONArray("servers") ?: return "dns_custom"
-    if (servers.length() != 1) return "dns_custom"
-    val server = servers.getJSONObject(0)
-    val address = server.optString("address")
-    return when {
-        address == "udp://8.8.8.8" && server.optString("via") == "proxy" -> "dns_auto"
-        else -> "dns_custom"
-    }
-}
+// Only an empty setting follows mode changes. Preserve explicit resolver profiles.
+internal fun dnsChoice(dns: String) = if (dns.isBlank()) "dns_auto" else "dns_custom"
 
 internal fun dnsCustomText(dns: String): String {
     if (dns.isBlank()) return ""
@@ -446,34 +437,58 @@ internal fun dnsFromInput(
         .put("address", "tls://$value").put("bootstrap", bootstrap).put("via", "proxy"))).toString()
 }
 
-@Composable fun DnsPanel(p: Profile, model: AppModel, dismiss: () -> Unit) {
+@Composable fun DnsPanel(p: Profile, model: AppModel, state: EngineState, dismiss: () -> Unit) {
     var choice by remember { mutableStateOf(dnsChoice(p.dns)) }
     var text by remember { mutableStateOf(dnsCustomText(p.dns)) }
-    val prepared by produceState<String?>(null, choice, text) {
-        value = withContext(Dispatchers.Default) {
-            when (choice) {
-                "dns_auto" -> AUTO_DNS
-                else -> dnsFromInput(text)
+    // Never enable Apply with a result from the previous input.
+    val input = text
+    val checked = key(choice, input) {
+        produceState<String?>(if (choice == "dns_auto") p.automaticDns else null) {
+            if (choice != "dns_auto") {
+                kotlinx.coroutines.delay(400)
+                value = withContext(Dispatchers.IO) { dnsFromInput(input).orEmpty() }
             }
-        }
+        }.value
     }
+    val prepared = checked?.takeIf { it.isNotEmpty() }
     Panel(t("域名解析", "DNS"), dismiss, onApply = {
-        model.save(completed = dismiss) { it.copy(dns = if (choice == "dns_auto") "" else requireNotNull(prepared)) }
+        val selected = if (choice == "dns_auto") "" else requireNotNull(prepared)
+        model.save(completed = dismiss) { it.copy(dns = selected) }
     }, enabled = prepared != null) {
         Choices(listOf("dns_auto", "dns_custom"), choice) { choice = it }
         when (choice) {
-            "dns_auto" -> Hint(t("自动使用谷歌 DNS（8.8.8.8），经当前代理查询。Host DNS 中固定的域名不受影响。",
-                "Uses Google DNS (8.8.8.8) through the active proxy. Entries in Host DNS still take precedence."))
+            "dns_auto" -> if (p.mode == "mainland") {
+                Hint(t("直连域名由本机向阿里 DNS（223.5.5.5）明文查询。代理连接的目标域名由出口解析。其他需要上游查询的记录也会直连。",
+                    "Direct destinations and other upstream queries use unencrypted AliDNS (223.5.5.5) locally. The exit resolves proxied destinations."))
+            } else {
+                Hint(t("本机需要上游解析时，经代理查询阿里 DNS（223.5.5.5）。代理连接的目标域名由出口解析。",
+                    "Local upstream queries use AliDNS (223.5.5.5) via the proxy. The exit resolves proxied destinations."))
+            }
             else -> {
                 OutlinedTextField(text, { if (it.length <= 253) text = it }, Modifier.fillMaxWidth(),
-                    singleLine = true, label = { Text(t("IP 或 DoT 域名", "IP or DoT hostname")) },
+                    singleLine = true, label = { Text(t("IP、域名或解析器 URL", "IP, hostname or resolver URL")) },
                     placeholder = { Text("223.5.5.5 / dns.google") })
-                Hint(t("填写 IP 使用普通 DNS；填写域名使用 DoT（经代理连接）。",
-                    "An IP uses plain DNS; a hostname uses DoT through the proxy."))
-                if (text.isNotBlank() && prepared == null) {
-                    Hint(t("无法识别该地址或无法解析 DoT 域名。", "Unrecognized address or the DoT hostname cannot be resolved."), true)
+                Hint(t("普通 DNS（IP、UDP、TCP）直接查询。DoT 和 DoH 经代理查询，解析器域名先由系统解析。",
+                    "Plain DNS (IP, UDP, TCP) connects directly. DoT and DoH use the proxy after system lookup of the resolver hostname."))
+                if (text.isNotBlank() && checked == "") {
+                    Hint(t("无法识别该地址或无法解析服务器域名。", "Unrecognized address or the resolver hostname cannot be resolved."), true)
                 }
             }
+        }
+        val stats = state.stats
+        if (state.running && stats.dnsAttempts != null) {
+            if (stats.transparent && stats.rootDnsQueries != null) {
+                val sent = stats.rootDnsSent ?: "—"
+                val failures = stats.rootDnsFailures ?: "—"
+                val resets = stats.networkResets ?: "—"
+                Hint(t("Root UDP DNS · 收到 ${stats.rootDnsQueries}，已回传 $sent，失败响应 $failures · 网络重置 $resets",
+                    "Root UDP DNS · ${stats.rootDnsQueries} received, $sent sent, $failures error replies · Network resets $resets"))
+            }
+            val timeouts = stats.dnsTimeouts ?: "—"
+            Hint(t("上游 DNS · 请求 ${stats.dnsAttempts}，失败 ${stats.dnsFailures}，其中超时 $timeouts",
+                "Upstream DNS · ${stats.dnsAttempts} attempts, ${stats.dnsFailures} failures including $timeouts timeouts"))
+            Hint(t("FakeIP 未命中 ${stats.fakeipMisses} · HTTPS 会话超时 ${stats.webSessionTimeouts} · H3 回退 ${stats.h3Fallbacks}",
+                "FakeIP misses ${stats.fakeipMisses} · HTTPS session timeouts ${stats.webSessionTimeouts} · H3 fallbacks ${stats.h3Fallbacks}"))
         }
     }
 }

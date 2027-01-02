@@ -73,7 +73,7 @@ impl DnsRelay for Pool {
         if via == "proxy"
             && let Some(chain) = &self.chain
         {
-            return timeout(SETUP, chain.dns(wire)).await?;
+            return timeout(SETUP * 2, chain.dns(wire)).await?;
         }
         for n in self.candidates(via) {
             if let Ok(Ok(res)) = timeout(peer_budget(&n.node), n.dns(wire, 0)).await {
@@ -87,7 +87,7 @@ impl DnsRelay for Pool {
         if via == "proxy"
             && let Some(chain) = &self.chain
         {
-            return Ok(Box::new(timeout(SETUP, chain.tcp(target)).await??));
+            return Ok(Box::new(timeout(SETUP * 2, chain.tcp(target)).await??));
         }
         for n in self.candidates(via) {
             if let Ok(Ok(stream)) = timeout(peer_budget(&n.node), n.tcp(target.clone(), 0)).await {
@@ -154,7 +154,7 @@ pub struct App {
     pub stats: Arc<Stats>,
     pub limit: Arc<Semaphore>,
     network_reset_at: std::sync::Mutex<Option<std::time::Instant>>,
-    refresh_lock: tokio::sync::Mutex<()>,
+    refreshed_epoch: tokio::sync::Mutex<u64>,
 }
 impl App {
     pub fn new(cfg: Client, stats: Arc<Stats>) -> Result<Arc<Self>> {
@@ -221,11 +221,15 @@ impl App {
             dns,
             router,
             pool,
+            refreshed_epoch: tokio::sync::Mutex::new(stats.network_epoch.load(Relaxed)),
             stats,
             limit,
             network_reset_at: std::sync::Mutex::new(None),
-            refresh_lock: tokio::sync::Mutex::new(()),
         }))
+    }
+    pub async fn probe_chain(&self) -> Result<serde_json::Value> {
+        let chain = self.pool.chain.as_ref().context("no chain selected")?;
+        Ok(chain.probe().await)
     }
     pub fn invalidate_network(&self) {
         // Kotlin ConnectivityManager and the Root rtnetlink watcher both
@@ -238,18 +242,27 @@ impl App {
             }
             *last = Some(std::time::Instant::now());
         }
-        self.dns.network_changed();
+        // Publish the new path before waking DNS waiters.
         crate::tunnel::clear_endpoint_cache();
-        self.stats.network_epoch.fetch_add(1, Relaxed);
+        self.stats
+            .network_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.dns.network_changed();
     }
 
     pub async fn refresh_peers(&self) {
-        // Single-flight: overlapping Android/netlink notifications share one
-        // rebind pass instead of racing QUIC HELLO checks and pool clears.
-        let Ok(_guard) = self.refresh_lock.try_lock() else {
+        // Don't discard a later handoff while a previous rebind is pending.
+        // Queued notifications for the same epoch share the completed refresh.
+        let mut refreshed = self.refreshed_epoch.lock().await;
+        let epoch = self
+            .stats
+            .network_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        if *refreshed == epoch {
             return;
-        };
+        }
         futures::future::join_all(self.pool.nodes.iter().map(|p| p.changed())).await;
+        *refreshed = epoch;
     }
     fn route(
         &self,
@@ -309,7 +322,7 @@ impl App {
         if via == "proxy"
             && let Some(chain) = &self.pool.chain
         {
-            let result = timeout(SETUP, chain.tcp(t)).await??;
+            let result = timeout(SETUP * 2, chain.tcp(t)).await??;
             live.peer(&chain.label);
             return Ok((result, live));
         }
@@ -346,7 +359,7 @@ impl App {
         if via == "proxy"
             && let Some(chain) = &self.pool.chain
         {
-            let result = timeout(SETUP, chain.udp(t)).await??;
+            let result = timeout(SETUP * 2, chain.udp(t)).await??;
             live.peer(&chain.label);
             return Ok((result, live));
         }
@@ -425,6 +438,7 @@ impl App {
         data["dns_hits"] = dns.hits.into();
         data["dns_upstream_attempts"] = dns.upstream_attempts.into();
         data["dns_failures"] = dns.failures.into();
+        data["dns_timeouts"] = dns.timeouts.into();
         data["flow_limit"] = self.cfg.max_connections.into();
         data["flow_used"] = self
             .cfg
@@ -677,4 +691,25 @@ pub async fn run(file: &str, vpn: bool) -> Result<()> {
     })
     .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_refresh_waits_for_previous_rebind() -> Result<()> {
+        let cfg = serde_json::from_str(r#"{"mode":"direct"}"#)?;
+        let app = App::new(cfg, Stats::new())?;
+        let previous = app.refreshed_epoch.lock().await;
+        app.invalidate_network();
+        app.invalidate_network();
+        let mut pending = Box::pin(app.refresh_peers());
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(previous);
+        pending.await;
+        assert_eq!(*app.refreshed_epoch.lock().await, 1);
+        assert_eq!(app.dns.stats().generation, 1);
+        Ok(())
+    }
 }

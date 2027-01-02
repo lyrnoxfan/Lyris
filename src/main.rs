@@ -95,6 +95,10 @@ enum Command {
     Reload {
         socket: String,
     },
+    /// Authenticate the entire configured path without contacting a test website.
+    ProbeChain {
+        file: String,
+    },
     Probe {
         file: String,
         /// Time an HTTPS 204 request through this node after TLS setup.
@@ -235,6 +239,10 @@ async fn main() -> Result<()> {
         Command::Stop { socket } => client::control(&socket, "stop").await?,
         Command::Reload { socket } => client::control(&socket, "reload").await?,
         Command::Network { socket } => client::control(&socket, "network").await?,
+        Command::ProbeChain { file } => {
+            let app = client::App::new(config::read(&file)?, stats::Stats::new())?;
+            println!("{}", app.probe_chain().await?);
+        }
         Command::Probe {
             file,
             cloudflare,

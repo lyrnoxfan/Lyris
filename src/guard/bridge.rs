@@ -749,7 +749,8 @@ async fn udp_loop(
                                     last_active = tokio::time::Instant::now();
                                 }
                                 _ = sweep.tick() => {
-                                    let idle = if dns { Duration::from_secs(10) } else { IDLE };
+                                    // Keep the return path alive through the core DNS deadline.
+                                    let idle = if dns { SETUP * 2 + Duration::from_secs(1) } else { IDLE };
                                     if last_active.elapsed() >= idle { break }
                                 },
                             }

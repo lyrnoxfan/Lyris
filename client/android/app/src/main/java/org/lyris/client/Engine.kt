@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -68,6 +69,7 @@ data class Reading(
     val rootUdpDns: Long? = null, val rootUdpBlocked: Long? = null,
     val rootUdpOther: Long? = null,
     val webSessionTimeouts: Long? = null, val webHeaderTimeouts: Long? = null, val webReplyTimeouts: Long? = null,
+    val dnsAttempts: Long? = null, val dnsFailures: Long? = null, val dnsTimeouts: Long? = null,
 ) {
     fun next(j: JSONObject, time: Long): Reading {
         val sent = j.getLong("tx")
@@ -121,7 +123,8 @@ data class Reading(
              j.counter("root_tcp_other"), j.counter("root_udp_exit_timeout"),
              j.counter("root_udp_local_timeout"), j.counter("root_udp_dns"),
              j.counter("root_udp_blocked"), j.counter("root_udp_other"),
-             j.counter("web_session_timeouts"), j.counter("web_header_timeouts"), j.counter("web_reply_timeouts"))
+             j.counter("web_session_timeouts"), j.counter("web_header_timeouts"), j.counter("web_reply_timeouts"),
+            j.counter("dns_upstream_attempts"), j.counter("dns_failures"), j.counter("dns_timeouts"))
     }
 }
 
@@ -165,6 +168,8 @@ object Engine {
 }
 
 private fun shellWord(value: String) = "'" + value.replace("'", "'\\''") + "'"
+
+internal data class ChainProbe(val status: String, val stage: Int, val setupMs: Long)
 
 data class ProbeTiming(
     val rttMs: Long, val setupMs: Long, val samples: Int = 0,
@@ -251,6 +256,18 @@ class Native(private val ctx: Context, private val dir: File = ctx.noBackupFiles
     }
 
     suspend fun checkConfig(profile: Profile) = invoke(listOf("check", "-"), runtime(profile))
+    internal suspend fun probeChain(hops: List<String>, profile: Profile): ChainProbe {
+        // Only the selected identities go to the temporary process, via stdin.
+        val members = hops.map { name -> profile.nodes.single { it.name == name }.fields() }
+        val payload = JSONObject().put("nodes", JSONArray(members)).put("chain", JSONArray(hops))
+            .put("preset", profile.preset).put("listen", "127.0.0.1:${profile.localPort}")
+        if (profile.preset == "custom") payload.put("custom", JSONObject(profile.custom))
+        val result = JSONObject(invoke(listOf("probe-chain", "-"), payload.toString(), seconds = 23))
+        val stage = result.getInt("stage")
+        require(stage in 1..hops.size)
+        return ChainProbe(result.getString("status"), stage, result.getLong("setup_ms"))
+    }
+
     suspend fun probe(node: Node, profile: Profile): ProbeTiming {
         val payload = JSONObject().put("node", node.fields()).put("preset", profile.preset)
         if (profile.preset == "custom") payload.put("custom", JSONObject(profile.custom))

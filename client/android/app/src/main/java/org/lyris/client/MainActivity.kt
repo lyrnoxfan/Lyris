@@ -60,22 +60,6 @@ class MainActivity : ComponentActivity() {
 
 fun Profile.isChinese() = true
 
-internal fun <T : Any> retainProbes(
-    previous: List<Node>, updated: List<Node>, probes: Map<String, T>,
-): Map<String, T> {
-    if (probes.isEmpty()) return emptyMap()
-    val byName = previous.associateBy { it.name }
-    return buildMap {
-        for (node in updated) {
-            val old = byName[node.name] ?: continue
-            val value = probes[node.name] ?: continue
-            if (old.sameConfig(node)) {
-                put(node.name, value)
-            }
-        }
-    }
-}
-
 class AppModel(app: Application) : AndroidViewModel(app) {
     val config = MutableStateFlow<Profile?>(null)
     val locked = MutableStateFlow(false)
@@ -84,13 +68,12 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     val messages = notices.receiveAsFlow()
     val ctx get() = getApplication<Application>()
     val native = Native(app)
-    val probes = MutableStateFlow<Map<String, ProbeTiming>>(emptyMap())
 
     private val connectivity = app.getSystemService(ConnectivityManager::class.java)
     private val probePath = connectivity?.activeNetwork.let { network ->
         Handoff(network?.networkHandle, network?.let { connectivity?.getLinkProperties(it)?.signature() })
     }
-    var probeGeneration = 0L
+    var probeGeneration by mutableLongStateOf(0L)
         private set
 
     private val probeCallback = object : ConnectivityManager.NetworkCallback() {
@@ -107,7 +90,6 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     private fun invalidateProbes() {
         probeGeneration++
-        probes.value = emptyMap()
     }
 
     override fun onCleared() {
@@ -165,12 +147,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             Vault.save(ctx, profile)
             changed
         }
-        val previousNodes = previous.nodes
-        if (previous.preset != profile.preset || previous.custom != profile.custom) {
-            invalidateProbes()
-        } else if (previousNodes != profile.nodes) {
-            probes.value = retainProbes(previousNodes, profile.nodes, probes.value)
-        }
+        if (restart) invalidateProbes()
         config.value = profile
         if (restart && Engine.state.value.running) {
             val stop = profile.nodes.isEmpty()

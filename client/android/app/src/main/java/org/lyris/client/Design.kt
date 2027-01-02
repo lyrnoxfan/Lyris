@@ -275,7 +275,18 @@ val warnColor: Color @Composable get() = if (isDarkSurface) Color(0xfffbbf24) el
 @Composable fun Toggle(
     icon: ImageVector, title: String, summary: String, checked: Boolean, inCard: Boolean = false, change: (Boolean) -> Unit,
 ) {
-    Option(icon, title, summary, selected = checked, inCard = inCard, trailing = { Switch(checked, null) }) { change(!checked) }
+    Option(icon, title, summary, selected = checked, inCard = inCard, trailing = {
+        Switch(checked, null,
+            thumbContent = if (checked) ({ Icon(Icons.Rounded.Check, null, Modifier.size(16.dp)) }) else null,
+            colors = SwitchDefaults.colors(
+                checkedTrackColor = colors.primary,
+                checkedThumbColor = colors.onPrimary,
+                checkedIconColor = colors.primary,
+                uncheckedTrackColor = colors.surfaceContainerHighest,
+                uncheckedThumbColor = colors.onSurfaceVariant,
+                uncheckedBorderColor = colors.outlineVariant,
+            ))
+    }) { change(!checked) }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

@@ -1035,7 +1035,7 @@ impl Peer {
         Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "QUIC path unavailable").into())
     }
     pub async fn changed(&self) {
-        self.web.clear().await;
+        self.web.network_changed().await;
         let mut lock = self.conn.lock().await;
         *self.retry_after.lock().unwrap() = None;
         if let Some(c) = lock.as_ref() {
@@ -1111,10 +1111,15 @@ impl Peer {
         Ok((self.wrap(Box::new(tcp), request).await?, None))
     }
     async fn wrap(&self, tcp: Stream, request: Option<Request>) -> Result<Stream> {
-        ensure!(
-            !crate::web::selected(&self.node),
-            "web transport supported only as chain entry"
-        );
+        if crate::web::selected(&self.node) {
+            return crate::web::Pool::open_hop(
+                tcp,
+                &self.node,
+                self.tls.clone(),
+                request.context("missing web hop request")?,
+            )
+            .await;
+        }
         let tls = tokio_rustls::TlsConnector::from(self.tls.clone())
             .connect(ServerName::try_from(self.node.server_name.clone())?, tcp)
             .await?;
@@ -1304,37 +1309,63 @@ impl Chain {
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!((2..=4).contains(&hops.len()), "invalid chain length");
-        ensure!(
-            !hops.iter().skip(1).any(|p| crate::web::selected(&p.node)),
-            "web requires chain entry"
-        );
         Ok(Self {
             hops,
             label: names.join(" → "),
         })
     }
-    async fn open(&self, op: Request) -> Result<Stream> {
+    // Both the diagnostic and application paths reach the exit over the
+    // same authenticated relays. A stage includes dialing the next hop.
+    async fn connect_exit(&self, stage: &mut usize) -> Result<(Stream, &Peer)> {
         let mut stream = None;
-        let mut exit = Some(op);
-        for (i, hop) in self.hops.iter().enumerate() {
-            let req = if let Some(next) = self.hops.get(i + 1) {
-                Request::Tcp {
-                    target: Target::parse(&next.node.addr)?,
-                    hops: i as u8,
-                }
-            } else {
-                exit.take().context("missing chain exit")?
+        for (i, pair) in self.hops.windows(2).enumerate() {
+            *stage = i + 1;
+            let req = Request::Tcp {
+                target: Target::parse(&pair[1].node.addr)?,
+                hops: i as u8,
             };
             stream = Some(match stream {
-                None => hop.open(Some(req)).await.context("chain entry")?.0,
-                Some(s) => hop
+                None => pair[0].open(Some(req)).await.context("chain entry")?.0,
+                Some(s) => pair[0]
                     .wrap(s, Some(req))
                     .await
                     .with_context(|| format!("hop {} authentication or forwarding", i + 1))?,
             });
         }
-        let s = stream.context("empty chain")?;
-        Ok(s)
+        *stage = self.hops.len();
+        Ok((
+            stream.context("empty chain")?,
+            self.hops.last().context("missing exit")?,
+        ))
+    }
+
+    async fn open(&self, op: Request) -> Result<Stream> {
+        let (stream, exit) = self.connect_exit(&mut 0).await?;
+        exit.wrap(stream, Some(op)).await.context("chain exit")
+    }
+
+    // Stop after exit authentication. No application data or external
+    // connectivity check is required, and no credentials appear in stdout.
+    pub async fn probe(&self) -> serde_json::Value {
+        let start = std::time::Instant::now();
+        let mut stage = 1;
+        let result = timeout(SETUP * 2, async {
+            let (stream, exit) = self.connect_exit(&mut stage).await?;
+            if crate::web::selected(&exit.node) {
+                crate::web::Pool::probe_hop(stream, &exit.node, exit.tls.clone()).await
+            } else {
+                exit.wrap(stream, None).await.map(drop)
+            }
+        })
+        .await;
+        let status = match result {
+            Ok(Ok(())) => "ok",
+            Err(_) => "timeout",
+            Ok(Err(e)) if e.is::<tokio::time::error::Elapsed>() => "timeout",
+            Ok(Err(e)) if e.is::<wire::Refused>() => "refused",
+            Ok(Err(_)) => "failed",
+        };
+        serde_json::json!({"status":status, "stage":stage, "setup_ms":start.elapsed().as_millis()})
     }
     fn depth(&self) -> u8 {
         (self.hops.len() - 1) as u8

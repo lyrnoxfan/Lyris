@@ -533,6 +533,10 @@ async fn h2_connect(addr: &str, host: &str) -> Result<Session> {
     let tcp = crate::tunnel::connect_tcp(&addrs).await?;
     tcp.set_nodelay(true)?;
     crate::tunnel::tune_tcp_buffers(&tcp);
+    h2_over(Box::new(tcp), addr, host).await
+}
+
+async fn h2_over(tcp: Stream, addr: &str, host: &str) -> Result<Session> {
     let tls = tokio_rustls::TlsConnector::from(Arc::new(public_tls(false)?))
         .connect(ServerName::try_from(host.to_owned())?, tcp)
         .await?;
@@ -657,6 +661,7 @@ pub struct Pool {
 
 #[derive(Default)]
 struct PoolState {
+    network_epoch: u64,
     expanding: tokio::task::JoinSet<Result<Arc<Session>>>,
     sessions: Vec<Arc<Session>>,
     next: usize,
@@ -689,8 +694,25 @@ impl Pool {
             stats,
         }
     }
-    pub async fn clear(&self) {
-        *self.state.lock().await = PoolState::default();
+    // A DNS retry can reach the pool before the background refresh task.
+    // Whichever arrives first retires the old sessions, exactly once per epoch.
+    async fn current(&self) -> tokio::sync::MutexGuard<'_, PoolState> {
+        let mut cache = self.state.lock().await;
+        let network_epoch = self
+            .stats
+            .network_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        if cache.network_epoch != network_epoch {
+            *cache = PoolState {
+                network_epoch,
+                ..Default::default()
+            };
+        }
+        cache
+    }
+
+    pub async fn network_changed(&self) {
+        drop(self.current().await);
     }
     async fn establish(
         node: &Node,
@@ -745,6 +767,49 @@ impl Pool {
         } else {
             bail!("unsupported web transport")
         };
+        Self::authenticate(session, node, tls).await
+    }
+
+    // A following hop receives a byte stream from its predecessor. Never
+    // resolve or dial it locally, or share its authentication across paths.
+    pub(super) async fn open_hop(
+        stream: Stream,
+        node: &Node,
+        tls: Arc<rustls::ClientConfig>,
+        request: Request,
+    ) -> Result<Stream> {
+        let session = Self::authenticate_hop(stream, node, tls).await?;
+        let mut flow = session.request("/stream", None, Some(&request)).await?;
+        ensure!(
+            !wire::reply(&mut flow).await?.datagram,
+            "unexpected H2 datagram"
+        );
+        Ok(flow)
+    }
+
+    async fn authenticate_hop(
+        stream: Stream,
+        node: &Node,
+        tls: Arc<rustls::ClientConfig>,
+    ) -> Result<Arc<Session>> {
+        let session = h2_over(stream, &node.addr, &node.server_name).await?;
+        Self::authenticate(session, node, tls).await
+    }
+
+    pub(super) async fn probe_hop(
+        stream: Stream,
+        node: &Node,
+        tls: Arc<rustls::ClientConfig>,
+    ) -> Result<()> {
+        Self::authenticate_hop(stream, node, tls).await?;
+        Ok(())
+    }
+
+    async fn authenticate(
+        session: Session,
+        node: &Node,
+        tls: Arc<rustls::ClientConfig>,
+    ) -> Result<Arc<Session>> {
         let key = identity::digest(identity::decode(&node.cert)?);
         let stream = session.request("/session", Some(&key), None).await?;
         let mut auth = tokio_rustls::TlsConnector::from(tls)
@@ -809,7 +874,7 @@ impl Pool {
         deadline: Instant,
     ) -> Result<Arc<Session>> {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut cache = self.state.lock().await;
+        let mut cache = self.current().await;
         let want_h2 = cache.use_h2(&node.transport);
         // Only this generation owns these handshakes. Clearing the pool
         // cancels unfinished jobs and drops their unpublished sessions.
@@ -1064,5 +1129,30 @@ impl Pool {
             }
         }
         unreachable!()
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Release;
+
+    #[tokio::test]
+    async fn late_refresh_preserves_new_network_pool() {
+        let stats = crate::stats::Stats::new();
+        let pool = Pool::new(stats.clone());
+        pool.current().await.fallback_h3(&stats);
+        assert!(pool.current().await.use_h2("https"));
+
+        stats.network_epoch.fetch_add(1, Release);
+        // A query wakes before the background refresh gets scheduled.
+        assert!(!pool.current().await.use_h2("https"));
+        pool.current().await.fallback_h3(&stats);
+        pool.network_changed().await;
+        assert!(pool.current().await.use_h2("https"));
+
+        stats.network_epoch.fetch_add(1, Release);
+        pool.network_changed().await;
+        assert!(!pool.current().await.use_h2("https"));
     }
 }

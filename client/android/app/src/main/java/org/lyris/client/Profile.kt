@@ -25,7 +25,10 @@ import javax.net.ssl.HttpsURLConnection
 
 const val MAX_CONFIG = 1_048_576
 
-internal const val AUTO_DNS = """{"servers":[{"tag":"default","address":"udp://8.8.8.8","via":"proxy"}]}"""
+// Direct lookups in split mode must not depend on a working tunnel.
+internal const val SPLIT_DNS = """{"servers":[{"tag":"default","address":"udp://223.5.5.5"}]}"""
+// Keep the global proxy's longer handshake budget and disallow direct fallback.
+internal const val PROXY_DNS = """{"timeout_ms":15000,"servers":[{"tag":"default","address":"udp://223.5.5.5","via":"proxy"}]}"""
 const val NODE_URI = "lyris://v1/"
 const val INVITE_URI = "lyris://enroll/"
 const val WEB_URI = "lyris://w/"
@@ -50,7 +53,7 @@ fun InputStream.bounded(limit: Int = MAX_CONFIG): ByteArray {
     }
 }
 
-private fun safeLabel(v: String) = v.length in 1..64 && v.isNotBlank() &&
+internal fun safeLabel(v: String) = v.length in 1..64 && v.isNotBlank() &&
     v.none { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() }
 
 private fun endpoint(v: String) {
@@ -336,6 +339,8 @@ data class Profile(
     // dialed. Static Host DNS entries are answered before FakeIP.
     internal val domainDns get() = (root || vpn) && nodes.isNotEmpty()
 
+    internal val automaticDns get() = if (mode == "mainland") SPLIT_DNS else PROXY_DNS
+
     fun runtime(dir: File): String {
         require(!reviewRequired)
         require(!hasRetiredConditions(JSONArray(rules)))
@@ -350,13 +355,13 @@ data class Profile(
             .put("rules", JSONArray(rules)).put("max_connections", limits)
             .put("upstreams", JSONObject(upstreams)).apply {
                 if (root) put("guard", File(dir, "guard.sock").absolutePath)
-                val config = JSONObject(dns.ifBlank { AUTO_DNS })
+                val config = JSONObject(dns.ifBlank { automaticDns })
                 if (domainDns) {
                     // Interception must not depend on synthetic IPv6 routes.
                     // Apps use IPv4 synthetic answers; the exit still resolves
                     // and reaches IPv6-only destinations when proxying.
                     config.put("strategy", "ipv4_only")
-                        .put("fake_ip", JSONObject().put("capacity", 32768).put("ttl", 5).put("grace", 60))
+                        .put("fake_ip", JSONObject().put("capacity", 32768).put("ttl", 5).put("grace", 300))
                 }
                 val hostMap = JSONObject(hosts)
                 if (hostMap.length() > 0) config.put("hosts", hostMap)

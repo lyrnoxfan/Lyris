@@ -24,7 +24,7 @@ internal enum class Page {
 }
 
 internal fun samplingFor(page: Page, sheet: String): Sampling = when {
-    sheet.isNotEmpty() -> Sampling.PAUSED
+    sheet == "dns" -> Sampling.SUMMARY
     else -> Sampling.PAUSED
 }
 

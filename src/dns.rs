@@ -161,6 +161,7 @@ pub struct DnsStats {
     pub hits: u64,
     pub upstream_attempts: u64,
     pub failures: u64,
+    pub timeouts: u64,
     pub generation: u64,
 }
 
@@ -175,6 +176,7 @@ pub struct Dns {
     hits: AtomicU64,
     attempts: AtomicU64,
     failures: AtomicU64,
+    timeouts: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -450,6 +452,7 @@ impl Dns {
             hits: AtomicU64::new(0),
             attempts: AtomicU64::new(0),
             failures: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
         })
     }
 
@@ -488,6 +491,7 @@ impl Dns {
             hits: self.hits.load(Ordering::Relaxed),
             upstream_attempts: self.attempts.load(Ordering::Relaxed),
             failures: self.failures.load(Ordering::Relaxed),
+            timeouts: self.timeouts.load(Ordering::Relaxed),
             generation: lock(&self.cache).generation,
         }
     }
@@ -647,6 +651,33 @@ impl Dns {
     }
 
     async fn real(&self, request: &Message, route: Option<usize>) -> Result<Message> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.config.timeout_ms);
+        if let Some(answer) = self.real_once(request, route, None).await? {
+            return Ok(answer);
+        }
+        // Retry only a single proxied resolver. Never replay a private lookup
+        // through the new network's system resolver or change failover order.
+        let path = self.decision(route);
+        ensure!(
+            path.servers.len() == 1 && self.servers[&path.servers[0]].is_proxied(),
+            "DNS network changed"
+        );
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "DNS deadline elapsed"
+        );
+        tokio::time::timeout_at(deadline, self.real_once(request, route, Some(deadline)))
+            .await??
+            .context("DNS network changed twice")
+    }
+
+    // None means a handoff invalidated this generation, never an upstream failure.
+    async fn real_once(
+        &self,
+        request: &Message,
+        route: Option<usize>,
+        retry_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<Message>> {
         let q = &request.queries[0];
         let mut key = Key {
             name: canonical(&q.name),
@@ -662,7 +693,7 @@ impl Dns {
             key.generation = cache.generation;
             if let Some(response) = cache.get(&key, Instant::now()) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(response);
+                return Ok(Some(response));
             }
             let permit = self.permits.try_acquire().context("DNS busy")?;
             (cache.coalesce(&key), self.changed.notified(), permit)
@@ -677,7 +708,7 @@ impl Dns {
                 let answer = tokio::select! {
                     biased;
                     _ = changed => None,
-                    result = self.exchange(request, &key) => result.ok(),
+                    result = self.exchange(request, &key, retry_deadline) => result.ok(),
                 };
                 let mut cache = lock(&self.cache);
                 if cache.generation != key.generation {
@@ -690,10 +721,9 @@ impl Dns {
                 answer
             })
             .await;
-        ensure!(
-            lock(&self.cache).generation == key.generation,
-            "DNS network changed"
-        );
+        if lock(&self.cache).generation != key.generation {
+            return Ok(None);
+        }
         if !leader && shared.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -702,10 +732,16 @@ impl Dns {
             Ok(cell) => cell.into_inner().flatten(),
             Err(cell) => cell.get().cloned().flatten(),
         }
+        .map(Some)
         .context("DNS path failed")
     }
 
-    async fn exchange(&self, request: &Message, key: &Key) -> Result<Message> {
+    async fn exchange(
+        &self,
+        request: &Message,
+        key: &Key,
+        retry_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Message> {
         let path = self.decision(key.route);
         for tag in path.servers {
             ensure!(
@@ -721,7 +757,10 @@ impl Dns {
             let wire = outgoing.to_vec()?;
             self.attempts.fetch_add(1, Ordering::Relaxed);
             let budget = Duration::from_millis(self.config.timeout_ms);
-            let result = timeout(budget, async {
+            // Charge the retry to the original deadline at the upstream
+            // boundary, so one shared timeout is counted only once.
+            let deadline = retry_deadline.unwrap_or_else(|| tokio::time::Instant::now() + budget);
+            let result = tokio::time::timeout_at(deadline, async {
                 if let Endpoint::Udp { peer, via: None } = endpoint {
                     upstream::configured_udp(*peer, &outgoing, &wire, budget).await
                 } else {
@@ -731,6 +770,9 @@ impl Dns {
                 }
             })
             .await;
+            if result.is_err() {
+                self.timeouts.fetch_add(1, Ordering::Relaxed);
+            }
             if let Ok(Ok(bytes)) = result
                 && let Ok(response) = check_response(&outgoing, &bytes)
             {
@@ -880,4 +922,3 @@ impl Dns {
         Ok((ips, None))
     }
 }
-
