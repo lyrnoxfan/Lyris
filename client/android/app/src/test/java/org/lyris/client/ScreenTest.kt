@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.view.inspector.WindowInspector
 import androidx.compose.ui.test.*
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.Role
 import androidx.lifecycle.ViewModelProvider
@@ -218,6 +219,32 @@ class ScreenTest {
             assertEquals(profile, model.config.value)
             assertEquals(Phase.OFF, Engine.state.value.phase)
         }
+    }
+
+    @Test fun hostDnsPanelEditsAndValidatesEntries() {
+        ui.waitUntil(30_000) { ui.onAllNodesWithText("代理节点").fetchSemanticsNodes().isNotEmpty() }
+        val withHosts = fixture().copy(hosts = """{"a.com":["1.1.1.1","2.2.2.2"]}""")
+        ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java].config.value = withHosts }
+        tab("路由")
+        ui.onNodeWithText("已设置 1 条").assertExists()
+        ui.onNodeWithText("Host DNS").performClick()
+        // Stored addresses are edited in one comma separated field.
+        ui.onNodeWithText("1.1.1.1, 2.2.2.2").assertExists()
+        ui.onNodeWithText("保存").assertIsEnabled()
+        ui.onAllNodes(hasSetTextAction())[1].performTextReplacement("bad ip")
+        ui.onNodeWithText("保存").assertIsNotEnabled()
+        ui.onNodeWithText("域名或 IP 格式不正确。").assertExists()
+        ui.onAllNodes(hasSetTextAction())[1].performTextReplacement("1.1.1.1")
+        ui.onNodeWithText("保存").assertIsEnabled()
+        ui.onNodeWithText("取消").performClick()
+        // The profile is untouched when the panel is dismissed.
+        ui.runOnIdle {
+            assertEquals(withHosts, ViewModelProvider(ui.activity)[AppModel::class.java].config.value)
+        }
+        ui.onNodeWithText("Host DNS").performClick()
+        ui.onNodeWithContentDescription("删除第 1 条").performClick()
+        ui.onNodeWithText("添加记录").assertExists()
+        ui.onNodeWithText("取消").performClick()
     }
 
     @Test fun ordinaryRulesAreEditableWithoutOpeningJsonOrSwitchingModes() {

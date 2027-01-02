@@ -440,8 +440,8 @@ internal fun dnsFromInput(
     }, enabled = prepared != null) {
         Choices(listOf("dns_auto", "dns_custom"), choice) { choice = it }
         when (choice) {
-            "dns_auto" -> Hint(t("自动使用谷歌 DNS（8.8.8.8），经当前代理查询。",
-                "Uses Google DNS (8.8.8.8) through the active proxy."))
+            "dns_auto" -> Hint(t("自动使用谷歌 DNS（8.8.8.8），经当前代理查询。Host DNS 中固定的域名不受影响。",
+                "Uses Google DNS (8.8.8.8) through the active proxy. Entries in Host DNS still take precedence."))
             else -> {
                 OutlinedTextField(text, { if (it.length <= 253) text = it }, Modifier.fillMaxWidth(),
                     singleLine = true, label = { Text(t("IP 或 DoT 域名", "IP or DoT hostname")) },
@@ -458,10 +458,10 @@ internal fun dnsFromInput(
 
 internal fun hostRows(json: String): List<Pair<String, String>> = runCatching {
     val obj = JSONObject(json)
-    obj.keys().asSequence().flatMap { domain ->
+    obj.keys().asSequence().map { domain ->
         val ips = obj.optJSONArray(domain)
-        if (ips != null) (0 until ips.length()).map { domain to ips.optString(it) }
-        else listOf(domain to obj.optString(domain))
+        domain to if (ips != null) (0 until ips.length()).joinToString(", ") { ips.optString(it) }
+        else obj.optString(domain)
     }.toList()
 }.getOrDefault(emptyList())
 
@@ -480,11 +480,14 @@ internal fun hostsJson(rows: List<Pair<String, String>>): String? {
     val map = sortedMapOf<String, MutableList<String>>()
     for ((domainRaw, ipRaw) in rows) {
         val domain = domainRaw.trim().trimEnd('.').lowercase()
-        val ip = ipRaw.trim()
-        if (domain.isEmpty() && ip.isEmpty()) continue
-        if (!isHostName(domain) || !isIpAddress(ip)) return null
+        val parts = ipRaw.split(',', ';', ' ', '\t').map { it.trim() }.filter { it.isNotEmpty() }
+        if (domain.isEmpty() && parts.isEmpty()) continue
+        if (!isHostName(domain) || parts.isEmpty()) return null
         val list = map.getOrPut(domain) { mutableListOf() }
-        if (ip !in list) list.add(ip)
+        for (ip in parts) {
+            if (!isIpAddress(ip) || list.size >= 8) return null
+            if (ip !in list) list.add(ip)
+        }
     }
     val out = JSONObject()
     for ((domain, ips) in map) out.put(domain, JSONArray(ips))
@@ -497,8 +500,8 @@ internal fun hostsJson(rows: List<Pair<String, String>>): String? {
     Panel(t("Host DNS", "Host DNS"), dismiss, onApply = {
         model.save(completed = dismiss) { it.copy(hosts = requireNotNull(prepared)) }
     }, enabled = prepared != null) {
-        Hint(t("为指定域名固定 IP（例如 a.com → 1.1.1.1），优先于自动解析与 FakeIP。",
-            "Pin a hostname to an IP (for example a.com -> 1.1.1.1). Takes precedence over DNS and FakeIP."))
+        Hint(t("为指定域名固定 IP（例如 a.com → 1.1.1.1），优先于自动解析与 FakeIP。多个 IP 用逗号分隔。",
+            "Pin a hostname to an IP (for example a.com -> 1.1.1.1). Takes precedence over DNS and FakeIP. Separate multiple IPs with commas."))
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             rows.forEachIndexed { index, (domain, ip) ->
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -506,8 +509,9 @@ internal fun hostsJson(rows: List<Pair<String, String>>): String? {
                         if (it.length <= 253) rows = rows.toMutableList().also { list -> list[index] = it.trim() to ip }
                     }, Modifier.weight(1.25f), singleLine = true, label = { Text(t("域名", "Hostname")) })
                     OutlinedTextField(ip, {
-                        if (it.length <= 45) rows = rows.toMutableList().also { list -> list[index] = domain to it.trim() }
-                    }, Modifier.weight(1f), singleLine = true, label = { Text("IP") })
+                        if (it.length <= 128) rows = rows.toMutableList().also { list -> list[index] = domain to it.trim() }
+                    }, Modifier.weight(1f), singleLine = true, label = { Text("IP") },
+                        placeholder = { Text("1.1.1.1, 2.2.2.2") })
                     IconButton(onClick = {
                         rows = if (rows.size == 1) listOf("" to "") else rows.filterIndexed { i, _ -> i != index }
                     }) {

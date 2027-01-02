@@ -339,8 +339,12 @@ class ProfileTest {
 
     @Test fun hostDnsEntriesRoundTripAndRejectInvalidInput() {
         assertEquals(listOf("a.com" to "1.1.1.1", "b.com" to "2001:db8::2"), hostRows("""{"a.com":["1.1.1.1"],"b.com":["2001:db8::2"]}"""))
-        val rows = listOf("A.com." to " 1.1.1.1 ", "a.com" to "1.1.1.1", "b.com" to "2.2.2.2", "" to "")
-        assertEquals("""{"a.com":["1.1.1.1"],"b.com":["2.2.2.2"]}""", hostsJson(rows))
+        val rows = listOf("A.com." to " 1.1.1.1 ", "a.com" to "1.1.1.1, 2.2.2.2", "b.com" to "2.2.2.2", "" to "")
+        assertEquals("""{"a.com":["1.1.1.1","2.2.2.2"],"b.com":["2.2.2.2"]}""", hostsJson(rows))
+        assertEquals(listOf("a.com" to "1.1.1.1, 2.2.2.2"), hostRows("""{"a.com":["1.1.1.1","2.2.2.2"]}"""))
+        assertNull(hostsJson(listOf("a.com" to "1.1.1.1, bad")))
+        assertNull(hostsJson(listOf("a.com" to "1.1.1.1, 2.2.2.2, 3.3.3.3, 4.4.4.4, 5.5.5.5, 6.6.6.6, 7.7.7.7, 8.8.8.8, 9.9.9.9")))
+        assertNull(hostsJson(listOf("a.com" to "")))
         assertNull(hostsJson(listOf("bad host" to "1.1.1.1")))
         assertNull(hostsJson(listOf("a.com" to "1.1.1")))
         assertNull(hostsJson(listOf("a.com" to "999.1.1.1")))

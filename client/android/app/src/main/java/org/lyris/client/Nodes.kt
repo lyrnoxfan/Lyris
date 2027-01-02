@@ -339,7 +339,7 @@ private const val CHAINS = "\u0000"
                             verticalAlignment = Alignment.CenterVertically) {
                             StatusDot(dotColor, active = state.running || state.problem.isNotBlank(), size = 7.dp)
                             Spacer(Modifier.width(5.dp))
-                            val mode = if (p.root) "Root" else if (p.vpn) "VPN" else label("local_mode")
+                            val mode = if (p.root) "Root" else "VPN"
                             Text(label(state.phase.name) + " · " + mode, fontSize = 12.5.sp, fontWeight = FontWeight.Medium,
                                 color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false))
